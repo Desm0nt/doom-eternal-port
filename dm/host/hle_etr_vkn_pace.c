@@ -38,6 +38,7 @@
 #include <time.h>
 #include "../gfx/nvn/nvn_pace.h"
 #include "hle_etr_vkn_pace.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -63,9 +64,9 @@ static uint64_t g_census_t;   // the last census (monotonic ns)
 static uint64_t g_gpu_n;   // the profiler's completed frames already fed (the presenting thread)
 static uint64_t g_cpu_n;   // [fps 29.11] the same for the frame's CPU time
 
-static uint64_t r_now(void) { return g_test.now ? g_test.now() : dm_nvn_pace_now ? dm_nvn_pace_now() : 0; }
-static uint64_t r_wait(win_t *o, uint64_t at, uint64_t now) { return g_test.wait ? g_test.wait(o, at, now) : dm_nvn_pace_acquire ? dm_nvn_pace_acquire((NVNwindow *)o, at, now) : 0; }
-static uint64_t r_period(const win_t *o, int tick) { return g_test.period ? g_test.period(o, tick) : dm_nvn_pace_period ? dm_nvn_pace_period((const NVNwindow *)o, tick) : 0; }
+static uint64_t r_now(void) { return g_test.now ? g_test.now() : dm_nvn_pace_now ? (ETR_NU_E(ETR_NU_PACE_NOW), dm_nvn_pace_now()) : 0; }
+static uint64_t r_wait(win_t *o, uint64_t at, uint64_t now) { return g_test.wait ? g_test.wait(o, at, now) : dm_nvn_pace_acquire ? (ETR_NU_E(ETR_NU_PACE_WAIT), dm_nvn_pace_acquire((NVNwindow *)o, at, now)) : 0; }
+static uint64_t r_period(const win_t *o, int tick) { return g_test.period ? g_test.period(o, tick) : dm_nvn_pace_period ? (ETR_NU_E(ETR_NU_PACE_PERIOD), dm_nvn_pace_period((const NVNwindow *)o, tick)) : 0; }
 static int have_ops(void) { return (g_test.now && g_test.wait && g_test.period) || (dm_nvn_pace_now && dm_nvn_pace_acquire && dm_nvn_pace_period); }
 
 void etr_vkn_pace_test_ops(const etr_vkn_pace_ops *ops) { if (ops) g_test = *ops; else memset(&g_test, 0, sizeof g_test); g_have = have_ops(); }
@@ -137,9 +138,9 @@ void etr_vkn_pace_feed(win_t *o, uint64_t slot, int shown) {
     if (vkn_mprof_gpu_last) { const uint64_t gn = vkn_mprof_gpu_last(&g); if (!gn || gn == g_gpu_n) g = -1.0; else { g_gpu_n = gn; atomic_fetch_add_explicit(&c_gpu, 1, RLX); } }
     if (etr_vkn_frame_cpu_last && dm_frame_cpu_feed) {   // [fps 29.11] (kind 0: the waits of the frame threads are taken out)
         double c = -1.0; const uint64_t cn = etr_vkn_frame_cpu_last(&c);
-        if (cn && cn != g_cpu_n && c >= 0) { g_cpu_n = cn; dm_frame_cpu_feed(c, 0); }
+        if (cn && cn != g_cpu_n && c >= 0) { g_cpu_n = cn; ETR_NU_TIMED(ETR_NU_CPU_FEED, dm_frame_cpu_feed(c, 0)); }
     }
-    dm_nvn_present_feed(slot, g_level && g_have ? atomic_load_explicit(&g_period, RLX) : 0, have, a, b, g);
+    ETR_NU_TIMED(ETR_NU_PRESENT_FEED, dm_nvn_present_feed(slot, g_level && g_have ? atomic_load_explicit(&g_period, RLX) : 0, have, a, b, g));   // [7.3] counted
 }
 
 void etr_vkn_pace_stats_get(etr_vkn_pace_stats *s) {

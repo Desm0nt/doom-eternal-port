@@ -58,6 +58,10 @@ void etr_vkn_warm_census(void) __attribute__((weak));
 #include "hle_etr_vkn_direct.h" // [1.1 27.11] NVN calls straight into our driver (DM_VK_NATIVE_DIRECT)
 #pragma weak etr_vkn_direct_boot   // (weak: host tests that link this file without hle_etr_vkn_direct.c)
 #pragma weak etr_vkn_direct_census
+#include "hle_etr_vkn_nvnd.h" // [7.3 3.12] route B's NVN loader, the command memory left alone, the census of the HLE NVN code route B calls
+#pragma weak etr_vkn_nvnd_boot   // (weak: host tests that link this file without hle_etr_vkn_nvnd.c)
+#pragma weak etr_vkn_nvnd_install
+#pragma weak etr_vkn_nvnd_census
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -96,6 +100,7 @@ void etr_vkn_boot(void) {
     const char *e = getenv("DM_VK_NATIVE"), *why = NULL;
     g_mode = etr_vkn_parse_mode(e, &why);
     vkn_set_mode(g_mode);
+    if (etr_vkn_nvnd_boot) etr_vkn_nvnd_boot(g_mode);   // [7.3 3.12] before the direct boot: DM_VK_NATIVE_NVNCEN sets DM_NVN_PROF (mode 1 only)
     if (etr_vkn_direct_boot) etr_vkn_direct_boot(g_mode);   // [1.1 27.11] before any guest thread and any NVN lookup (mode 1 only)
     if (why) LOG(RED "[vkn] DM_VK_NATIVE=%s refused: %s; running DM_VK_NATIVE=0 (the old path)", e, why);
     else if (g_mode == VKN_ALONGSIDE) LOG("[vkn] DM_VK_NATIVE=2: route B alongside the old path (the old path draws; our driver only sets up and counts)");
@@ -171,13 +176,31 @@ int etr_vkn_alongside(const char *name, void *fn, void **old) {
     g_ent[k].along[g_ent[k].nalong] = fn; g_ent[k].along_old[g_ent[k].nalong] = old; g_ent[k].nalong++;
     return 0;
 }
-void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented) {
+static void resolve_at(unsigned i, const char *name, void **impl, int implemented, int own);
+void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int implemented) { resolve_at(i, name, impl, implemented, 0); }
+// [7.3 3.12] route B's own NVN loader (hle_etr_vkn_nvnd.c, DM_VK_NATIVE_NVNDIRECT bit 1): the implementation cell of a used entry is ours
+// (g_own, no HLE slot, no HLE index), the native function goes in as at the HLE's resolution (innermost, the alongside wrappers around it).
+// What the game's table gets: the cell's content; NULL = not a used entry with a native function at mode 1 (the caller asks elsewhere).
+// A name resolved before (the loader asks every name twice) gets the same function.
+static void *g_own[N_ENT];
+void *etr_vkn_own_resolve(const char *name, void ***cell);
+void *etr_vkn_own_resolve(const char *name, void ***cell) {   // *cell: the implementation cell (hle_etr_vkn_direct.c bookkeeping)
+    const int k = name ? ent_find(name) : -1;
+    if (cell) *cell = NULL;
+    if (k < 0 || g_mode != VKN_NATIVE || !g_ent[k].native) return NULL;
+    if (atomic_load(&g_ent[k].resolved)) atomic_fetch_add(&g_lookups, 1);
+    else resolve_at(~0u, name, &g_own[k], 0, 1);
+    if (g_ent[k].impl != &g_own[k]) return NULL;   // (resolved by the HLE before: never at once with route B's loader)
+    if (cell) *cell = &g_own[k];
+    return g_own[k];
+}
+static void resolve_at(unsigned i, const char *name, void **impl, int implemented, int own) {
     atomic_fetch_add(&g_lookups, 1);
     const int k = ent_find(name);
     if (k < 0) { atomic_fetch_add(&g_unused_resolved, 1); return; }
     etr_entry *e = &g_ent[k];
     if (atomic_fetch_add(&e->resolved, 1)) return;   // first resolution only
-    e->nvn = (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
+    e->nvn = own ? -1 : (int)i; e->impl = impl; e->old = impl ? *impl : NULL; e->implemented = (uint8_t)!!implemented;
     const uint32_t n = atomic_fetch_add(&g_used_resolved, 1) + 1;
     // [1.3] the wrapper calls today's implementation (modes 2 and 1); [1.5] several chain in registration order (the last one runs first).
     // An entry the HLE does not implement holds the red stub, which needs the thunk's x16: a C wrapper cannot call it, so it gets NULL.
@@ -187,6 +210,9 @@ void etr_vkn_nvn_resolved(unsigned i, const char *name, void **impl, int impleme
     for (unsigned j = 0; impl && j < e->nalong; j++) { *e->along_old[j] = implemented || nat || j ? *impl : NULL; *impl = e->along[j]; }
     if (g_mode == VKN_ALONGSIDE) etr_vkn_cmd_route(i, name);           // package 1.4: the counter in front of the command-buffer entries
     const etr_entry_def *d = &k_ent[k];
+    if (own) LOG("[vkn] NVN entry %u/%d %s: game slot main+%#x, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: native (route B's loader, 7.3)",
+                 n, N_ENT, name, d->game_slot, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group]);
+    else
     LOG("%s[vkn] NVN entry %u/%d %s: game slot main+%#x, HLE #%u, %u call sites (proc-table %u, wrapper hook %u, resource hook %u, not needed %u), %s: %s", implemented ? "" : RED, n, N_ENT, name,
         d->game_slot, i, d->sites, d->proc, d->wrap, d->res, d->none, k_group[d->group],
         g_mode == VKN_NATIVE && e->native ? "native" : implemented ? (e->native ? "old path (HLE; native registered, mode 2)" : "old path (HLE)")
@@ -293,6 +319,7 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
         if (g_mode == VKN_NATIVE && etr_vkn_nonvn_census) etr_vkn_nonvn_census();   // [3.4] the path without NVN: what is left of the HLE / translator
         if (g_mode == VKN_NATIVE && etr_vkn_direct_census) etr_vkn_direct_census();   // [1.1 27.11] stacks, the entries the game got as our functions
+        if (g_mode == VKN_NATIVE && etr_vkn_nvnd_census) etr_vkn_nvnd_census();   // [7.3 3.12] the loader, the HLE NVN code route B still calls, the per-entry census
         if (g_mode == VKN_NATIVE && etr_vkn_wrap_census) etr_vkn_wrap_census();   // [2.1 27.11] the draw wrappers: calls, one-call draws, verify
         if (g_mode == VKN_NATIVE && etr_vkn_lpre_census) etr_vkn_lpre_census();   // [2.3 27.11] our pre-pass loop: loops, surfaces, verify
         if (g_mode == VKN_NATIVE && etr_vkn_lshd_census) etr_vkn_lshd_census();   // [2.4 28.11] our shading loops: loops, surfaces, draws, queries, verify
@@ -302,7 +329,7 @@ static void *census_thread(void *arg) {
         unsigned impl = 0, native = 0, miss = 0, by_group[G_N] = {0};
         for (int k = 0; k < N_ENT; k++) {
             if (!atomic_load(&g_ent[k].resolved)) { miss++; continue; }
-            impl += g_ent[k].implemented; native += g_ent[k].native != NULL; by_group[k_ent[k].group]++;
+            impl += g_ent[k].implemented || g_ent[k].nvn < 0; native += g_ent[k].native != NULL; by_group[k_ent[k].group]++;   // [7.3] nvn < 0: route B's loader (no HLE function to miss)
         }
         uint64_t hs[3]; etr_vkn_stack_stats(hs);
         LOG("[vkn] entries: %u of %d used resolved (native %u, old path %u, of them unimplemented %u; never resolved %u); unused resolved %u; "
@@ -353,6 +380,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE && etr_vkn_taalite_install) etr_vkn_taalite_install();   // [5.7 2.12] hle_etr_vkn_taalite.c: DM_VK_NATIVE_TAALITE / _MASK
     if (g_mode == VKN_NATIVE) etr_vkn_make_install();   // [3.1] hle_etr_vkn_make.c: creation by our functions (DM_VK_NATIVE_CREATE)
     if (g_mode == VKN_NATIVE && etr_vkn_nonvn_install) etr_vkn_nonvn_install();   // [3.4] hle_etr_vkn_nonvn.c: the HLE's remaining entries, physical pools on our memory (after the pools' init)
+    if (g_mode == VKN_NATIVE && etr_vkn_nvnd_install) etr_vkn_nvnd_install();   // [7.3 3.12] hle_etr_vkn_nvnd.c: route B's loader (after every native is registered)
     LOG("[vkn] entry table: %d entries main calls (%d call sites in %d functions), %d names its loader resolves; native functions registered: none yet (package 1.2: skeleton)",
         N_ENT, ETR_VKN_SITES, ETR_VKN_FUNCS, ETR_VKN_RESOLVED);
     if (g_mode == VKN_NATIVE && etr_vkn_warm_install) etr_vkn_warm_install();   // [3.3] hle_etr_vkn_warm.c: DM_VK_NATIVE_WARM / _SEED (after the draws' install)

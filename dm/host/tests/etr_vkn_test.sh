@@ -47,6 +47,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_vtx.c"   # [5.15д 1.12] vertex pulling in t
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
+COMMON="$COMMON dm/host/hle_etr_vkn_nvnd.c"   # [7.3 3.12] route B's NVN loader, the command memory left alone, the census (hle_etr_vkn.c boots / installs it)
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_loadclr.c"   # [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (hle_etr_vkn_pass.c calls it, weak)
@@ -331,7 +332,7 @@ for v in plain asan tsan; do
     [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $NV $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
-    for a in "" off junk late; do
+    for a in "" off junk late nocmd; do   # [7.3] nocmd: DM_VK_NATIVE_NVNDIRECT bit 2
         ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v $a > $B/out_${t}_$v$a.txt 2>&1; r=$?
         echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer|difference|mock error" $B/out_${t}_$v$a.txt | head -30; }
@@ -659,6 +660,23 @@ for v in plain asan tsan; do
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v$a.txt $B/err_${t}_$v$a.txt | head -30; }
     done
     [ $v = plain ] && grep -E "^thread" $B/out_${t}_plain.txt
+done
+# [7.3 3.12] etr_vkn_nvnd_test.c: route B's NVN loader against the REAL HLE (nvn_lookup asks route B first) and the real entry table; runs
+# off / cen (DM_VK_NATIVE_NVNCEN); "nohle": built without hle_nvn.o (-DNOHLE): our red stubs for the names without a function.
+t=etr_vkn_nvnd_test
+ND="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_direct.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_nvnd.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ND $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -DNOHLE -no-pie -o $B/${t}_nohle_$v dm/host/tests/$t.c $ND -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_nohle_$v.txt 2>&1; then echo "$t nohle [$v]: BUILD FAILED"; head -40 $B/build_${t}_nohle_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt $B/build_${t}_nohle_$v.txt | head -10
+    for a in "" off cen nohle; do
+        x=$B/${t}_$v; [ "$a" = nohle ] && x=$B/${t}_nohle_$v
+        ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $x $a > $B/out_${t}_$v$a.txt 2>$B/err_${t}_$v$a.txt; r=$?
+        echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v$a.txt $B/err_${t}_$v$a.txt | head -30; }
+    done
 done
 # [2.1 27.11] etr_vkn_wrap_test.c: the C twins of the five draw wrappers (hle_etr_vkn_wrap.c) against the game's own code: the fixtures of
 # etr_vkn_wrap_ref.py (unicorn on main.raw; regenerate: python dm/host/tests/etr_vkn_wrap_ref.py <main.raw> dm/host/tests/etr_vkn_wrap_fix.inc 24).

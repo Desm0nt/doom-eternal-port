@@ -76,6 +76,7 @@
 #include "hle_etr_vkn_tick.h"      // [owner 26.11: no frame cap] the game speed census (the engine's adaptive tick)
 #include "hle_etr_vkn_tline.h"     // [ovl 27.11] the frame timeline (DM_VK_NATIVE_TIMELINE)
 #include "hle_etr_vkn_ctx.h"       // [P3] recorder indices (chunk recorders after the 13)
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -500,7 +501,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     etr_vkn_prof_present(f, im);   // [2.8] frame counters, the dump's frame rule
     etr_vkn_pace_feed(o, slot, s != 0);   // [pace 26.11] the on-screen counter, perf.txt, dm_perf_present (the HLE's present fed them; before the frame mark)
     etr_vkn_tick_present();   // [owner 26.11] the game speed census: one step per render frame
-    if (dm_nvn_frame_mark) dm_nvn_frame_mark();
+    if (dm_nvn_frame_mark) ETR_NU_TIMED(ETR_NU_FRAME_MARK, dm_nvn_frame_mark());   // [7.3] counted (the present service of hle_nvn.c)
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
 

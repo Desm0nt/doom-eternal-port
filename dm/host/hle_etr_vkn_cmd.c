@@ -76,7 +76,7 @@ static int K_INIT = -1, K_BEGIN = -1, K_END = -1, K_SUBMIT = -1, K_DISP = -1, K_
 
 // ---- the HLE NVN slots (gfx/nvn/hle_nvn.c; the thunk addresses them by i*16: the layout is fixed) ----
 typedef struct { _Atomic uint64_t cnt; void *fn; } etr_nvn_slot;
-extern etr_nvn_slot nvn_slot[];
+extern etr_nvn_slot nvn_slot[] __attribute__((weak));   // [7.3: weak - a build without the HLE NVN routes nothing]
 enum { NVN_MAX = 1024 };
 static void *_Atomic g_next[NVN_MAX];   // what the slot held before our entry
 static uint8_t g_kind[NVN_MAX];         // routed entry index + 1 (0 = not routed)
@@ -366,7 +366,7 @@ int etr_vkn_cmd_install(const void *main_base, uint64_t main_size) {
 }
 // hle_etr_vkn.c etr_vkn_nvn_resolved, mode 2, the first resolution of a used entry. 1 = routed.
 int etr_vkn_cmd_route(unsigned i, const char *name) {
-    if (!g_on || i >= NVN_MAX) return 0;
+    if (!g_on || i >= NVN_MAX || !&nvn_slot) return 0;
     const int k = kind_of(name);
     if (k < 0) return 0;
     void *old = __atomic_load_n(&nvn_slot[i].fn, __ATOMIC_ACQUIRE);

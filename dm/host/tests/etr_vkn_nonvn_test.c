@@ -208,6 +208,39 @@ static void cmdmem(void) {
     printf("cmdmem: 700 recordings on each, handles at the same offsets, %d callbacks each, command memory equal as offsets; host segment when the pool is empty\n", g_cb_calls[0]);
 }
 
+// [7.3 3.12] run "nocmd": DM_VK_NATIVE_NVNDIRECT bit 2 (hle_etr_vkn_nvnd.c is not linked: its mask comes from here): nothing is written into the
+// game's command memory, no callback, no host segment; IsRecording follows Begin / End; the handles are numbers of ours (high bit set, unique)
+static int g_nd_mask;
+int etr_vkn_nvnd_mask(void) { return g_nd_mask; }
+uint64_t etr_vkn_nonvn_cmd_tokens(void);
+static void cmdmem_nocmd(void) {
+    void *beg = etr_vkn_nonvn_old(-1, "nvnCommandBufferBeginRecording"), *end = etr_vkn_nonvn_old(-1, "nvnCommandBufferEndRecording");
+    CHECK(beg && end);
+    memset(g_cm, 0, sizeof g_cm); g_cm_next[1] = 0; g_cb_calls[1] = 0;
+    _Alignas(16) cmd_t c; memset(&c, 0x5a, sizeof c);
+    ((fb_pp)ours("nvnCommandBufferInitialize"))(&c, (void *)0x99);
+    ((fv_pp)ours("nvnCommandBufferSetMemoryCallback"))(&c, (void *)cm_cb);
+    ((fv_pp)ours("nvnCommandBufferSetMemoryCallbackData"))(&c, (void *)(intptr_t)1);
+    cm_cb((NVNcommandBuffer *)&c, 0, 0, (void *)(intptr_t)1); g_cb_calls[1] = 0;   // the first chunk (AddCommandMemory: kept, never written)
+    CHECK(c.cur == g_cm[1][0] + 64 && c.end == g_cm[1][0] + CM);
+    const uint64_t t0 = etr_vkn_nonvn_cmd_tokens();
+    static uint64_t h[700]; int ok = 1, uniq = 1;
+    for (int r = 0; r < 700; r++) {
+        ((fv_begin)beg)(&c);
+        if (((fb_p)ours("nvnCommandBufferIsRecording"))(&c) != 1) ok = 0;
+        h[r] = ((fu_end)end)(&c);
+        if (((fb_p)ours("nvnCommandBufferIsRecording"))(&c) != 0) ok = 0;
+        if (!(h[r] >> 63) || (r && h[r] == h[r - 1])) uniq = 0;
+    }
+    CHECK(ok && uniq && etr_vkn_nonvn_cmd_tokens() == t0 + 700);
+    int zero = 1; for (int k = 0; k < 8; k++) for (int o = 0; o < CM; o++) if (g_cm[1][k][o]) zero = 0;
+    CHECK(zero && g_cb_calls[1] == 0 && c.cur == g_cm[1][0] + 64);   // not a byte written, the game's callback never called
+    ((fv_ppl_z)ours("nvnCommandBufferAddCommandMemory"))(&c, NULL, 0, 0);   // an empty pool: no host segment
+    CHECK(c.cur == NULL && c.end == NULL);
+    ((fv_begin)beg)(&c); CHECK(((fu_end)end)(&c) >> 63);
+    printf("cmdmem (nocmd, 7.3): 700 recordings, handles ours (unique, high bit), not a byte of command memory written, no callback, no host segment\n");
+}
+
 // ---------------------------------------------------------------- fallbacks
 static void fallbacks(void) {
     void *s1 = etr_vkn_nonvn_old(3, "nvnQueueSubmitCommands"), *s2 = etr_vkn_nonvn_old(3, "nvnQueueSubmitCommands"), *s3 = etr_vkn_nonvn_old(4, "nvnCommandBufferFenceSync");
@@ -316,6 +349,12 @@ int main(int argc, char **argv) {
         setenv("DM_VK_NATIVE_NONVN", "0x99zz", 1);
         CHECK(etr_vkn_nonvn_boot() == ETR_NV_ALL);
         printf("etr_vkn_nonvn_test junk: %d checks, %d failed\n", g_checks, g_fails); return g_fails ? 1 : 0;
+    }
+    if (!strcmp(mode, "nocmd")) {   // [7.3]
+        g_nd_mask = 2; unsetenv("DM_VK_NATIVE_NONVN");
+        CHECK(etr_vkn_nonvn_boot() == ETR_NV_ALL && etr_vkn_nonvn_install() == ETR_NV_ALL);
+        cmdmem_nocmd();
+        printf("etr_vkn_nonvn_test nocmd: %d checks, %d failed\n", g_checks, g_fails); return g_fails ? 1 : 0;
     }
     unsetenv("DM_VK_NATIVE_NONVN");
     CHECK(etr_vkn_nonvn_boot() == ETR_NV_ALL && dm_vk_nonvn_noinit == 1 && dm_nvn_x_nothread == 1 && dm_nvn_dirty_off == 1);

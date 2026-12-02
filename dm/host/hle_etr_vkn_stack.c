@@ -25,8 +25,9 @@
 #include <sys/prctl.h>
 #endif
 #include "hle_etr_vkn_stack.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
-void *nvn_bigstack_top(uintptr_t sp);   // gfx/nvn/hle_nvn.c (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
+void *nvn_bigstack_top(uintptr_t sp) __attribute__((weak));   // [7.3: weak - a build without the HLE NVN: every call runs in place] gfx/nvn/hle_nvn.c (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
 int nvn_bigstack_on(uintptr_t sp) __attribute__((weak));   // [1.1 27.11] gfx/nvn/hle_nvn.c: 1 = sp is on this thread's host stack (own or made)
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 
@@ -75,7 +76,8 @@ typedef struct { uint64_t top; uint64_t *slot; } etr_hs_ret;   // x0 / x1
 etr_hs_ret etr_vkn_hs_enter(uint64_t sp) __attribute__((visibility("hidden"), used));
 etr_hs_ret etr_vkn_hs_enter(uint64_t sp) {
     etr_hs_ret r;
-    r.top = (uint64_t)(uintptr_t)nvn_bigstack_top((uintptr_t)sp);
+    r.top = nvn_bigstack_top ? (uint64_t)(uintptr_t)nvn_bigstack_top((uintptr_t)sp) : 0;
+    if (r.top) ETR_NU(ETR_NU_BIGSTACK);   // [7.3] a switch onto the HLE's stack
     r.slot = &t_caller;
     __atomic_add_fetch(&g_hs[r.top ? 0 : 1], 1, __ATOMIC_RELAXED);
     if (r.top) note_switch((const uint64_t *)(uintptr_t)sp);   // [1.1b]
@@ -218,6 +220,7 @@ static uint64_t probe_nested(void *ctx) { *(uint64_t *)ctx = etr_vkn_on_stack(pr
 #endif
 int etr_vkn_stack_selftest(void) {
 #if defined(__aarch64__) && defined(__ELF__)
+    if (!nvn_bigstack_top) return 0;   // [7.3] no HLE NVN: nothing to switch to, every call runs in place
     const uint64_t top = (uint64_t)(uintptr_t)nvn_bigstack_top(0);   // (sp 0 is never on it: this thread's host stack, made if new)
     uint64_t s0[3]; etr_vkn_stack_stats(s0);
     uint64_t inner = 0;

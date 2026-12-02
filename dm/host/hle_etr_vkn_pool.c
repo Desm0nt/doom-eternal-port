@@ -119,6 +119,7 @@
 #include "../gfx/vkn/vkn_policy.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_pool.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 #include "hle_etr_vkn_ghost.h"   // [fast33] the ghost's storage watch (weak)
 int etr_vkn_ghost_pool(int ev, const void *lo, uint64_t size) __attribute__((weak));
 #include "hle_etr_vkn_stack.h"
@@ -437,7 +438,7 @@ vkn_pool *etr_vkn_nonvn_phys_take(const void *pool, const void *cpu, uint64_t si
 static vkn_pool *phys_import(const void *pool, void *cpu, uint64_t size) {
     { vkn_pool *own = etr_vkn_nonvn_phys_take ? etr_vkn_nonvn_phys_take(pool, cpu, size) : NULL; if (own) { atomic_fetch_add(&c_imp_own, 1); return own; } }   // [3.4] our memory: no import
     if (!((&dm_vk_pool_export && dm_vk_pool_export) || (&dm_vk_dmabuf && dm_vk_dmabuf))) { atomic_fetch_add(&c_imp_nofd, 1); return NULL; }   // (no import without the extensions)
-    const int fd = nvn_phys_pool_dmabuf ? nvn_phys_pool_dmabuf(pool, cpu, size) : -1;
+    const int fd = nvn_phys_pool_dmabuf ? (ETR_NU_E(ETR_NU_PHYS_DMABUF), nvn_phys_pool_dmabuf(pool, cpu, size)) : -1;
     if (fd < 0) { atomic_fetch_add(&c_imp_nofd, 1); return NULL; }
     const char *why = NULL;
     vkn_pool *p = vkn_pool_import_fd(cpu, size, fd, ~0ull, &why);

@@ -236,8 +236,20 @@ static void **nvn_impl_slot(unsigned i) {
 #ifdef DM_GAME_ETERNAL
 int etr_vkn_direct_calls(void) __attribute__((weak));   // [1.1 27.11] host/hle_etr_vkn_direct.c
 void *etr_vkn_direct_entry(unsigned i, const char *name, void **impl) __attribute__((weak));
+// [ETERNAL route B 7.3 3.12] DM_VK_NATIVE=1 + DM_VK_NATIVE_NVNDIRECT bit 1 (host/hle_etr_vkn_nvnd.c): route B answers the game's loader
+// itself (NULL = off: the HLE below); for the names it has no function of its own it asks the HLE through dm_nvn_lookup_hle
+void *etr_vkn_nvnd_lookup(const char *name) __attribute__((weak));
+static void *nvn_lookup_hle(const char *name);
+void *dm_nvn_lookup_hle(const char *name);
+void *dm_nvn_lookup_hle(const char *name) { return nvn_lookup_hle(name); }
 #endif
 static void *nvn_lookup(const char *name) {
+#ifdef DM_GAME_ETERNAL
+    { void *r = etr_vkn_nvnd_lookup ? etr_vkn_nvnd_lookup(name) : NULL; if (r) return r; }
+    return nvn_lookup_hle(name);
+}
+static void *nvn_lookup_hle(const char *name) {
+#endif
     nvn_init_slots();
 #ifdef DM_GAME_ETERNAL
     const int direct = etr_vkn_direct_calls && etr_vkn_direct_calls();   // [1.1] DM_VK_NATIVE_DIRECT=1 at DM_VK_NATIVE=1 (decided at boot)

@@ -49,6 +49,7 @@
 #include "../gfx/vkn/vkn_pool.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_nonvn.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -318,6 +319,7 @@ static void f_w_setint(NVNwindow *w, int v) {
 
 // command memory: the HLE's bookkeeping (hle_nvn.c cmd_new_segment / cmd_alloc / BeginRecording / EndRecording), no other records
 #define CB(c) ((cmd_t *)(c))
+static int g_nocmd;   // [7.3] DM_VK_NATIVE_NVNDIRECT bit 2, set once at install (nvnd's boot ran in etr_vkn_boot, before any guest thread)
 enum { OP_RES = 24, HOSTSEG_SZ = 1 << 20, HOSTSEG_MAX = 64 };
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
 static uint8_t *align8(uint8_t *p) { return (uint8_t *)(((uintptr_t)p + 7) & ~(uintptr_t)7); }
@@ -361,6 +363,7 @@ static NVNboolean f_cb_init(NVNcommandBuffer *c, NVNdevice *d) { CNT(nvnCommandB
 static void f_cb_addcmd(NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
     CNT(nvnCommandBufferAddCommandMemory);
     const pool_t *pl = (const pool_t *)p;
+    if (g_nocmd) { CB(c)->cur = pl && pl->mem ? pl->mem + off : NULL; CB(c)->end = CB(c)->cur ? CB(c)->cur + n : NULL; return; }   // [7.3] kept, never written (no host segment)
     if (!pl || n < 64) { cmd_new_segment(CB(c), hostseg_take(), HOSTSEG_SZ); return; }
     if (!pl->mem) { if (!atomic_fetch_add(&c_cmd_nostore, 1)) LOG(RED "[vkn] no-NVN path (3.4): AddCommandMemory: the pool has no CPU storage"); return; }
     cmd_new_segment(CB(c), pl->mem + off, n);
@@ -369,18 +372,29 @@ static void f_cb_addctl(NVNcommandBuffer *c, void *m, size_t n) { CNT(nvnCommand
 static void f_cb_setcb(NVNcommandBuffer *c, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb) { CNT(nvnCommandBufferSetMemoryCallback); CB(c)->cb = cb; }
 static void f_cb_setcbdata(NVNcommandBuffer *c, void *d) { CNT(nvnCommandBufferSetMemoryCallbackData); CB(c)->cb_data = d; }
 static NVNboolean f_cb_isrec(const NVNcommandBuffer *c) { CNT(nvnCommandBufferIsRecording); return ((const cmd_t *)c)->recording != 0; }
+// [7.3 3.12] DM_VK_NATIVE_NVNDIRECT bit 2 (hle_etr_vkn_nvnd.c, default on): nothing goes into the game's command memory. The engine reads a
+// command buffer back only through IsRecording (ours: the `recording` word) and hands the handle of EndRecording to QueueSubmitCommands (ours:
+// hle_etr_vkn_frame.c matches it against the handle it kept); no getter of the command memory (GetCommandMemoryUsed / Free ...) is among the
+// 180 entries main calls. So the 16 bytes a recording (BEGIN / END records, a JUMP at a new segment) and the out-of-memory callback they
+// fed are gone; the handle is a number of ours (high bit set: never an address), unique per recording. 0 = the records as before (3.4).
+
+static _Atomic uint64_t g_tok, c_tok;
+int etr_vkn_nvnd_mask(void) __attribute__((weak));   // hle_etr_vkn_nvnd.c
 static void nv_begin(NVNcommandBuffer *c) {   // what route B's BeginRecording called the HLE for
     cmd_t *o = CB(c);
     if (o->recording && !atomic_fetch_add(&c_rec_begin_twice, 1)) LOG(RED "[vkn] no-NVN path (3.4): BeginRecording on a recording command buffer %p", (void *)c);
     o->recording = 1;
+    if (g_nocmd) { o->begin = (uint8_t *)(uintptr_t)(0x8000000000000000ull | (atomic_fetch_add_explicit(&g_tok, 1, RLX) + 1)); atomic_fetch_add_explicit(&c_tok, 1, RLX); return; }   // [7.3]
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->begin = p;
 }
 static NVNcommandHandle nv_end(NVNcommandBuffer *c) {   // (the HLE also pre-translated the handle: xbg_recxl_record)
     cmd_t *o = CB(c);
-    uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8);
+    if (!g_nocmd) { uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8); }   // [7.3] no record at bit 2
     o->recording = 0;
     return (NVNcommandHandle)o->begin;
 }
+uint64_t etr_vkn_nonvn_cmd_tokens(void);   // [7.3] the census (hle_etr_vkn_nvnd.c): recordings named by a number of ours
+uint64_t etr_vkn_nonvn_cmd_tokens(void) { return atomic_load_explicit(&c_tok, RLX); }
 // pool / tile setters: the HLE recorded the texture / sampler pool for the translator (route B binds its heap set at BeginRecording) and
 // ignored the rest (Vulkan has no scratch memory to give; the tile policy is the pass module's)
 static _Atomic uint64_t c_texpool, c_samppool;
@@ -392,6 +406,7 @@ static void f_cb_tcsize(NVNcommandBuffer *c, int w, int h) { CNT(nvnCommandBuffe
 static NVNboolean f_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq) {   // its host memory: the HLE's code through its door
     CNT(nvnMemoryPoolMapVirtual);
     if (!nvn_sparse_mapv) { if (!atomic_fetch_add(&c_mapv_nodoor, 1)) LOG(RED "[vkn] no-NVN path (3.4): MapVirtual: no host-memory door (nvn_sparse_mapv): not mapped"); return 0; }
+    ETR_NU(ETR_NU_MAPV);   // [7.3]
     return nvn_sparse_mapv(p, n, rq);
 }
 
@@ -431,6 +446,7 @@ int etr_vkn_nonvn_install(void) {
     static int done; if (done) return etr_vkn_nonvn_mask(); done = 1;
     const int mask = etr_vkn_nonvn_boot();
     int n = 0, bad = 0;
+    g_nocmd = (mask & ETR_NV_ENTRIES) && etr_vkn_nvnd_mask && (etr_vkn_nvnd_mask() & 2);   // [7.3] (before the game resolves names: no recording yet)
     if (mask & ETR_NV_ENTRIES) {
         for (int k = 0; k < K_N; k++) { if (etr_vkn_native(k_nv[k].name, k_nv[k].fn)) bad++; else n++; }
         etr_vkn_set_old_hook(etr_vkn_nonvn_old);

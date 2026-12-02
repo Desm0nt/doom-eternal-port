@@ -65,6 +65,7 @@
 #include "hle_etr_vkn_pool.h"
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_tex.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 #include "hle_etr_vkn_texfill.h"   // [2.12] the fill of our images at DM_VK_NATIVE=1
 // [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
 void dm_texsum_reg(int path, uint32_t id, uint64_t serial, const void *mem, uint64_t size, uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels) __attribute__((weak));
@@ -1316,7 +1317,7 @@ static void texsig_tick_locked(void) {
             ev_ctx c = {now, tap_find(ev[i].lo, ev[i].len)};
             int hits = ix_each(ev[i].lo, ev[i].len, on_event, &c);
             if (nvn_sparse_phys_users) {   // virtual-pool textures over a written physical page
-                uint64_t out[16][2]; const int k = nvn_sparse_phys_users((const void *)ev[i].lo, ev[i].len, out, 16);
+                uint64_t out[16][2]; ETR_NU(ETR_NU_PHYS_USERS); const int k = nvn_sparse_phys_users((const void *)ev[i].lo, ev[i].len, out, 16);
                 for (int j = 0; j < k; j++) { const int h = ix_each((uintptr_t)out[j][0], out[j][1], on_event, &c); hits += h; if (h) atomic_fetch_add_explicit(&c_ev_virt, 1, RLX); }
             }
             if (!hits) atomic_fetch_add_explicit(&c_ev_notex, 1, RLX);

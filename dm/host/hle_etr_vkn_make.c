@@ -42,6 +42,7 @@
 #include "../gfx/tex/nvn_deswizzle.h"
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_make.h"
+#include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -56,7 +57,7 @@ extern int dm_nvn_sparse_notr __attribute__((weak));                            
 int etr_vkn_nonvn_mask(void) __attribute__((weak));                                    // hle_etr_vkn_nonvn.c (3.4)
 void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));            // host/crash.c: write-protected guest pages, writable first
 static uint64_t new_serial(void) {
-    if (nvn_new_serial) return nvn_new_serial();
+    if (nvn_new_serial) { ETR_NU(ETR_NU_SERIAL); return nvn_new_serial(); }
     static _Atomic uint64_t n = 1ull << 40; return atomic_fetch_add(&n, 1) + 1;   // (host tests without hle_nvn.c)
 }
 
@@ -224,7 +225,7 @@ static void f_eb_defaults(NVNeventBuilder *b) { CNT(nvnEventBuilderSetDefaults);
 static void f_eb_storage(NVNeventBuilder *b, const NVNmemoryPool *p, int64_t off) { CNT(nvnEventBuilderSetStorage); *(ev_builder_t *)b = (ev_builder_t){(const pool_t *)p, off}; }
 
 // ---------------------------------------------------------------- textures
-static uint8_t *vhost(const pool_t *p, int64_t off, uint64_t n) { return nvn_vpool_host ? nvn_vpool_host(p, off, n) : NULL; }
+static uint8_t *vhost(const pool_t *p, int64_t off, uint64_t n) { if (!nvn_vpool_host) return NULL; ETR_NU(ETR_NU_VPOOL_HOST); return nvn_vpool_host(p, off, n); }
 static NVNboolean f_tinit(NVNtexture *t, const NVNtextureBuilder *b) {
     CNT(nvnTextureInitialize);
     const tex_builder_t *s = (const tex_builder_t *)b; tex_t *o = (tex_t *)t;
@@ -321,12 +322,12 @@ static NVNboolean f_pinit(NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL;
     if (!o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {   // the host range (hle_nvn.c vpool_init)
-        const int ok = nvn_sparse_pool ? nvn_sparse_pool(o, 0) : 0;
+        const int ok = nvn_sparse_pool ? (ETR_NU_E(ETR_NU_SPARSE_POOL), nvn_sparse_pool(o, 0)) : 0;
         atomic_fetch_add_explicit(ok > 0 ? &c_vinit : &c_vinit_fail, 1, RLX);
     } else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) {   // its pages on shared memory (hle_nvn.c phys_share)
-        if (nvn_sparse_pool) nvn_sparse_pool(o, 1);
+        if (nvn_sparse_pool) { ETR_NU(ETR_NU_SPARSE_POOL); nvn_sparse_pool(o, 1); }
         atomic_fetch_add_explicit(&c_pinit_phys, 1, RLX);
-        if (nvn_phys_pool_dmabuf && !(etr_vkn_nonvn_mask && (etr_vkn_nonvn_mask() & 1))) { const int fd = nvn_phys_pool_dmabuf(o, o->mem, o->size); if (fd >= 0) { close(fd); atomic_fetch_add_explicit(&c_pinit_phys_ahb, 1, RLX); } }   // [3.4] (with NONVN bit 1 they are ours: the 3.4 census counts them)
+        if (nvn_phys_pool_dmabuf && !(etr_vkn_nonvn_mask && (etr_vkn_nonvn_mask() & 1))) { ETR_NU(ETR_NU_PHYS_DMABUF); const int fd = nvn_phys_pool_dmabuf(o, o->mem, o->size); if (fd >= 0) { close(fd); atomic_fetch_add_explicit(&c_pinit_phys_ahb, 1, RLX); } }   // [3.4] (with NONVN bit 1 they are ours: the 3.4 census counts them)
     }
     if (!o->mem && !(o->flags & 0x200) && atomic_fetch_add(&c_pool_nostore, 1) < 8) LOG(RED "[vkn] create (3.1): MemoryPoolInitialize: not a virtual pool, no storage (flags %#x size %#llx)", o->flags, (unsigned long long)o->size);
     return 1;
@@ -337,9 +338,9 @@ static void f_pfini(NVNmemoryPool *p) {
     if (o->vp) {
         // without ETR_MK_SPARSE the translator made a sparse buffer for it (hle_nvn.c vpool_init): its unmap drops that, as the HLE's Finalize
         if (!(g_mask & ETR_MK_SPARSE) && xbg_zc_pool_unmap && o->mem) xbg_zc_pool_unmap(p, o->mem, o->size);
-        if (nvn_sparse_pool) nvn_sparse_pool(o, 2);
+        if (nvn_sparse_pool) { ETR_NU(ETR_NU_SPARSE_POOL); nvn_sparse_pool(o, 2); }
         atomic_fetch_add_explicit(&c_vfini, 1, RLX);
-    } else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) { if (nvn_sparse_pool) nvn_sparse_pool(o, 3); atomic_fetch_add_explicit(&c_phys_fini, 1, RLX); }
+    } else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) { if (nvn_sparse_pool) { ETR_NU(ETR_NU_SPARSE_POOL); nvn_sparse_pool(o, 3); } atomic_fetch_add_explicit(&c_phys_fini, 1, RLX); }
     o->magic = 0;
 }
 static void *f_pmap(const NVNmemoryPool *p) { CNT(nvnMemoryPoolMap); return ((const pool_t *)p)->mem; }
