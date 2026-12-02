@@ -47,9 +47,9 @@ int etr_vkn_hiz_mode(void) { return g_inst && !atomic_load_explicit(&g_off, RLX)
 
 // ---------------------------------------------------------------- statistics
 enum { C_LOOPS, C_NOVIEW, C_SURF, C_P2, C_P1_SEEN, C_P1_NEW, C_P1_NOSTAMP, C_SKIN, C_MOVED, C_BADBOX, C_BND, C_BND_FEW, C_BND_NOVIEW, C_BND_NODEPTH,
-       C_BND_REFUSED, C_BND_DRAWS, C_VPDIFF, C_FB_READ, C_FB_VIS, C_FB_HID, C_FB_STALE, C_SPOT, C_RUNS, C_N };
+       C_BND_REFUSED, C_BND_DRAWS, C_VPDIFF, C_FB_READ, C_FB_VIS, C_FB_HID, C_FB_STALE, C_SPOT, C_RUNS, C_BND_CONV, C_FIT_REV, C_N };
 static const char *const k_cn[C_N] = {"loops", "noview", "surf", "p2", "p1_seen", "p1_new", "p1_nostamp", "skin", "moved", "badbox", "bnd", "bnd_few", "bnd_noview", "bnd_nodepth",
-                                      "bnd_refused", "bnd_draws", "vpdiff", "fb_read", "fb_vis", "fb_hid", "fb_stale", "spot", "runs"};
+                                      "bnd_refused", "bnd_draws", "vpdiff", "fb_read", "fb_vis", "fb_hid", "fb_stale", "spot", "runs", "bnd_conv", "fit_rev"};
 static _Atomic uint64_t g_cn[C_N];
 _Static_assert(C_BADBOX < 16, "the loop's per-draw counters (hz_tls.cn)");
 static inline void CN(int k, uint64_t v) { atomic_fetch_add_explicit(&g_cn[k], v, RLX); }
@@ -238,10 +238,21 @@ void etr_vkn_hiz_loop_end(uint8_t *ctx) {
     memcpy(v.m, t->m, sizeof v.m);
     v.vp[0] = dv.vp.x; v.vp[1] = dv.vp.y; v.vp[2] = dv.vp.width; v.vp[3] = dv.vp.height; v.dr[0] = dv.vp.minDepth; v.dr[1] = dv.vp.maxDepth;
     v.flip = cls == ETR_SORT_C_MIN;   // (LESS: the farthest depth is the largest)
+    v.pctx = i;   // [Р14] (the profiler's compute group of the boundary)
+    // [Р14 2.12] the frontend's matrix is a FORWARD one (near 0), the pre-pass buffer REVERSE (GREATER): s65 hid 0 of 2650 a frame - the
+    // box's depth into the buffer's convention (vkn_hiz_view_fit: d = K / w, an upper bound), or no boundary when it cannot be told
+    const float z0[4] = {v.m[8], v.m[9], v.m[10], v.m[11]};
+    double fa = 0, fb = 0; const int fit = vkn_hiz_view_fit(&v, &fa, &fb);
     { static _Atomic int told; if (!atomic_exchange_explicit(&told, 1, RLX))   // [5.4д 2.12] once: what the test works with (HIDDEN 0 on fast63 - the conventions)
-        LOG("[vkn] pre2 hiz [5.4д]: the first boundary: view rows z (%g %g %g %g) w (%g %g %g %g); viewport %g %g %g %g, depth %g..%g; class %s (flip %d); depth %ux%u format %d",
-            v.m[8], v.m[9], v.m[10], v.m[11], v.m[12], v.m[13], v.m[14], v.m[15], v.vp[0], v.vp[1], v.vp[2], v.vp[3], v.dr[0], v.dr[1], cls == ETR_SORT_C_MIN ? "MIN (LESS)" : "MAX (GREATER)",
-            v.flip, dw, dh, (int)dep.img->d.format); }
+        LOG("[vkn] pre2 hiz [5.4д]: the first boundary: view rows z (%g %g %g %g) w (%g %g %g %g); viewport %g %g %g %g, depth %g..%g; class %s (flip %d); depth %ux%u format %d; "
+            "[Р14] z = %.7g w %+.7g: a %s matrix (depth 0 at w %.6g, 1 at w %.6g) -> %s (the test's z row now %g %g %g %g)",
+            z0[0], z0[1], z0[2], z0[3], v.m[12], v.m[13], v.m[14], v.m[15], v.vp[0], v.vp[1], v.vp[2], v.vp[3], v.dr[0], v.dr[1], cls == ETR_SORT_C_MIN ? "MIN (LESS)" : "MAX (GREATER)",
+            v.flip, dw, dh, (int)dep.img->d.format, fa, fb, fb < 0 ? "FORWARD (d = A + B / w rises with the depth)" : "REVERSE (d falls with the depth)",
+            fa != 0.0 ? -fb / fa : INFINITY, fa != 1.0 ? fb / (1.0 - fa) : INFINITY,
+            fit == VKN_HIZ_FIT_SAME ? "the buffer's convention: kept" : fit == VKN_HIZ_FIT_REV ? "REMAPPED to the reverse buffer: d = K / w (K = -B (1 + rel))" : RED "convention unknown: no boundary",
+            v.m[8], v.m[9], v.m[10], v.m[11]); }
+    if (fit == VKN_HIZ_FIT_NO) { CN(C_BND_CONV, 1); etr_vkn_pre2_hz_emit(i, 0); return; }
+    if (fit == VKN_HIZ_FIT_REV) CN(C_FIT_REV, 1);
     const int vi = atomic_load_explicit(&g_cur[i], RLX);
     v.verify = g_mode == VKN_HIZ_VERIFY || (g_spot > 0 && vi >= 0 && vi < VCTX_N && g_recn[vi] % (uint64_t)g_spot == (uint64_t)(g_spot - 1));
     if (v.verify && g_mode != VKN_HIZ_VERIFY) CN(C_SPOT, 1);
@@ -370,6 +381,14 @@ void etr_vkn_hiz_census(void) {
         (double)d[C_BND_NODEPTH] / fr, (double)d[C_BND_REFUSED] / fr, (double)d[C_RUNS] / fr, (double)d[C_VPDIFF] / fr, (double)g[0] / fr, (double)g[1] / fr,
         g[0] ? 100.0 * (double)g[1] / (double)g[0] : 0.0, (double)g[13] / fr, (double)g[14] / fr, g[2], g[3], g[4], (unsigned long long)atomic_load(&g_cn[C_SPOT]),
         (double)d[C_FB_READ] / fr, d[C_FB_READ] ? 100.0 * (double)d[C_FB_VIS] / (double)d[C_FB_READ] : 0.0);
+    // [Р14 2.12] the conventions: boundaries whose matrix was remapped (forward matrix, reverse buffer) / not made (convention unknown); how
+    // far behind the pyramid the hidden boxes are (q = the tile's farthest d' / the box's nearest d': what a larger margin K would keep); the
+    // largest q of a BAD one (the check: the margin K would have needed at least that factor)
+    {   const uint32_t gq = g[27] + g[28] + g[29] + g[30]; float bq = 0; memcpy(&bq, &s.gpu[26], 4);
+        LOG("%s[vkn] pre2 hiz conv/10s [Р14]: boundaries a frame %.1f with the matrix remapped (forward matrix, reverse buffer), %.1f not made (convention unknown); hidden boxes "
+            "by q = tile's farthest / box's nearest d': <= 1.01 %.1f %%, <= 1.05 %.1f %%, <= 1.25 %.1f %%, more %.1f %% (of %.1f a frame); BAD %u, their largest q %.4g (1 = none; "
+            "> 1: the margin K too small by that factor)", s.gpu[4] ? RED : "", (double)d[C_FIT_REV] / fr, (double)d[C_BND_CONV] / fr, gq ? 100.0 * g[27] / gq : 0.0,
+            gq ? 100.0 * g[28] / gq : 0.0, gq ? 100.0 * g[29] / gq : 0.0, gq ? 100.0 * g[30] / gq : 0.0, (double)gq / fr, s.gpu[4], s.gpu[4] ? (double)bq : 1.0); }
     // [5.4д 2.12] what became of phase 2: commands put into the region's runs (the CPU), gone through by the test (the GPU; behind by at most
     // the frames in flight), visible / hidden; the audit of every DM_VK_NATIVE_PRE2_HIZ_AUDIT-th recording of a slot (exact: LOST must be 0);
     // why nothing is hidden: the pyramid's far-plane tiles, the boxes' screen share, boxes touching a far tile

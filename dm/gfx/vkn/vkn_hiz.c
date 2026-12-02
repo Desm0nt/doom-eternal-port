@@ -6,6 +6,7 @@
 #include "vkn_mt.h"
 #include "vkn_vis.h"
 #include "vkn_drvw.h"
+#include "vkn_mprof.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -15,6 +16,13 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX __ATOMIC_RELAXED
 #include "vkn_hiz_comp.inc"
+#pragma weak vkn_mprof_on
+#pragma weak vkn_mprof_dispatch_
+// [Р14 2.12] the boundary's dispatches as one compute group of the profiler ("gpu by pass": cs=48495a0000000001 - the pyramid, the test
+// and the drains around them; the host tests link no profiler)
+static inline void prof_disp(const vkn_hiz_view *v, VkCommandBuffer cb) {
+    if (v->pctx >= 0 && &vkn_mprof_on && vkn_mprof_on && vkn_mprof_dispatch_) vkn_mprof_dispatch_((uint32_t)v->pctx, cb, 0x48495a0000000001ull);
+}
 _Static_assert(VKN_VIS_RING == 32768, "vkn_hiz.comp's RING_MASK");
 
 typedef struct { VkBuffer b; VkDeviceMemory m; void *cpu; uint64_t size; } hbuf;
@@ -29,6 +37,7 @@ static struct {
     hbuf pyr, st; PFN_vkCmdDrawIndexedIndirectCountKHR dic;
 } g = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static vkn_hiz_stats g_s;
+static vkn_hiz_view g_lastv;   // [Р14] host tests: the last boundary's view
 #define SA(f, v) __atomic_add_fetch(&g_s.f, (v), RLX)
 
 // [5.4д 2.12] no cache of what a set names: fast63 lost the phase-2 draws (GPU tested 6.7 a frame of 3189, HIDDEN 0, the pre-pass 4.8 ->
@@ -45,6 +54,29 @@ enum { CUR_NONE = 0xffffffffu, VER_NONE = 0xffffffffu };   // VER_NONE: a comman
 static uint32_t g_audit = 8;
 void vkn_hiz_audit_set(uint32_t every) { g_audit = every; }
 
+// [Р14 2.12] the matrix into the buffer's convention (vkn_hiz.h)
+int vkn_hiz_view_fit(vkn_hiz_view *v, double *a, double *b) {
+    if (a) *a = 0;
+    if (b) *b = 0;
+    if (!v) return VKN_HIZ_FIT_NO;
+    const float *z = v->m + 8, *w = v->m + 12;
+    for (int k = 0; k < 16; k++) if (!isfinite(v->m[k])) return VKN_HIZ_FIT_NO;
+    const double q = (double)w[0] * w[0] + (double)w[1] * w[1] + (double)w[2] * w[2];
+    if (!(q > 1.0e-12)) return VKN_HIZ_FIT_NO;   // (no w row: not a perspective view)
+    const double A = ((double)z[0] * w[0] + (double)z[1] * w[1] + (double)z[2] * w[2]) / q;
+    double r = 0; for (int k = 0; k < 3; k++) { const double e = (double)z[k] - A * w[k]; r += e * e; }
+    if (r > 1.0e-8 * q) return VKN_HIZ_FIT_NO;   // (z not A x w: not a function of the depth alone)
+    const double B = (double)z[3] - A * w[3];
+    if (a) *a = A;
+    if (b) *b = B;
+    if (!(fabs(B) > 1.0e-12)) return VKN_HIZ_FIT_NO;
+    const int mat_rev = B > 0, buf_rev = !v->flip;   // (d = A + B / w falls with the depth when B > 0; the MAX class: near large)
+    if (mat_rev == buf_rev) return VKN_HIZ_FIT_SAME;
+    if (!buf_rev) return VKN_HIZ_FIT_NO;   // (a reverse matrix, a LESS buffer: not met)
+    const double rel = 2.0e-3 + 4.8e-7 * (fabs((double)z[3]) + fabs(A * w[3])) / fabs(B);
+    v->m[8] = 0.0f; v->m[9] = 0.0f; v->m[10] = 0.0f; v->m[11] = (float)(-B * (1.0 + rel));
+    return VKN_HIZ_FIT_REV;
+}
 void vkn_hiz_config(int mode, int cnt_ext) { g.mode = mode < 0 || mode > 2 ? 0 : mode; g.ext = cnt_ext != 0; }
 int vkn_hiz_mode(void) { return g.mode; }
 void vkn_hiz_stats_get(vkn_hiz_stats *s) {
@@ -181,6 +213,7 @@ void vkn_hiz_rec_begin(vkn_hiz_rec *h, VkCommandBuffer cb, uint32_t slot) {
     if (s->reg.cpu) memset(s->reg.cpu, 0, 4ull * VKN_HIZ_HDR);
 }
 void vkn_hiz_rec_resume(vkn_hiz_rec *h, VkCommandBuffer cb) { if (h) h->cb = cb; }   // (the same recording goes on in cb: nothing reset)
+void vkn_hiz_test_last_view(vkn_hiz_view *v) { if (v) *v = g_lastv; }
 uint32_t *vkn_hiz_test_region(const vkn_hiz_rec *h, uint32_t slot, uint32_t *cap) {
     if (!h || slot >= VKN_MT_RING || !h->s[slot].reg.cpu) { if (cap) *cap = 0; return NULL; }
     if (cap) *cap = h->s[slot].cap;
@@ -246,6 +279,8 @@ int vkn_hiz_boundary(vkn_hiz_rec *h, VkImageView depth, VkImageLayout lay, uint3
     p.flags = (v->flip ? 1u : 0u) | (s->ver[b] ? 2u : 0u) | (s->cmp[b] ? 4u : 0u);
     p.cap = s->cap; p.dw = w; p.dh = hgt; tiles(w, hgt, &p.t0w, &p.t0h, &p.t1w, &p.t1h);
     SA(pyr_tiles, (uint64_t)p.t0w * p.t0h);
+    g_lastv = *v;
+    prof_disp(v, cb);
     // every earlier write (the depth of phase 1, the flags, the last boundary's commands) -> the pyramid; the last test's reads of the pyramid
     mem_dep(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pipe);

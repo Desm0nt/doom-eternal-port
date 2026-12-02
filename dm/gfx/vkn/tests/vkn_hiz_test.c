@@ -457,9 +457,89 @@ static void regrow(int ext) {
     mk_buf_reuse = 0; vkn_hiz_audit_set(8);
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
 }
+// [Р14 2.12] THE GAME'S CONVENTIONS (s65: HIDDEN 0 of 2650 a frame). DOOM Eternal hands a FORWARD matrix (its frontend's: z_clip = A w + B,
+// near 0, far 1 - the s65 rows: A 1.00001, B -0.06015) while its pre-pass depth buffer is REVERSE (GREATER: near large). The scene: the
+// buffer and the oracle in the render's reverse projection (the same near: infinite d = n / dist, or finite d = 1 - d_forward), the test
+// handed the forward matrix of the same camera (float rows, the camera up to 3000 from the origin), boxes as model_vs_pixels. Old (the
+// matrix as it came): hides ~nothing of what the pixels hide (the bug reproduced); fitted (vkn_hiz_view_fit): FALSE CULLS 0, hides most.
+// And the bound's edge: a render near 30 % larger than the frontend's breaks it (false culls - what the device check =2 / SPOT is for).
+static void cam2(double *Mf, double *Mr, int inf, double nr_k, double aspect, double *n_out) {
+    const double yaw = frand(-3.1, 3.1), pitch = frand(-0.8, 0.8), n = frand(0.05, 2.0), fo = 1.0 / tan(frand(0.4, 1.1) / 2), f = n * frand(2000.0, 1.0e5);
+    const double cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch);
+    const double R[16] = {cy, 0, -sy, 0, sy * sp, cp, cy * sp, 0, sy * cp, -sp, cy * cp, 0, 0, 0, 0, 1};
+    const double tx = frand(-3000, 3000), ty = frand(-300, 300), tz = frand(-3000, 3000);
+    const double T[16] = {1, 0, 0, -tx, 0, 1, 0, -ty, 0, 0, 1, -tz, 0, 0, 0, 1};
+    const double A = f / (f - n), B = -f * n / (f - n), nr = n * nr_k;   // forward: z_clip = A w + B (w = -z_view)
+    const double Pf[16] = {fo / aspect, 0, 0, 0, 0, fo, 0, 0, 0, 0, -A, B, 0, 0, -1, 0};
+    const double Ar = -nr / (f - nr), Br = f * nr / (f - nr);                // reverse finite: d = 1 - d_forward (same near, far)
+    const double Pr[16] = {fo / aspect, 0, 0, 0, 0, fo, 0, 0, 0, 0, inf ? 0 : -Ar, inf ? nr : Br, 0, 0, -1, 0};
+    double V[16]; mul4(V, R, T); mul4(Mf, Pf, V); mul4(Mr, Pr, V);
+    if (n_out) *n_out = n;
+}
+// a box as rbox, its centre's reverse depth log-uniform in [0.0003, 0.5] (the game: s65's boxes mostly far - 98.5 % nearer than d 0.5 in the
+// forward convention, i.e. past twice the near plane)
+static void rbox_far(float b[6], const double *M, const double *Mi) {
+    const double nx = frand(-1.2, 1.2), ny = frand(-1.2, 1.2), d = 0.0003 * pow(0.5 / 0.0003, frand(0.0, 1.0));
+    const double c[4] = {nx, ny, d, 1};
+    double p[4]; for (int i = 0; i < 4; i++) p[i] = Mi[4 * i] * c[0] + Mi[4 * i + 1] * c[1] + Mi[4 * i + 2] * c[2] + Mi[4 * i + 3] * c[3];
+    const double q[3] = {p[0] / p[3], p[1] / p[3], p[2] / p[3]}, dist = M[12] * q[0] + M[13] * q[1] + M[14] * q[2] + M[15];
+    const double s = dist * ((rnd() & 3) == 0 ? frand(0.001, 0.01) : frand(0.005, 0.2));
+    for (int i = 0; i < 3; i++) { const double e = s * frand(0.2, 1.0); b[i] = (float)(q[i] - e); b[3 + i] = (float)(q[i] + e); }
+}
+static void game_convention(void) {
+    {   // the fit on the s65 rows (the first boundary's line), and its refusals
+        vkn_hiz_view v; memset(&v, 0, sizeof v);
+        const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, -1.00001f, -3.89417e-07f, 0, 214.942f, -1, -3.89414e-07f, 0, 215};
+        memcpy(v.m, m, sizeof m); v.dr[1] = 1;
+        double a, b; CHECK_EQ(vkn_hiz_view_fit(&v, &a, &b), VKN_HIZ_FIT_REV);
+        CHECK(fabs(a - 1.00001) < 1e-6); CHECK(b < -0.0600 && b > -0.0603);
+        CHECK(v.m[8] == 0 && v.m[9] == 0 && v.m[10] == 0); CHECK(v.m[11] > -b && v.m[11] < -b * 1.01);   // (K = -B (1 + rel): rel 0.2 .. 1 %)
+        printf("fit (s65 rows): A %.7g B %.7g -> K %.7g (rel %.2f %%)\n", a, b, v.m[11], 100.0 * (v.m[11] / -b - 1));
+        memcpy(v.m, m, sizeof m); v.flip = 1; CHECK_EQ(vkn_hiz_view_fit(&v, NULL, NULL), VKN_HIZ_FIT_SAME); CHECK(v.m[8] == m[8]);   // (forward + LESS: kept)
+        const float rv[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0.1f, 0, 0, -1, 0};                                                  // reverse infinite
+        memcpy(v.m, rv, sizeof rv); v.flip = 0; CHECK_EQ(vkn_hiz_view_fit(&v, NULL, NULL), VKN_HIZ_FIT_SAME); CHECK(v.m[11] == 0.1f);
+        memcpy(v.m, rv, sizeof rv); v.flip = 1; CHECK_EQ(vkn_hiz_view_fit(&v, NULL, NULL), VKN_HIZ_FIT_NO);                           // reverse + LESS
+        const float ortho[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -0.01f, 0.5f, 0, 0, 0, 1};
+        memcpy(v.m, ortho, sizeof ortho); v.flip = 0; CHECK_EQ(vkn_hiz_view_fit(&v, NULL, NULL), VKN_HIZ_FIT_NO);                    // no w row
+        const float skew[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0.3f, 0, -1, -0.1f, 0, 0, -1, 0};
+        memcpy(v.m, skew, sizeof skew); CHECK_EQ(vkn_hiz_view_fit(&v, NULL, NULL), VKN_HIZ_FIT_NO);                                  // z not A w
+    }
+    static const uint32_t sz[3][2] = {{200, 120}, {333, 77}, {1280, 720}};
+    // kinds: 0 render infinite (same near), 1 finite (same near / far), 2 infinite with a near 30 % larger than the frontend's
+    for (int kind = 0; kind < 3; kind++) {
+        uint64_t tests = 0, oh = 0, old_cull = 0, old_fc = 0, new_cull = 0, new_fc = 0, refit = 0;
+        for (int t = 0; t < 120; t++) {
+            const uint32_t w = sz[t % 3][0], h = sz[t % 3][1];
+            scene(w, h, 0, 2 + (int)(rnd() % 12));
+            double Mf[16], Mr[16], Mi[16], n; cam2(Mf, Mr, kind != 1, kind == 2 ? 1.3 : 1.0, (double)w / h, &n); inv4(Mi, Mr);
+            vkn_hiz_view vo, vf; view_of(&vo, Mf, w, h, 0, t & 1);
+            vf = vo; refit += vkn_hiz_view_fit(&vf, NULL, NULL) == VKN_HIZ_FIT_REV;
+            vkn_hiz_model_pyr(g_dep, w, h, 0, g_pyr);
+            for (int k = 0; k < 200; k++) {
+                uint32_t e[8]; float b[6]; if (k & 1) rbox_far(b, Mr, Mi); else rbox(b, Mr, Mi, 0);
+                memcpy(e, b, 24); e[6] = 0; e[7] = VKN_HIZ_F_BOX;
+                uint32_t cov; const int ov = oracle(b, Mr, vo.vp, w, h, 0, &cov);
+                const uint32_t mo = vkn_hiz_model_test(e, g_pyr, w, h, &vo, NULL), mf = vkn_hiz_model_test(e, g_pyr, w, h, &vf, NULL);
+                tests++; oh += !ov;
+                if (!mo) { old_cull++; old_fc += ov; }
+                if (!mf) { new_cull++; new_fc += ov; if (ov && kind < 2 && new_fc <= 4) printf("FALSE CULL (fitted) kind %d scene %d box %d covering %u pixels\n", kind, t, k, cov); }
+            }
+        }
+        printf("game conventions (%s): %llu boxes, the pixels hide %llu; the matrix as it came: hidden %llu (false %llu); fitted (%llu of 120 views remapped): hidden %llu "
+               "(%.1f %% of what the pixels hide), FALSE CULLS %llu\n", kind == 0 ? "render infinite, same near" : kind == 1 ? "render finite, same near / far" : "render near 1.3 x the frontend's",
+               (unsigned long long)tests, (unsigned long long)oh, (unsigned long long)old_cull, (unsigned long long)old_fc, (unsigned long long)refit,
+               (unsigned long long)new_cull, oh ? 100.0 * (double)(new_cull - new_fc) / (double)oh : 0.0, (unsigned long long)new_fc);
+        CHECK_EQ(refit, 120);
+        CHECK((old_cull - old_fc) * 3 <= new_cull - new_fc);   // (Р14 reproduced: the old path hides little of it - and only boxes near the near
+                                                               // plane, where forward d is small: with false culls besides)
+        if (kind < 2) { CHECK_EQ(new_fc, 0); CHECK(new_cull * 10 >= oh); }
+        else CHECK(new_fc > 0);                 // (the bound's edge: a larger render near is caught only by the check on the device)
+    }
+}
 int main(void) {
     model_vs_pixels();
     edges();
+    game_convention();
     VkBuffer fb; const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4 * 32768, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     vkCreateBuffer(MK_DEV, &bi, NULL, &fb); g_flagbuf = fb;
     VkMemoryRequirements r; vkGetBufferMemoryRequirements(MK_DEV, fb, &r);

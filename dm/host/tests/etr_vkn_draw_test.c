@@ -1567,6 +1567,10 @@ static void hz_world(void) {
     const uint64_t L = (uint64_t)(uintptr_t)g_hz_world; memcpy(g_hz_arg + 0x18, &L, 8);
 }
 static const float k_hz_m[16] = {(float)(1 / 2.0), 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0};   // (reverse Z, near 1: d = 1 / distance)
+// [Р14 2.12] the game's own kind: the FORWARD matrix of the same camera (near 1, far 10000: z_clip = A w + B, A = f / (f - n), B = -A n) - the
+// buffer stays reverse; the boundary fits it (vkn_hiz_view_fit) and must hide the same boxes
+static const float k_hz_mf[16] = {(float)(1 / 2.0), 0, 0, 0, 0, 1, 0, 0, 0, 0, (float)(-10000.0 / 9999.0), (float)(-10000.0 / 9999.0), 0, 0, -1, 0};
+static int g_hz_fwd;
 static int frame_hz(int slot, int nsurf) {
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
     void *c5 = cbuf(5, slot); g_cb5 = etr_vkn_rec_cb(etr_vkn_rec_cur(c5));
@@ -1616,7 +1620,7 @@ static void run_hiz_case(int mode, int ext) {
     for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
     *(uint64_t *)(B + 0x76a2978) = A(SURF);
     vkn_hiz_reset_all(); vkn_hiz_audit_set(1);   // [5.4д] (every recording audited)
-    etr_vkn_hiz_test_set(mode, 2, 0); etr_vkn_hiz_test_view(k_hz_m);
+    etr_vkn_hiz_test_set(mode, 2, 0); etr_vkn_hiz_test_view(g_hz_fwd ? k_hz_mf : k_hz_m);
     hz_world();
     char seq[256];
     // frames 1..4: every surface "unknown", then "hidden" (the mock writes no flag; a slot's verdicts are read at its next begin - frame 3),
@@ -1667,6 +1671,10 @@ static void run_hiz_case(int mode, int ext) {
         for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) dep[y * 64 + x] = x < 32 ? 0.5f : 0.0f;
         vkn_hiz_model_pyr(dep, 64, 32, 0, pyr);
         vkn_hiz_view v; memset(&v, 0, sizeof v); memcpy(v.m, k_hz_m, sizeof v.m);
+        { vkn_hiz_view lv; vkn_hiz_test_last_view(&lv); CHECK_EQ(lv.flip, 0);   // [Р14] the matrix the boundary handed the GPU: k_hz_m kept, k_hz_mf remapped to d = K / w
+          if (g_hz_fwd) { CHECK(lv.m[8] == 0 && lv.m[10] == 0 && lv.m[11] > 1.0f && lv.m[11] < 1.02f); CHECK_EQ(etr_vkn_hiz_stat("fit_rev"), 1); }
+          else { CHECK(!memcmp(lv.m, k_hz_m, sizeof lv.m)); CHECK_EQ(etr_vkn_hiz_stat("fit_rev"), 0); }
+          memcpy(v.m, lv.m, sizeof v.m); }
         v.vp[0] = 0; v.vp[1] = 32; v.vp[2] = 64; v.vp[3] = -32; v.dr[0] = 0; v.dr[1] = 1; v.verify = mode == 2;
         vkn_hiz_model_boundary(wd, cap, 0, pyr, 64, 32, &v, ext && mode == 1);
         int hidden = 0, drawn_ok = 1;
@@ -1714,6 +1722,7 @@ static void run_hiz1(void) { run_hiz_case(1, 0); }
 static void run_hiz1x(void) { run_hiz_case(1, 1); }
 static void run_hiz2(void) { run_hiz_case(2, 1); }
 static void run_hiz0(void) { run_hiz_case(0, 1); }
+static void run_hiz1f(void) { g_hz_fwd = 1; run_hiz_case(1, 1); g_hz_fwd = 0; }   // [Р14] the game's forward matrix
 static void run_rec1_fold_case(int m) {
     g_p2_r1 = m; run_pre2_case(0);
     if (m == 1) { CHECK(etr_vkn_rec1_stat("fold") >= 40); CHECK(etr_vkn_rec1_stat("draws") >= 80); CHECK_EQ(etr_vkn_rec1_stat("bad"), 0); }
@@ -2558,12 +2567,13 @@ int main(void) {
     { const char *v = out; while ((v = strstr(v, "RUNS case"))) { printf("%.*s\n", (int)strcspn(v, "\n"), v); v++; } }   // [5.16 30.11]
     CHECK(run(run_rec1_min, "run_rec1_min", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL); HAS("[vkn] pre2 min (5.4в): DM_VK_NATIVE_PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=1"); HAS("[vkn] pre2 min/10s [5.4в] (PRE2_MIN=2");   // [5.4в 1.12]
     CHECK(run(run_rec1_min_single, "run_rec1_min_single", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);   // [5.4г 1.12]
-    { static void (*const k_hz[4])(void) = {run_hiz1, run_hiz1x, run_hiz2, run_hiz0}; static const char *const k_hzn[4] = {"run_hiz1", "run_hiz1x", "run_hiz2", "run_hiz0"};
-      for (int k = 0; k < 4; k++) {   // [5.4г 1.12] the two-phase pre-pass
+    { static void (*const k_hz[5])(void) = {run_hiz1, run_hiz1x, run_hiz2, run_hiz1f, run_hiz0}; static const char *const k_hzn[5] = {"run_hiz1", "run_hiz1x", "run_hiz2", "run_hiz1f", "run_hiz0"};
+      for (int k = 0; k < 5; k++) {   // [5.4г 1.12] the two-phase pre-pass; [Р14] run_hiz1f: the game's forward matrix
           CHECK(run(k_hz[k], k_hzn[k], out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
           const char *v = strstr(out, "HIZ "); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v);
           v = strstr(out, "HZOPS"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v);
-          if (k < 3) { HAS("[vkn] pre2 hiz/10s [5.4г]"); HAS("[vkn] pre2 min/10s [5.4г] phase 2"); }
+          if (k < 4) { HAS("[vkn] pre2 hiz/10s [5.4г]"); HAS("[vkn] pre2 min/10s [5.4г] phase 2"); HAS("[vkn] pre2 hiz conv/10s [Р14]"); }
+          if (k == 3) HAS("REMAPPED to the reverse buffer");
       } }
     { const char *v = strstr(out, "PRE2_MIN single"); if (v) printf("%.*s\n", (int)strcspn(v, "\n"), v); }
     CHECK(run(run_rec1_fold, "run_rec1_fold", out, sizeof out) == 0); CHECK(strstr(out, "VAL 0 MK 0") != NULL);

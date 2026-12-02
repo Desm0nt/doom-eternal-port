@@ -23,7 +23,10 @@
 // tested boxes by their rectangle's share of the target (< 1 %, < 10 %, < 50 %, more), [23] tested boxes whose rectangle touches a far tile
 // (the farthest depth there is the far plane: such a box can never be hidden), [24] tested boxes whose nearest d' > 0.5, [25] whose
 // rectangle's farthest d' > 0.5 (the box's depth and the buffer's in one convention: both mostly small with reverse Z, both mostly large
-// without - one large and the other small says the view's matrix and the depth buffer disagree).
+// without - one large and the other small says the view's matrix and the depth buffer disagree). [Р14 2.12] q = occ / dn of a hidden box
+// (how far behind the pyramid it is, d' units: 1.25 = the box's nearest depth 25 % farther than the tile's farthest with reverse Z):
+// [27..30] hidden boxes by q <= 1.01, <= 1.05, <= 1.25, more; a verified boundary keeps q of each hidden one in its entry's word 0 (the box
+// is not read after the test) and the check puts the largest q of a BAD one into [26] (float bits, atomicMax: positive floats order as uints).
 //   regenerate (Git Bash; SDK = the Bin folder of the Vulkan SDK 1.4.363.1):
 //   glslangValidator -V --target-env vulkan1.0 -S comp -o a.spv vkn_hiz.comp && spirv-opt --strip-debug a.spv -o a.spv   (-> vkn_hiz_comp.inc)
 layout(local_size_x = 64) in;
@@ -41,7 +44,7 @@ layout(push_constant) uniform P {
 const uint HDR = 64u, T0 = 8u, T1 = 64u, LOOP = 256u, RING_MASK = 32767u;   // (vkn_vis.h VKN_VIS_RING - 1)
 shared float s_m[64];
 shared uint s_v[64];
-shared uint s_tested, s_hid, s_far, s_big, s_nobox, s_vis, s_e, s_tfar, s_h[4], s_dn5, s_oc5;
+shared uint s_tested, s_hid, s_far, s_big, s_nobox, s_vis, s_e, s_tfar, s_h[4], s_dn5, s_oc5, s_q[4];
 float dval(float d) { return (pc.flags & 1u) != 0u ? 1.0 - d : d; }
 uint ent(uint j) { return HDR + pc.cap + 8u * j; }
 // 1 = can be seen, 0 = hidden behind the pyramid
@@ -85,7 +88,13 @@ uint test_box(uint j) {
     if (dn > 0.5) atomicAdd(s_dn5, 1u);
     if (occ > 0.5 && occ <= 1.0) atomicAdd(s_oc5, 1u);
     const float eps = 1.0e-6 + 1.0e-5 * abs(dn);   // (> one D24 step; the CPU's matrix against the vertex stage's arithmetic)
-    if (dn < occ - eps) { atomicAdd(s_hid, 1u); return 0u; }
+    if (dn < occ - eps) {
+        atomicAdd(s_hid, 1u);
+        const float q = occ / max(dn, 1.0e-30);   // [Р14]
+        atomicAdd(s_q[q <= 1.01 ? 0 : q <= 1.05 ? 1 : q <= 1.25 ? 2 : 3], 1u);
+        if ((pc.flags & 2u) != 0u) r.w[e] = floatBitsToUint(q);
+        return 0u;
+    }
     return 1u;
 }
 void main() {
@@ -110,7 +119,7 @@ void main() {
         return;
     }
     if (pc.step == 2u) {   // the test of run run0 + wg.x
-        if (li == 0u) { s_tested = 0u; s_hid = 0u; s_far = 0u; s_big = 0u; s_nobox = 0u; s_vis = 0u; s_tfar = 0u; s_dn5 = 0u; s_oc5 = 0u; s_h[0] = 0u; s_h[1] = 0u; s_h[2] = 0u; s_h[3] = 0u; }
+        if (li == 0u) { s_tested = 0u; s_hid = 0u; s_far = 0u; s_big = 0u; s_nobox = 0u; s_vis = 0u; s_tfar = 0u; s_dn5 = 0u; s_oc5 = 0u; s_h[0] = 0u; s_h[1] = 0u; s_h[2] = 0u; s_h[3] = 0u; s_q[0] = 0u; s_q[1] = 0u; s_q[2] = 0u; s_q[3] = 0u; }
         barrier();
         const uint rw = r.w[HDR + pc.run0 + gl_WorkGroupID.x], first = rw & 0xfffffu, n = rw >> 20u;
         const uint CMD = HDR + 9u * pc.cap, OUT = HDR + 14u * pc.cap, CNT = HDR + 19u * pc.cap, VER = HDR + 20u * pc.cap;
@@ -151,6 +160,7 @@ void main() {
             if (s_tfar != 0u) atomicAdd(st[23], s_tfar);
             if (s_dn5 != 0u) atomicAdd(st[24], s_dn5);
             if (s_oc5 != 0u) atomicAdd(st[25], s_oc5);
+            for (uint k = 0u; k < 4u; k++) if (s_q[k] != 0u) atomicAdd(st[27u + k], s_q[k]);   // [Р14]
         }
         return;
     }
@@ -162,6 +172,6 @@ void main() {
         atomicAdd(st[2], 1u);
         if (r.w[HDR + 20u * pc.cap + j] != 0u) return;
         atomicAdd(st[3], 1u);
-        if (flag[stp & RING_MASK] == stp) { const uint b = atomicAdd(st[4], 1u); if (b < 8u) st[5u + b] = j; }
+        if (flag[stp & RING_MASK] == stp) { const uint b = atomicAdd(st[4], 1u); if (b < 8u) st[5u + b] = j; atomicMax(st[26], r.w[e]); }   // [Р14] (q of the test, word 0)
     }
 }
