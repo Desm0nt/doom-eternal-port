@@ -127,6 +127,68 @@ _dm_gate:
     add sp, sp, #800
     ret
 
+// 4) [ETERNAL 6.3, 3.12] dm_tick_fast + 128 * N (N = 0..28): DM_NATIVE_TIME (hle_ntime.c). A rewritten counter-read gate block
+//    (stp x29, x30 / x30 = this routine / blr x30 / ldp x29, x30 / b back) lands here with lr = the block's return point, the
+//    guest's x29 / x30 saved on the stack by the block. State word clear: xN = (CNTVCT x multiplier >> 32) - offset, the guest's 19.2 MHz
+//    tick, and return (x29 is a scratch here: the block's ldp restores it). The state is loaded again after the counter read and the
+//    read retried if it changed: a thread preempted between the two across a freeze / thaw would otherwise pair an old offset with a
+//    later counter. Slow bit set (frozen / paused / DM_DETCLOCK / census): restore the scratch pair and branch to dm_gate with lr
+//    unchanged = the full gate, as if the block had called it. Only the scratch pair (x16 / x17, or x14 / x15 when N is 16 or 17), x29
+//    and xN are written; no flag-setting instruction (eor / cbnz / tbnz), no vector register.
+.macro DM_TICK_FAST rd, ra, rb
+    .p2align 7
+    stp x\ra, x\rb, [sp, #-16]!
+    adrp x\rb, _dm_tick_state@PAGE
+    add x\rb, x\rb, _dm_tick_state@PAGEOFF
+8:  ldar x\ra, [x\rb]
+    tbnz x\ra, #63, 9f
+    mrs x\rd, cntvct_el0
+    ldr x29, [x\rb]
+    eor x29, x29, x\ra
+    cbnz x29, 8b
+    ldr x29, [x\rb, #8]
+    mul x\rb, x\rd, x29
+    umulh x\rd, x\rd, x29
+    extr x\rd, x\rd, x\rb, #32
+    sub x\rd, x\rd, x\ra
+    ldp x\ra, x\rb, [sp], #16
+    ret
+9:  ldr x29, [sp, #16]                 // the guest's x29 (the block's stp) for dm_gate: a retried read left the eor in it
+    ldp x\ra, x\rb, [sp], #16
+    b _dm_gate
+.endm
+    .globl _dm_tick_fast
+    .p2align 7
+_dm_tick_fast:
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    DM_TICK_FAST \n, 16, 17
+    .endr
+    DM_TICK_FAST 16, 14, 15
+    DM_TICK_FAST 17, 14, 15
+    .irp n, 18,19,20,21,22,23,24,25,26,27,28
+    DM_TICK_FAST \n, 16, 17
+    .endr
+
+// 5) dm_tick_bench(n, fn): n counter reads through fn exactly as a rewritten block makes them (hle_ntime.c, DM_TIME_CENSUS=1 only):
+//    fn = dm_gate (dm_tick_bench_ret is registered as a cntpct gate of x0) or dm_tick_fast (x0).
+    .globl _dm_tick_bench
+    .globl _dm_tick_bench_ret
+    .p2align 2
+_dm_tick_bench:
+    stp x29, x30, [sp, #-32]!
+    stp x19, x20, [sp, #16]
+    mov x19, x0
+    mov x20, x1
+1:  stp x29, x30, [sp, #-16]!
+    blr x20
+_dm_tick_bench_ret:
+    ldp x29, x30, [sp], #16
+    subs x19, x19, #1
+    b.ne 1b
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
 // 3) dm_thread_enter(entry, arg, sp)：客体线程起点。切到 SDK 给的客体栈，x0 = 参数调入口；
 //    Horizon 线程须经 ExitThread 退出，入口返回即报错。
 // 3) dm_thread_enter(entry, arg, sp): guest thread start. Switch to the guest stack given by the SDK and call entry with x0 = argument;
