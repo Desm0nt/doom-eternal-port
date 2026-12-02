@@ -81,13 +81,21 @@ uint64_t vkn_mtf_queue(uint32_t ctx);
 uint64_t vkn_mtf_queued(void);              // the newest serial queued (what a fence of the engine's queue covers)
 int vkn_mtf_flush(void);                    // submits the frame list (up to the first closed gate); 0 = ok
 int vkn_mtf_done(uint64_t serial);          // 1 = finished on the GPU (0 = done from the start)
-// 1 = done within timeout_ns (UINT64_MAX = no limit; capped at 5 s, after which the device counts as hung); 0 = not done.
+uint64_t vkn_mtf_completed(void);           // [5.5f.8 2.12] the newest serial with everything up to it finished (polls the fences first)
+// 1 = done within timeout_ns (UINT64_MAX = no limit); 0 = not done. [5.5f.1 2.12] "done" = every serial up to it confirmed by its fence, its
+// submit failed / dropped (never on the GPU), or the device lost - never a timeout: a wait without a limit is reported once after 5 s (red,
+// fence_timeouts, the safe-mode ladder) and waits on until the fence signals or VK_ERROR_DEVICE_LOST.
 // Flushes / forces a gate when serial is not submitted yet and timeout_ns > 0.
 int vkn_mtf_wait(uint64_t serial, uint64_t timeout_ns);
 // [fps 29.11] the calling thread's time spent in vkn_mtf_wait / vkn_mtf_wait_mark (and the ring wait of vkn_mtf_begin, which waits through it), ns
 // since the thread started: the native frame's CPU time leaves out these GPU waits of its recording threads (hle_etr_vkn_frame.c)
 uint64_t vkn_mtf_thread_wait_ns(void);
 void vkn_mtf_poke(void);                    // a gate's word may have changed: submit what opened
+// [5.5f.2 2.12] the GPU-waited gates (cfg.gpu_gate): set the ones whose word holds the value, force the ones closed for gate_ms - what any GPU
+// poll does. The presenter calls it between the slices of its GPU waits (dm/gfx/vkn/vkn_qwait.h: vkQueueWaitIdle / its present fence), which
+// it makes WITHOUT the queue lock: the cycle presenter (queue lock) -> GPU (gate) -> host event (this mutex) -> submitter (holds this mutex,
+// waits for the queue lock) cannot close. The caller holds no lock of vkn_mtf's and not the queue lock.
+void vkn_mtf_gate_tick(void);
 // Records fn(cb, arg) into the prologue (the next submit runs it first). 0 = recorded, -1 = no device / failure.
 typedef void (*vkn_mtf_pro_fn)(VkCommandBuffer cb, void *arg);
 int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg);
@@ -126,6 +134,9 @@ typedef struct vkn_mtf_stats {
     // closed (they run after that tail: before it at gpu_gate 0), presents that waited for a gate on the CPU (any mode)
     uint64_t gg_gates, gg_open_poke, gg_open_poll, gg_forced, gg_closed_ns, gg_closed_max_ns, gg_fallback, gg_pro_behind, presents_waited;
     uint64_t splits, split_fail, split_dropped, chained, chain_lost;   // [P3] vkn_mtf_split done / refused / dropped by a begin; chain items listed / lost
+    // [5.5f.1 2.12] submits counted finished by a device loss (VK_ERROR_DEVICE_LOST anywhere: a latch); [5.5f.2] vkn_mtf_gate_tick calls (the
+    // presenter's GPU waits without the queue lock). fence_timeouts above: submits not finished after the cap - still held, never done
+    uint64_t fence_lost, gate_ticks;
 } vkn_mtf_stats;
 // [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
 // carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,
@@ -141,7 +152,8 @@ int vkn_mtf_stamps_take(vkn_mtf_stamp *out, int cap);
 // [С4/1 fast28 26.11] The first failing vkQueueSubmit (or present) calls fn ONCE (under the queue state's mutex: fn must not call vkn_mtf;
 // it logs): the VkResult, the contexts whose buffers that submit carried (bit mask; 0 = a submit of no context: prologue / present),
 // what (0 submit, 1 present). lost_stop 1: after VK_ERROR_DEVICE_LOST nothing is submitted or presented any more (items count as done,
-// the present sleeps a frame) - no endless failing frames, one red line. Names: vkn_mtf_result_name.
+// the present sleeps a frame) - no endless failing frames, one red line. Names: vkn_mtf_result_name. [5.5f.1 2.12] Whatever lost_stop says,
+// VK_ERROR_DEVICE_LOST (a submit, the present, a fence wait) latches the completion model: submits in flight count as finished.
 typedef void (*vkn_mtf_fail_fn)(int result, uint32_t ctx_mask, int what);
 void vkn_mtf_set_fail_hook(vkn_mtf_fail_fn fn, int lost_stop);
 int vkn_mtf_lost(void);

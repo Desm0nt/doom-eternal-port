@@ -15,6 +15,9 @@ static vkn_heap_stats g_st;                                // under g_mu (sample
 static _Atomic uint64_t a_hgen;   // [ETERNAL 5.15г] bumped after every change of an entry's mirror (vkn_heap_gen)
 static _Atomic uint64_t a_samp_gets, a_samp_ref, a_heaps, a_hwrites, a_hout, a_mod_live, a_mod_made, a_mod_ref, a_mod_bytes;
 void vkn_heap_set_grace_ms(uint32_t ms) { g_grace_ms = ms; }
+// [5.5f.8 2.12] route B's frame core (vkn_mtf.c; weak: other links / host tests without it release by the clock alone, as before)
+extern uint64_t vkn_mtf_queued(void) __attribute__((weak));
+extern uint64_t vkn_mtf_completed(void) __attribute__((weak));
 static VkDevice dev(void) { const vkn_dev *d = vkn_device(); return d ? d->dev : VK_NULL_HANDLE; }
 
 // ---------------------------------------------------------------- formats
@@ -226,16 +229,22 @@ void vkn_img_release(vkn_img *im) {
     if (!im) return;
     pthread_mutex_lock(&g_mu);
     im->release_ns = vkn_now_ns(); im->next = g_rel; g_rel = im;
+    im->release_serial = vkn_mtf_queued ? vkn_mtf_queued() : 0;   // [5.5f.8] every submit queued so far may still use it (review 24)
     g_st.imgs_live--; g_st.imgs_released++; g_st.imgs_pending++; g_st.need_bytes -= im->need;
     if (im->bound) { g_st.bound_live--; if (!im->grp) g_st.bound_bytes -= im->need; } else { g_st.lazy_live--; g_st.lazy_bytes -= im->need; }   // [3.1] a group's bytes go with the group
     pthread_mutex_unlock(&g_mu);
 }
+// [5.5f.8 2.12] (review 24) an image goes after the grace AND once the GPU finished every submit queued before its release (vkn_mtf_done:
+// confirmed fences only since 5.5f.1): the clock alone freed it under a submit still running past the grace. A force (teardown) frees all.
+// (vkn_mtf_completed before g_mu: vkn_mtf's prologue callbacks run under its mutex and may take g_mu)
 void vkn_heap_collect(int force) {
-    const uint64_t now = vkn_now_ns(), grace = (uint64_t)g_grace_ms * 1000000ull;
+    const uint64_t now = vkn_now_ns(), grace = (uint64_t)g_grace_ms * 1000000ull, fin = vkn_mtf_completed ? vkn_mtf_completed() : UINT64_MAX;
     pthread_mutex_lock(&g_mu);
     for (vkn_img **pp = &g_rel; *pp;) {
         vkn_img *im = *pp;
-        if (force || now - im->release_ns >= grace) { *pp = im->next; img_destroy(im); } else pp = &im->next;
+        const int due = force || now - im->release_ns >= grace;
+        const int gpu = force || im->release_serial <= fin;
+        if (due && gpu) { *pp = im->next; img_destroy(im); } else { if (due) g_st.imgs_held_gpu++; pp = &im->next; }
     }
     // empty chunks beyond the first of their type go back
     for (uint32_t i = 0; i < g_nch; i++) {

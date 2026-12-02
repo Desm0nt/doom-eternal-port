@@ -206,6 +206,11 @@ static mk_ev *mk_evs; static uint64_t mk_seq, mk_ev_base;   // entries [mk_ev_ba
 static int mk_validate_on, mk_val_errors, mk_fence_hold, mk_fence_stuck;
 static uint64_t mk_sub_seq;                                    // submissions so far
 static int mk_fail_begin, mk_fail_end, mk_fail_submit, mk_fail_dset, mk_fail_cpool;   // the next N calls fail
+// [ETERNAL 5.5f 2.12] mk_fail_submit_r: the VkResult of a failing vkQueueSubmit (0 = VK_ERROR_DEVICE_LOST, as before); mk_fence_lost: a wait on a
+// pending fence returns VK_ERROR_DEVICE_LOST (the GPU is reset: everything finishes); mk_park_wait 1: the next vkWaitForFences with a timeout on a
+// pending fence parks inside the call (mk_park_wait = 2) until the test sets 0 (a waiter that stays in the driver); mk_qlock_mu: a real mutex
+// behind dm_present_queue_lock (the presenter's render_mutex) - all read under mk_mu
+static int mk_fail_submit_r MK_U, mk_fence_lost MK_U, mk_park_wait MK_U; static pthread_mutex_t *mk_qlock_mu MK_U;
 static uint64_t mk_ts_clock;
 static mk_ev *mk_log(VkCommandBuffer cb, int op) {   // under mk_mu; never NULL
     static mk_ev spare;
@@ -296,9 +301,14 @@ int dm_vk_handles(VkInstance *i, VkPhysicalDevice *p, VkDevice *d, VkQueue *q, u
 #define MK_DEV ((VkDevice)(uintptr_t)0x3330)
 #define MK_PHYS ((VkPhysicalDevice)(uintptr_t)0x2220)
 #define MK_QUEUE ((VkQueue)(uintptr_t)0x4440)
-void dm_present_queue_lock(void) { pthread_mutex_lock(&mk_mu); mk_qlock_depth++; mk_qlocks++; pthread_mutex_unlock(&mk_mu); }
+void dm_present_queue_lock(void) {
+    pthread_mutex_lock(&mk_mu); pthread_mutex_t *m = mk_qlock_mu; pthread_mutex_unlock(&mk_mu);
+    if (m) pthread_mutex_lock(m);   // [ETERNAL 5.5f] (outside mk_mu: the holder may wait in the mock)
+    pthread_mutex_lock(&mk_mu); mk_qlock_depth++; mk_qlocks++; pthread_mutex_unlock(&mk_mu);
+}
 void dm_present_queue_unlock(void) {
-    pthread_mutex_lock(&mk_mu); if (mk_qlock_depth <= 0) mk_err("queue unlock without lock"); else mk_qlock_depth--; pthread_mutex_unlock(&mk_mu);
+    pthread_mutex_lock(&mk_mu); if (mk_qlock_depth <= 0) mk_err("queue unlock without lock"); else mk_qlock_depth--; pthread_mutex_t *m = mk_qlock_mu; pthread_mutex_unlock(&mk_mu);
+    if (m) pthread_mutex_unlock(m);
 }
 
 // ---------------------------------------------------------------- physical device
@@ -706,7 +716,11 @@ VkResult vkCreateFence(VkDevice d, const VkFenceCreateInfo *ci, const VkAllocati
 }
 VkResult vkResetFences(VkDevice d, uint32_t n, const VkFence *f) {
     (void)d; pthread_mutex_lock(&mk_mu);
-    for (uint32_t i = 0; i < n; i++) { mk_obj *o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE); if (!o) mk_err("reset of a dead fence"); else o->signaled = 0; }
+    for (uint32_t i = 0; i < n; i++) {
+        mk_obj *o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE);
+        if (!o) mk_err("reset of a dead fence");
+        else { if (o->pend_seq) mk_err("vkResetFences of a fence still in flight"); o->signaled = 0; }   // [ETERNAL 5.5f] (VUID-vkResetFences-pFences-01123)
+    }
     pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
 // The GPU finishes every submission up to sequence s (queue order): their fences signal, their command buffers leave flight. Under mk_mu.
@@ -732,14 +746,30 @@ VkResult vkWaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all,
             if (timeout) { pthread_mutex_unlock(&mk_mu); struct timespec ts = {0, timeout < 100000 ? (long)timeout : 100000}; nanosleep(&ts, NULL); pthread_mutex_lock(&mk_mu); }
             continue;
         }
+        if (o && !o->signaled && o->pend_seq && timeout && mk_park_wait == 1) {   // [ETERNAL 5.5f] a waiter that stays in the driver
+            mk_park_wait = 2;
+            while (mk_park_wait == 2) { pthread_mutex_unlock(&mk_mu); struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); pthread_mutex_lock(&mk_mu); }
+            o = mk_find((uint64_t)(uintptr_t)f[i], MK_FENCE);
+        }
+        if (o && !o->signaled && o->pend_seq && mk_fence_lost) { mk_gpu_done_upto(~0ull); r = VK_ERROR_DEVICE_LOST; continue; }   // [ETERNAL 5.5f]
         if (o && !o->signaled && o->pend_seq) {   // in flight (mk_fence_hold): the GPU finishes it now, unless it is stuck
             mk_ev *e = mk_log(VK_NULL_HANDLE, MK_E_WAIT); e->a[0] = (uint64_t)(uintptr_t)f[i];
-            if (mk_fence_stuck) { r = VK_TIMEOUT; continue; }
+            if (mk_fence_stuck) {   // [ETERNAL 5.5f] (a stuck wait takes up to 1 ms of its timeout: no busy loop of the waiter)
+                r = VK_TIMEOUT;
+                if (timeout) { pthread_mutex_unlock(&mk_mu); struct timespec ts = {0, timeout < 1000000 ? (long)timeout : 1000000}; nanosleep(&ts, NULL); pthread_mutex_lock(&mk_mu); }
+                continue;
+            }
             mk_fence_waits++; mk_gpu_done_upto(o->pend_seq);
         }
         if (!o || !o->signaled) { mk_err("wait on a fence that is never signalled"); r = VK_TIMEOUT; }
     }
     pthread_mutex_unlock(&mk_mu); return r;
+}
+// [ETERNAL 5.5f] everything submitted finishes; behind an unset event the GPU waits (the caller waits with it, as a real queue would)
+VkResult vkQueueWaitIdle(VkQueue q) {
+    (void)q; pthread_mutex_lock(&mk_mu);
+    while (mk_nblk) { pthread_mutex_unlock(&mk_mu); struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); pthread_mutex_lock(&mk_mu); }
+    mk_gpu_done_upto(~0ull); pthread_mutex_unlock(&mk_mu); return VK_SUCCESS;
 }
 VkResult vkGetFenceStatus(VkDevice d, VkFence f) {
     (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find((uint64_t)(uintptr_t)f, MK_FENCE); VkResult r = VK_ERROR_DEVICE_LOST;
@@ -761,7 +791,7 @@ static int mk_no_events MK_U;   // [ETERNAL 2.13] 1: vkGetDeviceProcAddr hands o
 static int mk_event_hold MK_U; static uint64_t mk_events_set MK_U;
 VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fence) {
     pthread_mutex_lock(&mk_mu);
-    if (mk_fail_submit > 0) { mk_fail_submit--; pthread_mutex_unlock(&mk_mu); return VK_ERROR_DEVICE_LOST; }
+    if (mk_fail_submit > 0) { mk_fail_submit--; pthread_mutex_unlock(&mk_mu); return mk_fail_submit_r ? (VkResult)mk_fail_submit_r : VK_ERROR_DEVICE_LOST; }
     if (q != MK_QUEUE) mk_err("submit to queue %p", (void *)q);
     if (mk_qlock_depth != 1) mk_err("vkQueueSubmit outside the queue lock (depth %d)", mk_qlock_depth);
     const uint64_t s = ++mk_sub_seq;
