@@ -203,6 +203,9 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         void dm_alias_describe(uint64_t) __attribute__((weak)); if (dm_alias_describe) dm_alias_describe((uint64_t)(uintptr_t)si->si_addr);
         void nvn_dirty_describe(const void *) __attribute__((weak)); if (nvn_dirty_describe) nvn_dirty_describe(si->si_addr);
         void dm_nvn_trace_dump(void) __attribute__((weak)); if (dm_nvn_trace_dump) dm_nvn_trace_dump();
+        // [7.4 3.12] the GPU safe-mode ladder (hle_etr_safe.c): a crash in the GPU driver / on a graphics thread counts for the next start
+        void dm_safe_crash_classify(int, uint64_t, uint64_t, uint64_t) __attribute__((weak));
+        if (dm_safe_crash_classify) dm_safe_crash_classify(sig, (uint64_t)(uintptr_t)si->si_addr, UC_PC(uc), UC_LR(uc));
     }
 #endif
     if (g_dump_hook) g_dump_hook();

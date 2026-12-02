@@ -21,6 +21,10 @@ extern int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, u
 extern int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) __attribute__((weak));
 // The safe-mode ladder (gfx/vulkan/engine/xbg_safe_mode.inc; weak): a lost device / a fence that never signals, once per process.
 extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
+// [ETERNAL 7.4 3.12] route B's ladder (host/hle_etr_safe.c; weak): the test DM_GFX_FAKE_GPU_CRASH before a submit (1 = fail it with
+// VK_ERROR_DEVICE_LOST, 2 = count a fence that never signalled; rec raises SIGBUS inside), and the note for the app after a device loss
+extern int vkn_safe_fake_submit(void) __attribute__((weak));
+extern void vkn_safe_note_lost(const char *where) __attribute__((weak));
 
 enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64, STAMPS = 32 };
 enum { FENCE_CAP_NS = 5000000000ull };
@@ -107,8 +111,13 @@ static void fail_note(VkResult r, int what) {
 // [5.5f.1 2.12] VK_ERROR_DEVICE_LOST seen anywhere (a submit, the present, a fence wait / status): a latch, whatever FAULTCHECK says - every
 // submit in flight counts as finished (the GPU runs nothing any more; its fences may never signal) and later ones as soon as they are made.
 // lost_stop (FAULTCHECK bit 4) also stops submits and presents (vkn_mtf_lost), as before. Under mu.
+static void safe_count(const char *what, VkResult r);
 static void dev_lost_locked(const char *where) {
-    if (!g.dev_lost) { g.dev_lost = 1; vkn_logf(RED "mtf: VK_ERROR_DEVICE_LOST at %s: every submit in flight counts as finished from now on (the GPU is gone)", where); }
+    if (!g.dev_lost) {
+        g.dev_lost = 1; vkn_logf(RED "mtf: VK_ERROR_DEVICE_LOST at %s: every submit in flight counts as finished from now on (the GPU is gone)", where);
+        safe_count(where, VK_ERROR_DEVICE_LOST);   // [7.4] a loss seen by a fence wait / status counts too (once per process: the ladder's record)
+        if (vkn_safe_note_lost) vkn_safe_note_lost(where);
+    }
     if (g.lost_stop && !atomic_load(&g.lost)) {
         atomic_store_explicit(&g.lost, 1, memory_order_release); g.st.lost = 1;
         vkn_logf(RED "mtf: GPU LOST (VK_ERROR_DEVICE_LOST): nothing is submitted or presented from now on (DM_VK_NATIVE_FAULTCHECK bit 4); the game must be restarted");
@@ -330,7 +339,10 @@ static int submit_x_locked(VkCommandBuffer *bufs, uint32_t nb, uint32_t nitems, 
     if (vkResetFences(g.dev, 1, &s->fence) != VK_SUCCESS) { ST(submit_fail, 1); return submit_fail_locked(pro); }
     const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = k, .pCommandBuffers = all};
     const uint64_t t_sub = g.tl || st >= 0 ? vkn_now_ns() : 0;
-    vkn_queue_lock(); const VkResult r = vkQueueSubmit(g.queue, 1, &si, s->fence); vkn_queue_unlock();
+    const int fake = vkn_safe_fake_submit ? vkn_safe_fake_submit() : 0;   // [7.4] the safe-mode test (nothing unless DM_GFX_FAKE_GPU_CRASH armed it)
+    if (fake == 2) safe_count("vkWaitForFences (test DM_GFX_FAKE_GPU_CRASH=hang)", VK_TIMEOUT);
+    VkResult r = VK_ERROR_DEVICE_LOST;
+    if (fake != 1) { vkn_queue_lock(); r = vkQueueSubmit(g.queue, 1, &si, s->fence); vkn_queue_unlock(); }
     if (r != VK_SUCCESS) {
         ST(submit_fail, 1); safe_count("vkQueueSubmit", r);
         if (g.red_fail++ < 16) vkn_logf(RED "mtf: vkQueueSubmit of %u buffers (contexts %#x) failed (%s, VkResult %d): their work is lost, waits on them return", k, g.cur_mask, vkn_mtf_result_name((int)r), (int)r);
