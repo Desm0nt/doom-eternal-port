@@ -614,10 +614,12 @@ VkResult vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, 
     *out = (VkPipelineCache)(uintptr_t)h; return VK_SUCCESS;
 }
 static int mk_pipe_fail_calls;
+static int mk_fail_pipe MK_U;   // [ETERNAL 5.5f.6] the next N vkCreateGraphicsPipelines fail with VK_ERROR_OUT_OF_HOST_MEMORY (a temporary failure)
 static int mk_smod_check;   // [ETERNAL 1.3] 1 = a graphics pipeline's stage modules must be live mock modules (tests of real modules only)
 VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
     (void)a; mk_dev_check(d, "vkCreateGraphicsPipelines");
     if (n != 1) mk_err("vkCreateGraphicsPipelines: %u at once", n);
+    if (__atomic_load_n(&mk_fail_pipe, __ATOMIC_RELAXED) > 0 && __atomic_sub_fetch(&mk_fail_pipe, 1, __ATOMIC_RELAXED) >= 0) { __atomic_add_fetch(&mk_pipe_fail_calls, 1, __ATOMIC_RELAXED); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY; }
     for (uint32_t i = 0; i < ci->stageCount; i++) if (ci->pStages[i].module == MK_BAD_MODULE) { mk_pipe_fail_calls++; *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
     pthread_mutex_lock(&mk_mu);
     if (!mk_find((uint64_t)(uintptr_t)ci->layout, MK_PL)) mk_err("graphics pipeline with a dead layout");

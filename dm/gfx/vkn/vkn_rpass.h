@@ -303,6 +303,16 @@ void vkn_rp_note_vp(vkn_rp_rec *r, int tighter);   // after a draw's vkn_rp_insi
 // The last atlas instance as text (its begins' areas, its draws' rectangles; for the census line). Returns the length.
 int vkn_rp_sa_last(char *buf, int cap);
 
+// [5.5f.9 2.12] (review 28, 29) the framebuffers of a context: DM_VK_NATIVE_FBCACHE (the game side sets it; default 1 here too).
+//   1  a cache per context keyed by (render pass, size, the views and their images' serials vkn_img.uid): a pass begin that finds its key
+//      takes that framebuffer (no vkCreateFramebuffer); an entry remembers the ring slots whose recording used it (cleared at that slot's
+//      next vkn_rp_rec_begin: the GPU finished it) and goes when no slot holds it and this context did not use it for VKN_RP_FB_AGE
+//      recordings (an image gone: its views die with it, the entry is never matched again - its serial is not reused - and ages out), or
+//      when more than VKN_RP_FB_SOFT entries are idle (the oldest first). Exact: the same object the create would make.
+//   0  as before: one framebuffer a begin, all of a slot destroyed at its next begin (the list grows: no limit of 128 a recording).
+enum { VKN_RP_FB_AGE = 8, VKN_RP_FB_SOFT = 64 };
+void vkn_rp_fbcache_set(int on);
+int vkn_rp_fbcache(void);
 typedef struct vkn_rp_stats {
     uint64_t begins, ends, sets, reopen_same, clears_folded, clears_att, clears_img, clear_only_passes, clears_mask, clears_lost;
     uint64_t inits, zero_fills, no_targets, no_view, no_memory, size_mismatch, rp_made, rp_fail, fb_made, fb_fail, draws_inside, outside_ends;
@@ -336,6 +346,7 @@ typedef struct vkn_rp_stats {
     // pass's depth and write depth / stencil only / not known apart
     uint64_t fx_why[VKN_RP_WHY_N][VKN_RP_FX_CTX], fx_end[VKN_RP_FX_N][VKN_RP_FX_CTX];
     uint64_t fx_kept_fb, fx_kept_ro, fx_would_fb, fx_would_ro, fx_kept_bytes, fx_would_bytes, fx_rw[3];
+    uint64_t fb_hits, fb_evicted, fb_ns, fb_live;   // [5.5f.9] begins that found their framebuffer; destroyed by age / the cap; ns in vkCreate / vkDestroyFramebuffer; alive now
 } vkn_rp_stats;
 void vkn_rp_stats_get(vkn_rp_stats *s);
 // [3.3 26.11] the warm-up (dm/host/hle_etr_vkn_warm.c): the formats / samples of a render pass this file made (rp, ncolor, color, depth,

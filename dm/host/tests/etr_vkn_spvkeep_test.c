@@ -146,6 +146,9 @@ int main(void) {
     CHECK(strcmp(ref, "?") && strncmp(ref, "0:", 2));
     CHECK(run(run_k0, "run_k0", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("[vkn] spir-v (1.3): DM_VK_NATIVE_SPV_KEEP=0, budget 0 MB");
     HAS("key only (SPV_KEEP=0) ");
+    {   // [5.5f.10 / review 11] the key registration took every key from its header alone (no bundle read for it)
+        const unsigned long long ko = num_after(out, "key only (SPV_KEEP=0) "), hd = num_after(out, "[5.5f.10] headers only ");
+        CHECK(ko >= 3 && hd == ko); if (hd != ko) printf("  key only %llu, headers only %llu\n", ko, hd); }
     const unsigned long long m0 = num_after(out, "LOADED k0 mock modules ");
     CHECK(m0 < m1);   // the programs' modules are not alive after the load
     CHECK(!strcmp(ref, pipes_of(out, "k0")));

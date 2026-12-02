@@ -18,7 +18,7 @@
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX __ATOMIC_RELAXED
-enum { NA = VKN_RP_COLORS + 1, DI = VKN_RP_COLORS, RP_MAX = 512, FB_MAX = 128, LOG_MAX = 256 };
+enum { NA = VKN_RP_COLORS + 1, DI = VKN_RP_COLORS, RP_MAX = 512, LOG_MAX = 256 };
 
 static vkn_rp_stats g_st;
 #define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
@@ -194,7 +194,10 @@ struct vkn_rp_rec {
     uint8_t pend[NA], pend_s; VkClearValue pv[NA]; uint32_t pstencil; VkRect2D prect[NA], psrect; uint8_t pfull[NA], psfull;   // remembered clears
     int has_sc; int32_t sc[4];
     int open; vkn_rp_info info; uint64_t open_set, closed_set; VkRect2D area; int32_t log_i;
-    VkFramebuffer fb[VKN_MT_RING][FB_MAX]; uint32_t nfb[VKN_MT_RING];
+    // [5.5f.9 2.12] FBCACHE=0 (and a cache that cannot grow): the framebuffers of a slot's recording, destroyed at its next begin (grows);
+    // FBCACHE=1: the context's cache (vkn_rpass.h), the recordings begun (its clock)
+    VkFramebuffer *fb[VKN_MT_RING]; uint32_t nfb[VKN_MT_RING], capfb[VKN_MT_RING];
+    struct fbent *fc; uint32_t nfc, capfc, fclock;
     uint64_t first_set, last_set;
     // [4.2 27.11] the plan: the history of every pass of this context (one writer: the context's thread), the open pass's entry, what
     // its draws / clears touched, the narrowed area (or, =2, the predicted one), why the last pass ended
@@ -212,6 +215,81 @@ struct vkn_rp_rec {
     int sa_on, hint_on, alt_whole; uint32_t splits; VkRect2D hint, alt, a42; uint64_t bpx;
     uint32_t nsa, nsd; VkRect2D sa_a[6], sa_d[12];
 };
+// [5.5f.9 2.12] the framebuffer cache (vkn_rpass.h)
+typedef struct fbent { VkFramebuffer fb; VkRenderPass rp; uint64_t key; uint32_t w, h, na, inflight, last; VkImageView v[NA]; uint64_t uid[NA]; } fbent;
+static int g_fbc = 1;
+void vkn_rp_fbcache_set(int on) { __atomic_store_n(&g_fbc, on ? 1 : 0, RLX); }
+int vkn_rp_fbcache(void) { return __atomic_load_n(&g_fbc, RLX); }
+static void fb_destroy(const vkn_dev *d, VkFramebuffer fb) {
+    if (!d || !fb) return;
+    const uint64_t t0 = vkn_now_ns(); vkDestroyFramebuffer(d->dev, fb, NULL); ST(fb_ns, vkn_now_ns() - t0); __atomic_sub_fetch(&g_st.fb_live, 1, RLX);
+}
+static int fb_slot_push(vkn_rp_rec *r, uint32_t sl, VkFramebuffer fb) {   // 0 = kept for the slot's next begin
+    if (r->nfb[sl] == r->capfb[sl]) {
+        const uint32_t c = r->capfb[sl] ? r->capfb[sl] * 2 : 64; VkFramebuffer *n = realloc(r->fb[sl], sizeof *n * c);
+        if (!n) return -1;
+        r->fb[sl] = n; r->capfb[sl] = c;
+    }
+    r->fb[sl][r->nfb[sl]++] = fb; return 0;
+}
+// the framebuffer of (rp, views, size) for this begin; VK_NULL_HANDLE = refused (counted)
+static VkFramebuffer fb_get(vkn_rp_rec *r, uint32_t sl, VkRenderPass rp, const VkImageView *views, const uint64_t *uids, uint32_t na, uint32_t w, uint32_t h) {
+    const vkn_dev *d = vkn_device();
+    const int fc = vkn_rp_fbcache();
+    uint64_t key = 0;
+    if (fc) {
+        key = 0xcbf29ce484222325ull ^ (uint64_t)(uintptr_t)rp; key *= 0x100000001b3ull;
+        key ^= (uint64_t)w << 32 | h; key *= 0x100000001b3ull; key ^= na; key *= 0x100000001b3ull;
+        for (uint32_t i = 0; i < na; i++) { key ^= (uint64_t)(uintptr_t)views[i]; key *= 0x100000001b3ull; key ^= uids[i]; key *= 0x100000001b3ull; }
+        for (uint32_t i = 0; i < r->nfc; i++) {
+            fbent *e = &r->fc[i];
+            if (e->key != key || e->rp != rp || e->w != w || e->h != h || e->na != na) continue;
+            int same = 1; for (uint32_t j = 0; j < na && same; j++) same = e->v[j] == views[j] && e->uid[j] == uids[j];
+            if (!same) continue;
+            e->inflight |= 1u << sl; e->last = r->fclock; ST(fb_hits, 1);
+            return e->fb;
+        }
+    }
+    const VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = na, .pAttachments = views, .width = w, .height = h, .layers = 1};
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    const uint64_t t0 = vkn_now_ns();
+    if (!d || vkCreateFramebuffer(d->dev, &fi, NULL, &fb) != VK_SUCCESS) { ST(fb_fail, 1); return VK_NULL_HANDLE; }
+    ST(fb_ns, vkn_now_ns() - t0); ST(fb_made, 1); ST(fb_live, 1);
+    if (fc) {
+        if (r->nfc == r->capfc) { const uint32_t c = r->capfc ? r->capfc * 2 : 16; fbent *n = realloc(r->fc, sizeof *n * c); if (n) { r->fc = n; r->capfc = c; } }
+        if (r->nfc < r->capfc) {
+            fbent *e = &r->fc[r->nfc++]; memset(e, 0, sizeof *e);
+            e->fb = fb; e->rp = rp; e->key = key; e->w = w; e->h = h; e->na = na; e->inflight = 1u << sl; e->last = r->fclock;
+            memcpy(e->v, views, sizeof *views * na); memcpy(e->uid, uids, sizeof *uids * na);
+            return fb;
+        }
+    }
+    if (fb_slot_push(r, sl, fb)) { fb_destroy(d, fb); ST(fb_fail, 1); return VK_NULL_HANDLE; }   // (no memory for either list)
+    return fb;
+}
+// the slot's previous recording is finished on the GPU: its own framebuffers go, the cache's entries let go of the slot; idle old ones go
+static void fb_slot_done(vkn_rp_rec *r, uint32_t sl) {
+    const vkn_dev *d = vkn_device();
+    for (uint32_t i = 0; i < r->nfb[sl]; i++) fb_destroy(d, r->fb[sl][i]);
+    r->nfb[sl] = 0;
+    r->fclock++;
+    uint32_t k = 0, idle = 0;
+    for (uint32_t i = 0; i < r->nfc; i++) {
+        fbent *e = &r->fc[i];
+        e->inflight &= ~(1u << sl);
+        if (!e->inflight && r->fclock - e->last > VKN_RP_FB_AGE) { fb_destroy(d, e->fb); ST(fb_evicted, 1); continue; }
+        idle += !e->inflight;
+        if (k != i) r->fc[k] = *e;
+        k++;
+    }
+    r->nfc = k;
+    while (r->nfc > VKN_RP_FB_SOFT && idle) {   // the oldest idle one
+        uint32_t o = UINT32_MAX;
+        for (uint32_t i = 0; i < r->nfc; i++) if (!r->fc[i].inflight && (o == UINT32_MAX || r->fclock - r->fc[i].last > r->fclock - r->fc[o].last)) o = i;
+        if (o == UINT32_MAX) break;
+        fb_destroy(d, r->fc[o].fb); ST(fb_evicted, 1); r->fc[o] = r->fc[--r->nfc]; idle--;
+    }
+}
 static void ev_att(vkn_rp_ev *e, const vkn_rp_rec *r) {   // [ghost 27.11] the set: colours, then the depth
     e->ctx = r->ctx; e->natt = 0;
     for (uint32_t i = 0; i < r->n && i < VKN_RP_COLORS; i++) e->img[e->natt++] = r->c[i].img;
@@ -488,7 +566,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     uint32_t w, h;
     if (!set_dims(r, &w, &h)) { ST(no_targets, 1); return -1; }
     rp_key k; memset(&k, 0, sizeof k);
-    VkImageView views[NA]; VkClearValue cv[NA]; uint32_t na = 0;
+    VkImageView views[NA]; VkClearValue cv[NA]; uint32_t na = 0; uint64_t uids[NA];
     memset(cv, 0, sizeof cv);
     k.ncolor = (uint8_t)r->n; k.samples = VK_SAMPLE_COUNT_1_BIT;
     vkn_rp_info info; memset(&info, 0, sizeof info);
@@ -518,7 +596,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
             if (r->pend_s && r->psfull) { k.sload = 1; cv[na].depthStencil.stencil = r->pstencil; }
             info.depth = af;
         } else info.color[i] = af;
-        views[na++] = v;
+        uids[na] = im->uid; views[na++] = v;   // [5.5f.9]
     }
     if (!na) { ST(no_targets, 1); return -1; }
     k.samples = (uint8_t)(samples > 0 ? samples : 1);
@@ -545,13 +623,9 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
     }
     const VkRenderPass rp = rp_get(&k);
     if (!rp) return -1;
-    const vkn_dev *d = vkn_device();
     const uint32_t sl = r->slot % VKN_MT_RING;
-    if (r->nfb[sl] >= FB_MAX) { ST(fb_fail, 1); return -1; }
-    const VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = na, .pAttachments = views, .width = w, .height = h, .layers = 1};
-    VkFramebuffer fb = VK_NULL_HANDLE;
-    if (!d || vkCreateFramebuffer(d->dev, &fi, NULL, &fb) != VK_SUCCESS) { ST(fb_fail, 1); return -1; }
-    r->fb[sl][r->nfb[sl]++] = fb; ST(fb_made, 1);
+    const VkFramebuffer fb = fb_get(r, sl, rp, views, uids, na, w, h);   // [5.5f.9] (the cache / one a begin; no limit a recording)
+    if (!fb) return -1;
     // [4.2 27.11] the render area: the whole target, or (the plan) what the passes of this key touched lately + what this begin
     // already knows it touches (the first draw, the partial clears it runs now); never narrowed under a folded full clear
     VkRect2D area = {{0, 0}, {w, h}};
@@ -678,10 +752,7 @@ static int begin_pass(vkn_rp_rec *r, int clear_only, int grow) {
 
 void vkn_rp_rec_begin(vkn_rp_rec *r, VkCommandBuffer cb, uint32_t slot) {
     if (!r) return;
-    const uint32_t sl = slot % VKN_MT_RING;
-    const vkn_dev *d = vkn_device();
-    for (uint32_t i = 0; i < r->nfb[sl]; i++) if (d) vkDestroyFramebuffer(d->dev, r->fb[sl][i], NULL);   // the GPU finished this slot's last recording
-    r->nfb[sl] = 0;
+    fb_slot_done(r, slot % VKN_MT_RING);   // the GPU finished this slot's last recording ([5.5f.9] its framebuffers / the cache's hold on the slot)
     r->cb = cb; r->slot = slot; r->open = 0; r->fbd_rd = 0; r->pdr = 0; r->ds_next = r->pdu = r->rdip = 0; r->pw_z = r->pw_s = r->rd_asp = r->fbd_asp = r->ds_wb = r->last_fx = 0; r->fb_end = r->last_fb = 0; r->n = 0; r->has_d = 0; r->set = 0; r->closed_set = 0; r->first_set = r->last_set = 0;
     clear_pending(r); r->has_sc = 0; r->log_i = -1;
     r->hold_fn = NULL; r->hold_u = NULL; r->pdraws = 0;   // [4.4] (the last recording's close ran any held one)

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "vkn_mock_vk.h"
 #include "../vkn.h"
 #include "../vkn_heap.h"
@@ -161,6 +162,38 @@ static void test_threads(void) {
     CHECK_EQ(mk_live(MK_SMOD), m0); CHECK_EQ(S().tokens, 0); CHECK_EQ(S().live, 0);
 }
 
+// [5.5f.10 / review 31] the hash of a big module is taken outside the store's lock: another thread's call into the store (here the
+// census read, which takes the same g_mu as acquire / LRU) does not wait for it
+static volatile int g_hgo, g_hdone; static uint64_t g_hmax;
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void *hash_reader(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_hgo, __ATOMIC_ACQUIRE)) {}
+    while (!__atomic_load_n(&g_hdone, __ATOMIC_ACQUIRE)) {
+        const uint64_t t0 = now_ns(); vkn_smod_stats s; vkn_smod_stats_get(&s); const uint64_t dt = now_ns() - t0;
+        if (dt > g_hmax) g_hmax = dt;
+    }
+    return NULL;
+}
+static void test_hash_unlocked(void) {
+    vkn_smod_test_set(0, 32 << 20);
+    enum { NW = 8u << 20 };   // 32 MB of words: tens of ms of hashing
+    uint32_t *w = malloc((size_t)NW * 4); CHECK(w != NULL); if (!w) return;
+    for (uint32_t i = 0; i < NW; i++) w[i] = i * 2654435761u;
+    const VkShaderModule m = (VkShaderModule)(uintptr_t)0x5f610000u;   // (a handle the store only registers)
+    pthread_t th; pthread_create(&th, NULL, hash_reader, NULL);
+    __atomic_store_n(&g_hgo, 1, __ATOMIC_RELEASE);
+    { struct timespec ts = {0, 2000000}; nanosleep(&ts, NULL); }   // (the reader is in its loop)
+    const uint64_t t0 = now_ns(); vkn_smod_made(m, w, NW); const uint64_t made = now_ns() - t0;
+    __atomic_store_n(&g_hdone, 1, __ATOMIC_RELEASE); pthread_join(th, NULL);
+    printf("hash: vkn_smod_made of %u words %.1f ms, the longest store call of another thread meanwhile %.3f ms\n", (unsigned)NW, made / 1e6, g_hmax / 1e6);
+    CHECK(made > 2000000ull);          // (the case means something: the hash is long)
+    CHECK(g_hmax * 4 < made);          // not held for the hash (the old code: the reader waited the whole hash)
+    CHECK_EQ(S().live, 1); CHECK_EQ(S().live_bytes, (uint64_t)NW * 4);
+    CHECK_EQ(vkn_smod_destroying(m), 0); CHECK_EQ(S().live, 0);
+    free(w);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -172,6 +205,7 @@ int main(void) {
     test_lru_pins();
     test_verify_fail();
     test_threads();
+    test_hash_unlocked();   // [5.5f.10]
     vkn_heap_shutdown();
     if (g_fails) { printf("vkn_smod_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("vkn_smod_test: %d checks passed\n", g_checks);

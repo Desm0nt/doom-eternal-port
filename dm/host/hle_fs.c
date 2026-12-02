@@ -48,13 +48,30 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry 布局");
 // all game reads and writes happen in the working directory; Commit = clonefile(work → <commit>.new), then renamex_np(RENAME_SWAP) swaps it atomically with commit, then the swapped-out old version is deleted.
 // Killed at any moment, commit is either the old version or the new version, never half-written / a mix of old and new; the next mount discards leftover .work / .new.
 // unmounted: [DOOM] the name was Unmount-ed (Horizon semantics, see h_fs_Unmount); always 0 in the D2R build
-typedef struct { char name[32]; char dir[1024]; char overlay[4096]; char commit[1024]; int ro; int unmounted; } mount_t;
+typedef struct { char name[32]; char dir[1024]; char overlay[4096]; char commit[1024]; int ro; int unmounted; int idx; } mount_t;   // [5.5f.11] idx: names looked up in the per-directory index (a read-only mount)
 static mount_t g_mnt[MAX_MOUNT];   // commit 非空 = 事务式存档挂载 | commit non-empty = transactional save mount
 static int g_nmnt;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
+// [5.5f.11 / review 12] one lock per mount: name resolution, creation, renames and listings of a mount, and its save Commit / Unmount, take
+// the lock of THAT mount (g_mlk[i]); g_path_lock now only guards the mount table (Mount*, the overlay setting). A save commit (clonefile +
+// fsync of every file, 40-58 ms on the phone) held g_path_lock, so every RomFS open of another thread waited for it. Order: g_path_lock ->
+// g_mlk[i] (by index) -> g_lock. g_nmnt is published with a release store after the entry is filled (entries never move or go away).
+static pthread_mutex_t g_mlk[MAX_MOUNT] = { [0 ... MAX_MOUNT - 1] = PTHREAD_MUTEX_INITIALIZER };
+static int nmnt(void) { return __atomic_load_n(&g_nmnt, __ATOMIC_ACQUIRE); }
+static int mount_index_n(const char *name, size_t ln) {   // -1 = no such mount
+    const int n = nmnt();
+    for (int i = 0; i < n; i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, name, ln)) return i;
+    return -1;
+}
+static pthread_mutex_t *mount_lock_of(const char *path) {   // the lock of the mount a guest path names (g_path_lock: no such mount - it resolves to "not found")
+    const char *c = path ? strchr(path, ':') : NULL;
+    const int i = c ? mount_index_n(path, (size_t)(c - path)) : -1;
+    return i >= 0 ? &g_mlk[i] : &g_path_lock;
+}
+#define MOUNT_LOCK_OF(path) pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = mount_lock_of(path); pthread_mutex_lock(path_guard)
 static uint8_t g_fmode[65536];              // fd → 打开方式 | fd → open mode
 // 角色档写完的先后（个人仓库翻页 / iCloud 并回判「这份角色档是不是某一刻之后序列化的」用）：写方式打开的 *.d2s 关闭、或改名成 *.d2s 时取一个全局单调序号。
 // 只当「写完」的先后用，不当「序列化」的先后用——角色档由另一条线程写，序列化在前、写盘在后中间可以夹着服务端拍上的动作（dm_vault.c 文件头）
@@ -111,19 +128,26 @@ static int dm_fs_test_fail(const char *pt) {
         q = end ? end + 1 : q + n; }
     return 0;
 }
-static int in_txn_dir(const char *hp) { for (int i = 0; i < g_nmnt; i++) { size_t n = strlen(g_mnt[i].dir); if (g_mnt[i].commit[0] && !strncmp(hp, g_mnt[i].dir, n) && (hp[n] == '/' || !hp[n])) return 1; } return 0; }
+static int in_txn_dir(const char *hp) { for (int i = 0; i < nmnt(); i++) { size_t n = strlen(g_mnt[i].dir); if (g_mnt[i].commit[0] && !strncmp(hp, g_mnt[i].dir, n) && (hp[n] == '/' || !hp[n])) return 1; } return 0; }
 static int rm_tree(const char *p);
 static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
+    PATH_LOCK();
     for (int i = 0; i < g_nmnt; i++)
         if (!strcmp(g_mnt[i].name, name)) {
 #ifdef DM_GAME_DOOM
+            pthread_mutex_lock(&g_mlk[i]); pthread_mutex_lock(&g_lock);   // [5.5f.11] (the mount's own lock: its paths read unmounted under it)
             if (g_mnt[i].unmounted) { g_mnt[i].unmounted = 0; if (g_flag.fs) LOG("fs mount %s: again (working directory = committed version)", name); }
+            pthread_mutex_unlock(&g_lock); pthread_mutex_unlock(&g_mlk[i]);
 #endif
-            pthread_mutex_unlock(&g_lock); return RES_OK; }
+            return RES_OK; }
+    pthread_mutex_lock(&g_lock);
     if (g_nmnt >= MAX_MOUNT) die("挂载表满");
     strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
     g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0; g_mnt[g_nmnt].unmounted = 0;
+    {   // [5.5f.11 / review 13] a read-only mount (RomFS, its overlay layers, add-on content) never changes while the game runs: its names
+        // are looked up in a per-directory index (DM_FS_ROMINDEX, default 1; 0 = every lookup lists the directory as before)
+        const char *e = getenv("DM_FS_ROMINDEX"); g_mnt[g_nmnt].idx = ro && !txn && !(e && *e == '0');
+    }
     if (!strcmp(name, "rom") && getenv("DM_ROMFS_OVERLAY"))
         strlcpy(g_mnt[g_nmnt].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[0].overlay);
     int txn_err = 0;   // 事务目录建不起来（清不掉残留 / 克隆失败，盘满时真实可能）：不退出，改成只读挂载已提交目录——角色照常读得到，写一律失败、提交为空操作，已提交版本一个字节不动 | The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only instead. Characters still load, every write fails, commits are no-ops, and not one byte of the committed version changes
@@ -141,11 +165,12 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
             atomic_store(&g_save_poison, 0);                                // 工作目录刚从已提交版克隆，完好 | the working directory was just cloned from the committed version, intact
             strlcpy(g_mnt[g_nmnt].dir, work, sizeof g_mnt[0].dir); }
     } else strlcpy(g_mnt[g_nmnt].dir, dir, sizeof g_mnt[0].dir);
-    g_nmnt++;
+    __atomic_store_n(&g_nmnt, g_nmnt + 1, __ATOMIC_RELEASE);   // [5.5f.11] (published filled: the path calls read the table without g_path_lock)
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
-    LOG("fs 挂载 %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? "（只读）" : txn ? "（事务式存档：工作目录，Commit 原子换入）" : "", g_mnt[g_nmnt - 1].overlay[0] ? "（overlay 优先）" : "");
+    LOG("fs 挂载 %s: → %s%s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? "（只读）" : txn ? "（事务式存档：工作目录，Commit 原子换入）" : "", g_mnt[g_nmnt - 1].overlay[0] ? "（overlay 优先）" : "",
+        g_mnt[g_nmnt - 1].idx ? " [5.5f.11 name index]" : "");
     return RES_OK;
 }
 static Result mount(const char *name, const char *dir, int ro) { return mount_ex(name, dir, ro, 0); }
@@ -178,7 +203,78 @@ static int guest_name(const char *parent, const char *physical, char *out, size_
     if (errno != ENOATTR && errno != EOPNOTSUPP && errno != ENOTSUP) return 0;
     strlcpy(out, physical, n); return 1;
 }
-static int path_component(char *parent, size_t n, const char *name, int create) {
+// [5.5f.11 / review 13] the index of exact guest names per directory of a read-only mount: path_component listed the directory (readdir)
+// and asked every entry before the match for its guest name (lgetxattr) at EVERY level of EVERY open, for every overlay layer, under the
+// path lock - on the phone a FUSE call each (the RomFS lives in Download). Now a directory is listed once: its (guest name, physical name)
+// pairs sorted by guest name (exact, case-sensitive; a guest name twice: the first in listing order, as the scan found it), looked up by
+// binary search; a directory that does not exist is remembered too (the overlay layers lack most). A directory whose names cannot be read
+// (a guest-name error, no memory) is not indexed: the scan, as before. Keyed by the host path (the layers' roots are fixed for the run).
+typedef struct { char *g, *p; int ord; } ix_name;
+typedef struct ix_dir { struct ix_dir *next; uint64_t h; char *path; int n, err; ix_name *v; } ix_dir;   // err != 0: the directory is absent (opendir's errno)
+enum { IX_BUCKETS = 4096 };
+static ix_dir *g_ix[IX_BUCKETS]; static pthread_mutex_t g_ix_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_ix_dirs, g_ix_names, g_ix_look, g_ix_miss, g_ix_next = 1;   // under g_ix_mu
+static uint64_t ix_hash(const char *s) { uint64_t h = 0xcbf29ce484222325ull; while (*s) h = (h ^ (uint8_t)*s++) * 0x100000001b3ull; return h; }
+static int ix_cmp(const void *a, const void *b) { const ix_name *x = a, *y = b; const int c = strcmp(x->g, y->g); return c ? c : x->ord - y->ord; }
+static int guest_name(const char *parent, const char *physical, char *out, size_t n);
+static ix_dir *ix_build(const char *parent, uint64_t h) {   // under g_ix_mu; NULL = not indexable
+    ix_dir *x = calloc(1, sizeof *x); if (!x) return NULL;
+    x->h = h; x->path = strdup(parent); if (!x->path) { free(x); return NULL; }
+    DIR *d = opendir(parent);
+    if (!d) {
+        if (errno != ENOENT && errno != ENOTDIR) { free(x->path); free(x); return NULL; }
+        x->err = errno; return x;
+    }
+    int cap = 0, ok = 1; struct dirent *e; char guest[0x301];
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!guest_name(parent, e->d_name, guest, sizeof guest)) { ok = 0; break; }
+        if (x->n == cap) { const int nc = cap ? cap * 2 : 16; ix_name *v = realloc(x->v, (size_t)nc * sizeof *v); if (!v) { ok = 0; break; } x->v = v; cap = nc; }
+        ix_name *o = &x->v[x->n]; o->g = strdup(guest); o->p = strcmp(guest, e->d_name) ? strdup(e->d_name) : o->g; o->ord = x->n;
+        if (!o->g || !o->p) { if (o->p != o->g) free(o->p); free(o->g); ok = 0; break; }
+        x->n++;
+    }
+    closedir(d);
+    if (!ok) { for (int i = 0; i < x->n; i++) { if (x->v[i].p != x->v[i].g) free(x->v[i].p); free(x->v[i].g); } free(x->v); free(x->path); free(x); return NULL; }
+    if (x->n > 1) qsort(x->v, (size_t)x->n, sizeof *x->v, ix_cmp);
+    return x;
+}
+// 1 = found (*phys = its physical name, valid for the run), 0 = not there (errno set as the scan would), -1 = no index (scan)
+static int ix_lookup(const char *parent, const char *name, const char **phys) {
+    const uint64_t h = ix_hash(parent);
+    pthread_mutex_lock(&g_ix_mu);
+    ix_dir *x = g_ix[h % IX_BUCKETS];
+    while (x && (x->h != h || strcmp(x->path, parent))) x = x->next;
+    if (!x) {
+        if (!(x = ix_build(parent, h))) { pthread_mutex_unlock(&g_ix_mu); return -1; }
+        x->next = g_ix[h % IX_BUCKETS]; g_ix[h % IX_BUCKETS] = x; g_ix_dirs++; g_ix_names += (uint64_t)x->n;
+        if (g_ix_dirs == g_ix_next) { g_ix_next *= 4;   // (1, 4, 16, ... directories: a few lines a run)
+            LOG("fs rom index (5.5f.11): %llu directories, %llu names listed once; lookups %llu (not there %llu)", (unsigned long long)g_ix_dirs,
+                (unsigned long long)g_ix_names, (unsigned long long)g_ix_look, (unsigned long long)g_ix_miss); }
+    }
+    g_ix_look++;
+    int r = 0;
+    if (x->err) errno = x->err;
+    else {
+        int lo = 0, hi = x->n;   // the first entry >= name: of equal guest names the first listed (the sort's tie-break)
+        while (lo < hi) { const int m = (lo + hi) / 2; if (strcmp(x->v[m].g, name) < 0) lo = m + 1; else hi = m; }
+        if (lo < x->n && !strcmp(x->v[lo].g, name)) { *phys = x->v[lo].p; r = 1; }
+        else errno = ENOENT;
+    }
+    if (!r) g_ix_miss++;
+    pthread_mutex_unlock(&g_ix_mu);
+    return r;
+}
+static int path_component(char *parent, size_t n, const char *name, int create, int idx) {
+    if (idx && !create) {   // [5.5f.11] a read-only mount: the directory's index
+        const char *ph = NULL; const int r = ix_lookup(parent, name, &ph);
+        if (r == 0) return 0;
+        if (r > 0) {
+            size_t len = strlen(parent), k = strlen(ph);
+            if (len + k + 2 > n) { errno = ENAMETOOLONG; return 0; }
+            parent[len] = '/'; memcpy(parent + len + 1, ph, k + 1); return 1;
+        }
+    }
     DIR *d = opendir(parent); if (!d) return 0;
     struct dirent *e; char physical[0x301] = "", guest[0x301];
     while ((e = readdir(d))) {
@@ -203,7 +299,7 @@ static int path_component(char *parent, size_t n, const char *name, int create) 
     if (len + k + 2 > n) { errno = ENAMETOOLONG; return 0; }
     parent[len] = '/'; memcpy(parent + len + 1, physical, k + 1); return 1;
 }
-static int root_path(const char *root, const char *rest, char *out, size_t n) {
+static int root_path(const char *root, const char *rest, char *out, size_t n, int idx) {
     strlcpy(out, root, n);
     while (*rest) {
         while (*rest == '/') rest++;
@@ -213,7 +309,7 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
         if (k >= sizeof part) { errno = ENAMETOOLONG; return 0; }
         memcpy(part, rest, k); part[k] = 0;
         if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
-        if (strcmp(part, ".") && !path_component(out, n, part, 0)) return 0;
+        if (strcmp(part, ".") && !path_component(out, n, part, 0, idx)) return 0;
         rest = end;
     }
     return 1;
@@ -240,11 +336,11 @@ static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_
     char *save = NULL;
     for (char *root = strtok_r(roots, ":", &save); root; root = strtok_r(NULL, ":", &save)) {
         char candidate[1024];
-        if (root_path(root, rest, candidate, sizeof candidate) && !access(candidate, F_OK)) {
+        if (root_path(root, rest, candidate, sizeof candidate, m->idx) && (m->idx || !access(candidate, F_OK))) {   // [5.5f.11] (found in the index = it exists)
             strlcpy(out, candidate, n); free(roots); return 1;
         }
     }
-    int found = root_path(m->dir, rest, out, n) && !access(out, F_OK);
+    int found = root_path(m->dir, rest, out, n, m->idx) && (m->idx || !access(out, F_OK));
     free(roots);
     if (found) return 1;
     errno = ENOENT; return 0;
@@ -279,7 +375,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
     const char *c = strchr(p, ':');
     if (!c) { errno = ENOENT; return 0; }
     size_t ln = c - p;
-    for (int i = 0; i < g_nmnt; i++) {
+    for (int i = 0; i < nmnt(); i++) {
         if (strlen(g_mnt[i].name) != ln || strncmp(g_mnt[i].name, p, ln)) continue;
         if (g_mnt[i].unmounted) continue;   // [DOOM] unmounted name: not found (never set in the D2R build)
         if (ro) *ro = g_mnt[i].ro;
@@ -299,7 +395,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
             memcpy(part, rest, k); part[k] = 0;
             if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
             const char *next = end; while (*next == '/') next++;
-            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next)) return 0;
+            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].idx)) return 0;
             rest = end;
         }
         return 1;
@@ -325,7 +421,7 @@ static Result err_res(const char *op, const char *path) {
 }
 // 名字解析与创建/改名/列举同锁，别名与 xattr 对客体一起发布。
 // Name resolution shares one lock with create/rename/enumerate, aliases and xattr are published to the guest together.
-#define HP_EX(path, create) PATH_LOCK(); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return err_res("path", path)
+#define HP_EX(path, create) MOUNT_LOCK_OF(path); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return err_res("path", path)
 #define HP(path) HP_EX(path, 0)
 #define RW() do { if (ro) { LOG("fs 写只读挂载：%s", hp); return RES_FAIL; } if (in_txn_dir(hp)) save_touch(); } while (0)
 // 建目录 / 建文件：目标已存在就照可写挂载的语义回「已存在」——游戏只认得这一种失败（原版存档盘不会写失败），回通用失败它会拿空句柄继续走（iOS 只读回退局在 CloseDirectory 崩）
@@ -341,7 +437,9 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv；rom → 宿主 RomFS 目录", 
     if (r == RES_OK && getenv("DM_ROMFS_OVERLAY")) {
         PATH_LOCK();
         for (int i = 0; i < g_nmnt; i++) if (!strcmp(g_mnt[i].name, name)) {
-            strlcpy(g_mnt[i].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[i].overlay); break;
+            pthread_mutex_lock(&g_mlk[i]);   // [5.5f.11] (its paths read the overlay under the mount's lock)
+            strlcpy(g_mnt[i].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[i].overlay);
+            pthread_mutex_unlock(&g_mlk[i]); break;
         }
     }
     return r;
@@ -487,10 +585,10 @@ static void settings_lang_apply(const char *save_dir) {
 // 事务式存档当前的工作目录（游戏读写的那份；宿主自己的旁路文件写在这里才会随 Commit 进已提交版）。没挂载存档时返回 NULL
 // The current working directory of the transactional save (the copy the game reads and writes; the host's own side files must be written here to enter the committed version with Commit). Returns NULL when no save is mounted
 #endif   // !DM_GAME_DOOM
-const char *dm_save_workdir(void) { for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].commit[0]) return g_mnt[i].dir; return NULL; }
+const char *dm_save_workdir(void) { for (int i = 0; i < nmnt(); i++) if (g_mnt[i].commit[0]) return g_mnt[i].dir; return NULL; }
 // 事务式存档的已提交目录（盘上那份，上次 Commit 的版本）。没挂载存档时返回 NULL
 // The committed directory of the transactional save (the copy on disk, the version from the last Commit). Returns NULL when no save is mounted
-const char *dm_save_commitdir(void) { for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].commit[0]) return g_mnt[i].commit; return NULL; }
+const char *dm_save_commitdir(void) { for (int i = 0; i < nmnt(); i++) if (g_mnt[i].commit[0]) return g_mnt[i].commit; return NULL; }
 void (*g_dm_mount_seed_hook)(const char *save_dir);   // 挂存档前调（存档目录）：往存档里补宿主要的文件 | called before mounting the save (save dir): adds the files the host needs to the save
 HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv；存档 → 宿主目录（单用户）", Result, h_fs_MountSave, const char *name, const void *uid) {
     (void)uid;
@@ -524,12 +622,12 @@ int dm_fs_save_quiesce(int timeout_ms, int quiet_ms) {
         uint64_t t = now_ns(), last = atomic_load(&g_save_last_ns);
         int dirty = atomic_load(&g_save_dirty), wopen = atomic_load(&g_save_wopen), quiet = !last || t - last >= (uint64_t)quiet_ms * 1000000ull;
         if (!dirty && wopen <= 0 && quiet) {
-            pthread_mutex_lock(&g_path_lock); pthread_mutex_lock(&g_lock);   // kept: the process ends
+            pthread_mutex_lock(&g_path_lock); for (int k = 0; k < MAX_MOUNT; k++) pthread_mutex_lock(&g_mlk[k]); pthread_mutex_lock(&g_lock);   // kept: the process ends ([5.5f.11] every mount's lock)
             if (!atomic_load(&g_save_dirty) && atomic_load(&g_save_wopen) <= 0) {
                 LOG("[quit] save quiet after %.0f ms (commits %llu): fs locked for the exit", (now_ns() - t0) / 1e6, (unsigned long long)atomic_load(&g_save_commits));
                 return 1;
             }
-            pthread_mutex_unlock(&g_lock); pthread_mutex_unlock(&g_path_lock);
+            pthread_mutex_unlock(&g_lock); for (int k = MAX_MOUNT - 1; k >= 0; k--) pthread_mutex_unlock(&g_mlk[k]); pthread_mutex_unlock(&g_path_lock);
         }
         if (!timeout_ms) return 0;   // a probe: busy now
         if (!said++) LOG("[quit] waiting for the save: %s, %d file(s) open for writing, last save activity %.0f ms ago", dirty ? "uncommitted changes" : "committed",
@@ -540,12 +638,14 @@ int dm_fs_save_quiesce(int timeout_ms, int quiet_ms) {
     }
 }
 HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整树 clone 后与已提交目录原子互换（renamex_np RENAME_SWAP）", Result, h_fs_Commit, const char *name) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
+    // [5.5f.11 / review 12] the lock of this save mount only (was g_path_lock: every RomFS open waited for the clone + fsync of the save)
+    const int mi = name ? mount_index_n(name, strlen(name)) : -1;
+    pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = mi >= 0 ? &g_mlk[mi] : &g_path_lock; pthread_mutex_lock(path_guard); pthread_mutex_lock(&g_lock);
+    const int nm = nmnt(); int i = 0; while (i < nm && strcmp(g_mnt[i].name, name)) i++;
 #ifdef DM_GAME_DOOM
-    if (i == g_nmnt || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("fs Commit %s: not mounted", name); return RES_NOT_MOUNTED; }
+    if (i == nm || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("fs Commit %s: not mounted", name); return RES_NOT_MOUNTED; }
 #endif
-    if (i == g_nmnt || !g_mnt[i].commit[0]) { pthread_mutex_unlock(&g_lock); return RES_OK; }   // 非事务挂载：无可提交 | non-transactional mount: nothing to commit
+    if (i == nm || !g_mnt[i].commit[0]) { pthread_mutex_unlock(&g_lock); return RES_OK; }   // 非事务挂载：无可提交 | non-transactional mount: nothing to commit
     uint64_t tc0 = clock_gettime_nsec_np(CLOCK_MONOTONIC), tw0 = atomic_exchange(&g_txn_first_ns, 0);
     for (int k = 0; k < 5; k++) if (g_dm_pre_commit_hook[k]) g_dm_pre_commit_hook[k](g_mnt[i].dir);
     uint64_t tc1 = clock_gettime_nsec_np(CLOCK_MONOTONIC);   // 写进工作目录的旁路文件随这次提交一起原子换入 | side files written into the working directory are swapped in atomically together with this commit
@@ -600,9 +700,10 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv；事务式存档：工作目录整�
 // cloned again from the committed one, as the commit's failure path does; the mount entry stays in the table and a later mount reuses it.
 // Files still open on the save keep their descriptors (the console aborts there): then nothing is discarded and a red line says so.
 HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv: unmount (a transactional save drops its uncommitted changes, as Horizon's journal)", void, h_fs_Unmount, const char *name) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
-    if (i == g_nmnt || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("【红】fs Unmount %s: not mounted", name); return; }
+    const int mi = name ? mount_index_n(name, strlen(name)) : -1;   // [5.5f.11] the mount's own lock
+    pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = mi >= 0 ? &g_mlk[mi] : &g_path_lock; pthread_mutex_lock(path_guard); pthread_mutex_lock(&g_lock);
+    const int nm = nmnt(); int i = 0; while (i < nm && strcmp(g_mnt[i].name, name)) i++;
+    if (i == nm || g_mnt[i].unmounted) { pthread_mutex_unlock(&g_lock); LOG("【红】fs Unmount %s: not mounted", name); return; }
     if (!strcmp(name, "rom")) { pthread_mutex_unlock(&g_lock); return; }   // the RomFS stays (the game mounts it once)
     g_mnt[i].unmounted = 1;
     if (g_mnt[i].commit[0]) {
@@ -725,7 +826,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     g_fmode[fd] = (uint8_t)mode; *out = (uint64_t)fd; g_fd2s[fd] = (mode & (MODE_WRITE | MODE_APPEND)) && is_d2s(path);
     g_hm[fd] = NULL; if (!(mode & (MODE_WRITE | MODE_APPEND))) dm_data_note_fd(fd, hp);
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; g_fsave[fd] = 0;
-      for (int i = 0; c && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln)) g_fsave[fd] = g_mnt[i].commit[0] != 0; }
+      for (int i = 0; c && i < nmnt(); i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln)) g_fsave[fd] = g_mnt[i].commit[0] != 0; }
     if (g_fsave[fd] && (mode & (MODE_WRITE | MODE_APPEND))) { atomic_fetch_add(&g_save_wopen, 1); save_touch(); }
     fslog_init();
     if (g_fslog && fd < (int)(sizeof g_fdpath / sizeof *g_fdpath)) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[fd]); g_fdpath[fd] = strdup(path); pthread_mutex_unlock(&g_fslog_lock); }
@@ -854,8 +955,25 @@ static int rm_tree(const char *p) {
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → 递归删除（只在可写挂载内）", Result, h_fs_DeleteDirRec, const char *path) {
     HP(path); RW(); return rm_tree(hp) ? err_res("rmtree", hp) : RES_OK;
 }
+static Result rename_locked(const char *from, const char *to);
 HLE_FORCE("_ZN2nn2fs10RenameFileEPKcS2_", "fsp-srv → rename(2)", Result, h_fs_RenameFile, const char *from, const char *to) {
-    HP(from); RW(); char hp2[1024];
+    // [5.5f.11] the locks of both paths' mounts, in index order (one when they share the mount); a path on no mount: not locked (it
+    // resolves to "not found" as before)
+    pthread_mutex_t *a = mount_lock_of(from), *b = mount_lock_of(to);
+    if (a == &g_path_lock) a = NULL;
+    if (b == &g_path_lock) b = NULL;
+    if (a && b && a > b) { pthread_mutex_t *t = a; a = b; b = t; }
+    if (b == a) b = NULL;
+    if (a) pthread_mutex_lock(a);
+    if (b) pthread_mutex_lock(b);
+    const Result r = rename_locked(from, to);
+    if (b) pthread_mutex_unlock(b);
+    if (a) pthread_mutex_unlock(a);
+    return r;
+}
+static Result rename_locked(const char *from, const char *to) {
+    char hp[1024]; int ro = 0; if (!host_path_ex(from, hp, sizeof hp, &ro, 0)) return err_res("path", from);
+    RW(); char hp2[1024];
     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return err_res("rename path", to);
     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
     if (rename(hp, hp2)) return err_res("rename", hp);
@@ -874,7 +992,7 @@ HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → 
 
 // ---------- 目录 ----------
 // ---------- Directories ----------
-typedef struct { DIR *d; char path[1024]; DIR *od; char opath[1024]; DirectoryEntry *snap; int64_t nsnap, psnap; int mode; } dirh_t;
+typedef struct { DIR *d; char path[1024]; DIR *od; char opath[1024]; DirectoryEntry *snap; int64_t nsnap, psnap; int mode; pthread_mutex_t *lk; } dirh_t;   // [5.5f.11] lk: its mount's lock
 static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     char *roots = strdup(m->overlay);
     char (*names)[0x301] = calloc(2048, sizeof *names);
@@ -886,7 +1004,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     char *save = NULL;
     for (char *root = strtok_r(roots, ":", &save); root && nr < 65; root = strtok_r(NULL, ":", &save)) all[nr++] = root;
     for (int ri = nr - 1; ri >= 0; ri--) {
-        if (!root_path(all[ri], rest, parent, 1024)) continue;
+        if (!root_path(all[ri], rest, parent, 1024, m->idx)) continue;
         DIR *x = opendir(parent); if (!x) continue;
         struct dirent *e;
         while ((e = readdir(x))) {
@@ -912,16 +1030,16 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) {
     HP(path); DIR *d = opendir(hp);
     if (!d) return err_res("opendir", hp);
-    dirh_t *h = calloc(1, sizeof *h); h->d = d; strlcpy(h->path, hp, sizeof h->path); h->mode = mode;
+    dirh_t *h = calloc(1, sizeof *h); h->d = d; strlcpy(h->path, hp, sizeof h->path); h->mode = mode; h->lk = path_guard;
     const char *c = strchr(path, ':');
-    if (c) for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].overlay[0] && strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, (size_t)(c - path))) {
+    if (c) for (int i = 0; i < nmnt(); i++) if (g_mnt[i].overlay[0] && strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, (size_t)(c - path))) {
         dir_snapshot(h, &g_mnt[i], c + 1); break;
     }
     *out = (uint64_t)h; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) {
     if (!hh) { *count = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
+    dirh_t *h = (dirh_t *)hh; pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = h->lk; pthread_mutex_lock(path_guard); int64_t n = 0; struct dirent *e;
     if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
     while (n < max && (e = readdir(h->d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -953,7 +1071,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), sho
 // Horizon: the number of entries the handle lists, i.e. filtered by the mode given at open (directories / files), the read position untouched
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count filtered by the open mode", Result, h_fs_DirCount, int64_t *out, uint64_t hh) {
     if (!hh) { *out = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    dirh_t *h = (dirh_t *)hh; pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = h->lk; pthread_mutex_lock(path_guard); int64_t n = 0;
     if (h->snap) { for (int64_t i = 0; i < h->nsnap; i++) if (h->mode & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++; *out = n; return RES_OK; }
     DIR *d = opendir(h->path); if (!d) return err_res("opendir", h->path);
     struct dirent *e;

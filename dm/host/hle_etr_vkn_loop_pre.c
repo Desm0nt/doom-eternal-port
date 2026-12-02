@@ -49,6 +49,7 @@ void etr_vkn_hiz_loop_begin(const uint8_t *arg, int w) __attribute__((weak));   
 void etr_vkn_hiz_surf(uint32_t lo, uint32_t idx, uint64_t r1) __attribute__((weak));
 void etr_vkn_hiz_surf_end(void) __attribute__((weak));
 void etr_vkn_hiz_loop_end(uint8_t *ctx) __attribute__((weak));
+int etr_vkn_sort_class(uint64_t word, uint32_t nrt, int writer, int fs_storage, int mode) __attribute__((weak));   // [5.5f.12] hle_etr_vkn_sort.c
 
 static uint8_t *g_base;
 static int g_mode, g_on, g_vok;
@@ -67,16 +68,18 @@ static inline void *cell(uint32_t c) { return __atomic_load_n((void **)(g_base +
 
 // ---------------------------------------------------------------- the loop
 static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
-static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
+static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e, const uint32_t *pk, int *pred);
 void etr_vkn_lpre_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
     // [5.4г 1.12] the real loop: each surface's draws carry its record's entity / world surface to the two-phase pre-pass (hle_etr_vkn_hiz.c),
     // the call's end is its boundary (phase 2 tested against the depth of phase 1)
     const int hz = o == &g_real && etr_vkn_hiz_loop_begin && etr_vkn_hiz_loop_end;
     if (hz) etr_vkn_hiz_loop_begin(arg, w);
-    if (!(o == &g_real && g_preorder && e - s > 1 && po_run(o, w, ctx, arg, s, e))) run_plain(o, w, ctx, arg, s, e);   // [5.14 30.11] DM_VK_NATIVE_PREORDER
+    if (!(o == &g_real && g_preorder && e - s > 1 && po_run(o, w, ctx, arg, s, e))) run_plain(o, w, ctx, arg, s, e, NULL, NULL);   // [5.14 30.11] DM_VK_NATIVE_PREORDER
     if (hz) etr_vkn_hiz_loop_end(ctx);
 }
-static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
+// pk: [5.5f.12] a checked call's keys (po_run: the predicted class of record i - s in bits 28..29) and where the coming draw's goes
+// (the thread's check state: no TLS access a draw), else NULL
+static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e, const uint32_t *pk, int *pred) {
     const uint8_t *L = PTR(arg, 0x18), *list = PTR(arg, 0x68);
     const uint32_t fw = U32(PTR(g_base, G_FW), 8);
     const uint32_t mask = ((fw << 15) & 0x20000) | (fw & 1) << 16 | (fw >> 3 & 1) << 18 | (fw & 2 ? 0xc000u : 0) | 0x3fff;
@@ -129,6 +132,7 @@ static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t 
         if (slot) { o->reset((void *)(uintptr_t)U64(ctx, 0x6c8), 1); nc++; }
         const uint8_t *P2 = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)(U32(e24, 0) >> 22), 0x60);
         if (o == &g_real && etr_vkn_hiz_surf) etr_vkn_hiz_surf(lo2, (uint32_t)(q0 >> 16 & 0x3ffff), q1);   // [5.4г]
+        if (pk) *pred = (int)(pk[i - s] >> 28 & 3);   // [5.5f.12]
         o->drawc(st, e24, P2, par, n, geo, U64(P2, 0), slotw);
         if (o == &g_real && etr_vkn_hiz_surf_end) etr_vkn_hiz_surf_end();
         if (slot) o->report((void *)(uintptr_t)U64(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)slot << 5));
@@ -154,7 +158,7 @@ enum { PO_GMAX = 64, PO_NMAX = 1 << 16, PO_NOBIND = 0x1000 };
 typedef struct { uint32_t *key, *w6b8, *gid, *perm; int64_t cap; uint32_t *sl, *sseen, sgen; } po_buf;
 // a checked call is running on this thread (po): draws reported, bad ones, the class of the first. [5.15е 1.12] one thread-local block
 // (each __thread variable of a dlopen'ed library is its own TLSDESC call; po_note runs once a draw): LPTLS at a function's top
-typedef struct { po_buf pb; int po, po_n, po_bad, po_cls; } lp_tls;
+typedef struct { po_buf pb; int po, po_n, po_bad, po_cls, po_pv, po_pred, po_mis; } lp_tls;   // [5.5f.12] prediction on, the coming draw's, draws mispredicted
 static __thread lp_tls t_lp;
 #define LPTLS lp_tls *const LP __attribute__((unused)) = &t_lp
 #define t_pb (LP->pb)
@@ -166,6 +170,9 @@ static _Atomic int g_po_off[3];                          // a loop kind found or
 static _Atomic uint32_t g_po_clean[3];                   // checked calls of a kind without a bad draw (grouped once PO probation passed)
 static uint32_t g_po_probe = 30;                         // DM_VK_NATIVE_PREORDER_PROBE: clean calls of a kind before it is grouped
 static _Atomic uint64_t c_po[ETR_PO_N];
+// [5.5f.12 2.12] the class prediction per kind: off after PO_SAFE_MAX calls predicted bad whose draws all reported fine (sticky)
+enum { PO_SAFE_MAX = 16 };
+static _Atomic int g_po_predoff[3]; static _Atomic uint32_t g_po_safe[3];
 // [5.15з 2.12] (Fable review 14) threads inside a checked call: every draw asks etr_vkn_lpre_po_on, the shading's too - with none inside, the
 // answer needs no TLS access (a thread inside one counted itself first, so its own answer is still its t_po)
 static _Atomic int g_po_live;
@@ -174,6 +181,7 @@ void etr_vkn_lpre_po_class(int cls) {
     LPTLS;   // [5.15е]
     if (!t_po) return;
     t_po_n++;
+    if (LP->po_pv && cls != LP->po_pred) LP->po_mis++;   // [5.5f.12]
     if (cls != 1 && cls != 2) { t_po_bad++; return; }   // (ETR_SORT_C_MIN 1 / ETR_SORT_C_MAX 2: anything else depends on its place)
     if (t_po_cls < 0) t_po_cls = cls; else if (t_po_cls != cls) t_po_bad++;   // (min after max is not max after min)
 }
@@ -225,19 +233,28 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
     uint32_t prog = 0, tog = 0, lo_prev = 0xffffffffu, kb = PO_NOBIND, w6 = U32(ctx, 0x6b8), gk[PO_GMAX], ng = 0, nch = 0, gcnt[PO_GMAX];
     int32_t v_last = I32(ctx, 0x6bc);
     int many = 0;
+    // [5.5f.12 2.12] the class each draw will report, before anything is recorded (the header): the word of the binding in force, the
+    // colour targets; writer 0 / no storage (mode 3: a writer changes no class; a storing fragment stage is not known here - the report
+    // catches it)
+    const int pred_on = etr_vkn_sort_class && !atomic_load_explicit(&g_po_predoff[w], RLX);
+    const uint32_t nrt = U32(ctx, 0x140);
+    uint32_t pcls = pred_on ? (uint32_t)etr_vkn_sort_class(U64(ctx, 0x128), nrt, 0, 0, 3) & 3 : 1, pmask = 0;
     const uint8_t *r = r0p;
     for (int64_t i = 0; i < n; i++, r += 32) {
         const uint64_t q0 = U64(r, 0), q1 = U64(r, 8);
         const uint32_t lo = (uint32_t)(q0 & 0xffff), idx = (uint32_t)(q0 >> 16 & 0x3ffff);
         const int32_t v = po_view(L, q0, lo, idx); v_last = v;
         const uint32_t wv = v != -1, word = U32(PTR(L, 0x24b0) + 12 * (size_t)idx, 0), pi = word >> 22;
-        if (((tog ^ wv) & 1) || (prog & 0xffff) != pi) { prog = pi; tog = wv; kb = word >> 10 & 0xfff; if (!(lim > kb)) kb = 0; }   // (formats past the table: none, as 0)
+        if (((tog ^ wv) & 1) || (prog & 0xffff) != pi) {
+            prog = pi; tog = wv; kb = word >> 10 & 0xfff; if (!(lim > kb)) kb = 0;   // (formats past the table: none, as 0)
+            if (pred_on) pcls = (uint32_t)etr_vkn_sort_class(U64(PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)pi, 0x60), 0), nrt, 0, 0, 3) & 3;   // [5.5f.12] the bind's word
+        }
         if (lo_prev != lo) { if (q1 & 1u << 30) w6 = U32(PTR(PTR(L, 0), 8 * (size_t)lo), 0); lo_prev = lo; }
         const uint32_t slotw = (q1 >> 14 & 0xffff) == 0x4000 ? 0 : ((uint32_t)(q1 >> 14) | 0x70000) & mask;
         // key: program 10 bits | the bound format 13 bits (PO_NOBIND: the binding from before the loop) | validity | slot
         const uint32_t key = pi | kb << 10 | wv << 23 | (uint32_t)((slotw & 0x3fff) != 0) << 24;
-        b->key[i] = key; b->w6b8[i] = w6;
-        if (i && key != b->key[i - 1]) nch++;
+        b->key[i] = key | pcls << 28; b->w6b8[i] = w6; pmask |= 1u << pcls;   // [5.5f.12] (bits 28..29: the predicted class; the binding: bits 0..23)
+        if (i && key != (b->key[i - 1] & 0x0fffffffu)) nch++;
         uint32_t g = 0; while (g < ng && gk[g] != key) g++;
         if (g == ng) { if (ng == PO_GMAX) { many = 1; g = 0; } else { gk[ng] = key; gcnt[ng] = 0; ng++; } }
         b->gid[i] = g; gcnt[g]++;
@@ -246,7 +263,10 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
     const uint32_t e_pi = prog, e_k = kb, e_tog = tog, e_w6 = w6;
     // the grouping (records before the engine's first bind - program 0, no view slot - keep the binding from before the loop: they are a prefix, so
     // their groups appear first and are drawn before any bind)
-    int group = g_preorder == 1 && !many && ng > 1;
+    // [5.5f.12] grouped only when every draw is predicted one class "min" or one class "max" (else the engine's order, decided now)
+    const int pred_good = !pred_on || pmask == 1u << 1 || pmask == 1u << 2;
+    if (!pred_good) atomic_fetch_add_explicit(&c_po[ETR_PO_PRED], 1, RLX);
+    int group = g_preorder == 1 && !many && ng > 1 && pred_good;
     if (group) {   // the engine's last record of every slot must stay the last of its slot (the reverse walk meets the grouped last first)
         uint32_t at[PO_GMAX], a = 0;
         for (uint32_t g = 0; g < ng; g++) { at[g] = a; a += gcnt[g]; }
@@ -265,8 +285,8 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
     if (probe) group = 0;   // (after the slot check: probation counts calls that would be grouped)
     if (many) atomic_fetch_add_explicit(&c_po[ETR_PO_MANY], 1, RLX);
     atomic_fetch_add_explicit(&g_po_live, 1, RLX);   // [5.15з]
-    t_po = 1; t_po_n = 0; t_po_bad = 0; t_po_cls = -1;
-    if (!group) run_plain(o, w, ctx, arg, s, e);
+    t_po = 1; t_po_n = 0; t_po_bad = 0; t_po_cls = -1; LP->po_pv = pred_on; LP->po_mis = 0;
+    if (!group) run_plain(o, w, ctx, arg, s, e, b->key, &LP->po_pred);
     else {
         uint8_t *st = ctx + 0x110;
         uint32_t bound = PO_NOBIND << 10;   // (pi | k << 10 | wv << 23 of the binding in force; the one from before the loop at first)
@@ -293,6 +313,7 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
             if (slot) { o->reset((void *)(uintptr_t)U64(ctx, 0x6c8), 1); nc++; }
             const uint8_t *P2 = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)(U32(e24, 0) >> 22), 0x60);
             if (etr_vkn_hiz_surf) etr_vkn_hiz_surf(lo, idx, q1);   // [5.4г] (po_run is the real loop only)
+            LP->po_pred = (int)(key >> 28 & 3);   // [5.5f.12]
             o->drawc(st, e24, P2, par, (int32_t)(q0 >> 52 & 0xff), geo, U64(P2, 0), slotw);
             if (etr_vkn_hiz_surf_end) etr_vkn_hiz_surf_end();
             if (slot) o->report((void *)(uintptr_t)U64(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)slot << 5));
@@ -314,19 +335,25 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
     atomic_fetch_add_explicit(&c_po[ETR_PO_CHECKED], (uint64_t)t_po_n, RLX);
     if (group) { atomic_fetch_add_explicit(&c_po[ETR_PO_GROUPED], 1, RLX); atomic_fetch_add_explicit(&c_po[ETR_PO_SURF], (uint64_t)n, RLX); }
     if (probe) atomic_fetch_add_explicit(&c_po[ETR_PO_PROBE], 1, RLX);
+    if (LP->po_mis) atomic_fetch_add_explicit(&c_po[ETR_PO_MISPRED], (uint64_t)LP->po_mis, RLX);   // [5.5f.12]
     if (t_po_bad) {
         atomic_fetch_add_explicit(&c_po[ETR_PO_BAD], (uint64_t)t_po_bad, RLX);
-        if (g_preorder == 1 && !atomic_exchange(&g_po_off[w], 1))
-            LOG(RED "[vkn] loop pre [5.14]: loop %c: %d of %d draws of a call depend on their place (not one depth class \"min\" / \"max\" without stencil and colour)%s: "
-                "the engine's order for loop %c from now on", k_wn[w], t_po_bad, t_po_n, group ? " - this call was grouped" : "", k_wn[w]);
-    } else if (t_po_n && g_preorder == 1) atomic_fetch_add_explicit(&g_po_clean[w], 1, RLX);
+        // [5.5f.12] a call predicted bad was drawn in the engine's order: expected. One predicted fine: the safety net of 5.14 (kind off)
+        if (pred_good && g_preorder == 1 && !atomic_exchange(&g_po_off[w], 1))
+            LOG(RED "[vkn] loop pre [5.14]: loop %c: %d of %d draws of a call depend on their place (not one depth class \"min\" / \"max\" without stencil and colour)%s%s: "
+                "the engine's order for loop %c from now on", k_wn[w], t_po_bad, t_po_n, group ? " - this call was grouped" : "",
+                pred_on ? " - MISPREDICTED by the class model (5.5f.12)" : "", k_wn[w]);
+    } else if (t_po_n && g_preorder == 1 && pred_good) atomic_fetch_add_explicit(&g_po_clean[w], 1, RLX);
+    if (!pred_good && !t_po_bad && t_po_n && atomic_fetch_add_explicit(&g_po_safe[w], 1, RLX) + 1 >= PO_SAFE_MAX && !atomic_exchange(&g_po_predoff[w], 1))   // [5.5f.12]
+        LOG(RED "[vkn] loop pre [5.5f.12]: loop %c: %u calls predicted to hold a draw of another class drew none (the class model is wrong here): "
+            "the prediction off for loop %c (grouping decided by the draws' reports, as 5.14)", k_wn[w], (unsigned)PO_SAFE_MAX, k_wn[w]);
     (void)e_tog;
     return 1;
 }
 void etr_vkn_lpre_po_stats(uint64_t out[ETR_PO_N]) { for (int k = 0; k < ETR_PO_N; k++) out[k] = atomic_load_explicit(&c_po[k], RLX); }
 void etr_vkn_lpre_test_preorder(int mode, uint32_t probe) {
     g_preorder = mode; g_po_probe = probe;
-    for (int w = 0; w < 3; w++) { atomic_store(&g_po_off[w], 0); atomic_store(&g_po_clean[w], 0); }
+    for (int w = 0; w < 3; w++) { atomic_store(&g_po_off[w], 0); atomic_store(&g_po_clean[w], 0); atomic_store(&g_po_predoff[w], 0); atomic_store(&g_po_safe[w], 0); }
 }
 
 // ---------------------------------------------------------------- the journal (=2)
@@ -623,11 +650,13 @@ void etr_vkn_lpre_census(void) {
         static uint64_t pl[ETR_PO_N]; uint64_t p[ETR_PO_N], q[ETR_PO_N]; etr_vkn_lpre_po_stats(p);
         for (int k = 0; k < ETR_PO_N; k++) { q[k] = p[k] - pl[k]; pl[k] = p[k]; }
         LOG("%s[vkn] loop pre [5.14]/10s: DM_VK_NATIVE_PREORDER=%d: checked calls %.2f a frame (grouped %.2f, surfaces %.0f; probation %llu), pipeline-key changes a frame "
-            "in the engine's order %.1f -> grouped %.1f, draws checked %llu, ORDER-DEPENDENT %llu (kinds off A %d B %d C %d), end rebinds %llu, a shared occlusion slot would change its last bracket %llu, too many groups %llu, no memory %llu",
-            q[ETR_PO_BAD] ? RED : "", g_preorder, (double)q[ETR_PO_CALLS] / df, (double)q[ETR_PO_GROUPED] / df, (double)q[ETR_PO_SURF] / df, (unsigned long long)q[ETR_PO_PROBE],
+            "in the engine's order %.1f -> grouped %.1f, draws checked %llu, ORDER-DEPENDENT %llu (kinds off A %d B %d C %d), end rebinds %llu, a shared occlusion slot would change its last bracket %llu, too many groups %llu, no memory %llu; "
+            "[5.5f.12] kept in the engine's order by the class prediction %llu calls, MISPREDICTED draws %llu (prediction off A %d B %d C %d)",
+            q[ETR_PO_MISPRED] || atomic_load(&g_po_off[0]) || atomic_load(&g_po_off[1]) || atomic_load(&g_po_off[2]) ? RED : "", g_preorder, (double)q[ETR_PO_CALLS] / df, (double)q[ETR_PO_GROUPED] / df, (double)q[ETR_PO_SURF] / df, (unsigned long long)q[ETR_PO_PROBE],
             (double)q[ETR_PO_CH_ENG] / df, (double)q[ETR_PO_CH_GRP] / df, (unsigned long long)q[ETR_PO_CHECKED], (unsigned long long)q[ETR_PO_BAD],
             atomic_load(&g_po_off[0]), atomic_load(&g_po_off[1]), atomic_load(&g_po_off[2]), (unsigned long long)q[ETR_PO_REBIND], (unsigned long long)q[ETR_PO_SLOT], (unsigned long long)q[ETR_PO_MANY],
-            (unsigned long long)q[ETR_PO_NOMEM]);
+            (unsigned long long)q[ETR_PO_NOMEM], (unsigned long long)q[ETR_PO_PRED], (unsigned long long)q[ETR_PO_MISPRED],
+            atomic_load(&g_po_predoff[0]), atomic_load(&g_po_predoff[1]), atomic_load(&g_po_predoff[2]));
     }
 }
 #endif

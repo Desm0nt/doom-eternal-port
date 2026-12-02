@@ -176,6 +176,11 @@ int etr_vkn_pass_install(void) {
                        : "set, but the device takes no STORE_OP_NONE: counted as =2",
             k_sn_name[have > 0 && have < 4 ? have : 0], vkn_rp_plan() ? "" : " (DM_VK_NATIVE_PLAN=0: no history - only clear-only passes)");
     }
+    {   // [5.5f.9 2.12] DM_VK_NATIVE_FBCACHE (vkn_rpass.h): 1 a framebuffer per (render pass, views, size) per context, found again; 0 one a pass begin
+        const char *fe = getenv("DM_VK_NATIVE_FBCACHE"); vkn_rp_fbcache_set(fe && *fe ? atoi(fe) != 0 : 1);
+        LOG("[vkn] passes [5.5f.9 2.12]: DM_VK_NATIVE_FBCACHE=%d (%s)", vkn_rp_fbcache(), vkn_rp_fbcache() ? "a framebuffer per (render pass, views, size) in each context, "
+            "found again at the next begins; kept while a recording in flight uses it, gone after 8 recordings unused" : "off: one framebuffer a pass begin, destroyed with its ring slot");
+    }
     int bad = etr_vkn_native("nvnCommandBufferSetRenderTargets", (void *)n_setrt) | etr_vkn_native("nvnCommandBufferClearColor", (void *)n_clearc) |
               etr_vkn_native("nvnCommandBufferClearDepthStencil", (void *)n_cleards);
     g_on = 1;
@@ -227,6 +232,15 @@ void etr_vkn_pass_census(void) {
                 "DM_VK_NATIVE_GHOST=%d (0: they were lost - their texels kept the old picture)", vkn_rp_ghost() ? "" : RED, (unsigned long long)gs.clears_replaced,
                 (unsigned long long)(gs.clears_replaced - last), (unsigned long long)gs.clears_replaced_run, vkn_rp_ghost());
             last = gs.clears_replaced;
+        }
+        static vkn_rp_stats pfc; static uint64_t pfcf;   // [5.5f.9 2.12] the framebuffers (every 10 s while passes begin; PASSLOG not needed)
+        if (gs.begins != pfc.begins) {
+            const uint64_t f = atomic_load(&c_frames), df = f > pfcf ? f - pfcf : 0; const double n = df ? (double)df : 1.0;
+            LOG("%s[vkn] fbcache/10s [5.5f.9]: DM_VK_NATIVE_FBCACHE=%d; a frame: pass begins %.1f, framebuffers made %.2f, found again %.2f, destroyed by age %.2f; "
+                "vkCreate / vkDestroyFramebuffer %.1f us a frame; alive %llu; refused %llu", gs.fb_fail != pfc.fb_fail ? RED : "", vkn_rp_fbcache(), (gs.begins - pfc.begins) / n,
+                (gs.fb_made - pfc.fb_made) / n, (gs.fb_hits - pfc.fb_hits) / n, (gs.fb_evicted - pfc.fb_evicted) / n, (double)(gs.fb_ns - pfc.fb_ns) / 1000.0 / n,
+                (unsigned long long)gs.fb_live, (unsigned long long)(gs.fb_fail - pfc.fb_fail));
+            pfc = gs; pfcf = f;
         }
         static uint64_t lastfb;   // [ghost2 27.11]
         if (gs.fb_reads != lastfb) {

@@ -982,13 +982,13 @@ void etr_vkn_warm_census(void) {
     if (g_seed_mode == 2) snprintf(seed, sizeof seed, "; seed verify (=2): in-frame builds the seed had %llu, its program with other state %llu, unknown program %llu",
                                    (unsigned long long)s.seed_had, (unsigned long long)s.seed_differ, (unsigned long long)s.seed_unknown);
     LOG("[vkn] warm (3.3): in frames: pipeline builds %llu (+%llu), %.1f ms, max %.1f ms, fast (<= 2 ms, driver cache) %llu, failed %llu; by the warm-up: built %llu (+%llu), %.1f ms, "
-        "there already %llu, failed %llu, waited for a frame's build %llu (%.1f ms), jobs taken by age %llu; graphics builds at once: peak %u; waits for a build in flight %llu; "
+        "there already %llu, failed %llu, waited for a frame's build %llu (%.1f ms), jobs taken by age %llu; graphics builds at once: peak %u; waits for a build in flight %llu; [5.5f.6] builds failed for a while %u (built again later), for good %u; "
         "compute builds with the cache %llu; programs ready %u (with records %u); list %u (of this device's file %u, "
         "new %u, seed %u, the device had %u, bad %u): replayed %u, waiting for the writer %u, refused %u%s%s%s; not listable: %s; cache file %s %.1f KB, saved %.1f KB (saves %llu, failed %llu); "
         "list file %.1f KB%s%s",
         (unsigned long long)s.frame_builds, (unsigned long long)(s.frame_builds - last_fb), s.frame_build_ns / 1e6, s.frame_build_max_ns / 1e6, (unsigned long long)s.frame_fast,
         (unsigned long long)s.frame_fail, (unsigned long long)s.warm_builds, (unsigned long long)(s.warm_builds - last_wb), s.warm_build_ns / 1e6, (unsigned long long)s.warm_had,
-        (unsigned long long)s.warm_fail, (unsigned long long)s.yields, s.yield_ns / 1e6, (unsigned long long)s.jobs_old, s.inflight_peak, (unsigned long long)ps.waits, (unsigned long long)s.compute_builds, s.progs, s.progs_matched, s.listed, s.loaded, s.appended,
+        (unsigned long long)s.warm_fail, (unsigned long long)s.yields, s.yield_ns / 1e6, (unsigned long long)s.jobs_old, s.inflight_peak, (unsigned long long)ps.waits, ps.retries, ps.failed, (unsigned long long)s.compute_builds, s.progs, s.progs_matched, s.listed, s.loaded, s.appended,
         s.seed_loaded, s.seed_known, s.bad, s.replayed, s.deferred, s.refused[0] + s.refused[1] + s.refused[2] + s.refused[3] + s.refused[4] + s.refused[5], q ? " (" : "", rf, q ? ")" : "",
         o ? nl : "none", k_cs[s.cache_state >= 0 && s.cache_state < 4 ? s.cache_state : 0], s.cache_loaded / 1024.0, s.cache_saved / 1024.0, (unsigned long long)s.saves,
         (unsigned long long)s.save_fail, s.list_bytes / 1024.0, s.jobs_lost ? "; JOBS LOST" : "", seed);

@@ -143,6 +143,7 @@ typedef struct vkn_pool_stats {
     uint64_t vruns, map_gen;   // [3.14] vkn_vpool_run calls; the lookup map's generation now
     uint64_t vresolve_joined;   // [3.4] runs that went on into the neighbouring slice of the same arena
     uint64_t vtab_answers, vtab_busy, vtab_builds;   // [3.14б] vkn_vpool_run_full: answers from the run tables, lookups that walked (a table being built), tables built
+    uint64_t snap_nomem;   // [5.5f.7 2.12] no memory for a lookup snapshot: a make refused / a release's entry cleared in place
 } vkn_pool_stats;
 void vkn_pool_stats_get(vkn_pool_stats *s);
 

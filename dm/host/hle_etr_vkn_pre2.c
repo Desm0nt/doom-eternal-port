@@ -50,7 +50,8 @@ int etr_vkn_pre2_want(uint32_t tag) {
 
 // ---------------------------------------------------------------- statistics
 enum { S_SEEN = ETR_PRE2_K_SEEN, S_KN = ETR_PRE2_K_N, S_FL = S_KN, S_HELD = S_FL + ETR_PRE2_W_N, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_ALONE, S_CHECKS, S_BAD,
-       S_LOST, S_NS, S_FLUSHES, S_HZ_DEFER, S_HZ_CULL, S_HZ_PLAIN, S_HZ_LOST, S_N };   // [5.4г] phase 2: kept, recorded through the test / without it, lost
+       S_LOST, S_NS, S_FLUSHES, S_HZ_DEFER, S_HZ_CULL, S_HZ_PLAIN, S_HZ_LOST, S_NOMEM, S_N };   // [5.4г] phase 2: kept, recorded through the test / without it, lost
+// [5.5f.7] S_NOMEM: flushes that had no working memory (the draws one at a time, no series)
 // [5.4в] [0] the EQUAL lists (5.4), [1] the MIN / MAX lists (the pre-pass)
 typedef struct { _Atomic uint64_t s[2][S_N]; } __attribute__((aligned(64))) cstat;
 static cstat g_c[CTX_N];
@@ -64,7 +65,7 @@ static _Atomic uint64_t g_f[F_N];
 static _Atomic uint64_t g_why[2][24];   // why a run ended (ETR_MRG_R_*: what keeps the series short); [5.4в] [1] the MIN lists
 static const char *const k_fname[F_N] = {"held_hidden", "held_visible", "free_hidden", "free_visible", "slot_same", "slot_diff", "fb_recs"};
 static const char *const k_sname[S_N] = {"seen", "pred", "noteq", "noprog", "alone", "taken", "fl_pass", "fl_keep", "fl_vis", "fl_full", "fl_cb", "fl_hiz", "held", "runs", "run_draws",
-                                         "single", "alone_run", "checks", "bad", "lost", "ns", "flushes", "hz_defer", "hz_cull", "hz_plain", "hz_lost"};
+                                         "single", "alone_run", "checks", "bad", "lost", "ns", "flushes", "hz_defer", "hz_cull", "hz_plain", "hz_lost", "nomem"};
 _Static_assert(sizeof k_sname / sizeof *k_sname == S_N, "names");
 uint64_t etr_vkn_pre2_stat(const char *n) {
     if (!strncmp(n, "min:", 4)) { for (int k = 0; k < S_N; k++) if (!strcmp(n + 4, k_sname[k])) return tot2(1, k); return 0; }   // [5.4в]
@@ -199,11 +200,11 @@ static void scr_put(hlist *l, void *own) { if (own) free(own); else l->scr_busy 
 static uint64_t p2_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 // record n held draws (v: pointers, any order) grouped into series; cull: phase-2 draws through the boundary's region (their boxes)
 // [5.15з 2.12] the order from the keys taken at the take (mk / g_vb as then); the arrays in the list's working memory, the draws by reference
-static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int mk, int verify, int cull, etr_vkn_series_st *st) {
-    (void)mk;
-    hlist *l = &g_l[ctx]; void *own = NULL;
-    uint64_t *w = scr_get(l, 3ull * n + ((size_t)n + 1) / 2 + order_words(n), &own);
-    if (!w) {   // (no memory: arrival order, one draw at a time, no test)
+// [5.5f.7 2.12] (review 10) w: emit_words(n) words of working memory; NULL (none to be had): the draws one at a time in the order given, no
+// test - nothing allocated on that way (etr_vkn_merge_series of one draw: a run of one when its full set is deferred, else its own record)
+static size_t emit_words(uint32_t n) { return 3ull * n + ((size_t)n + 1) / 2 + order_words(n); }
+static void emit_w(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int verify, int cull, etr_vkn_series_st *st, uint64_t *w) {
+    if (!w) {
         for (uint32_t i = 0; i < n; i++) { const etr_vkn_pkt *pp = &v[i]->p; const etr_vkn_mx *xp = &v[i]->x; etr_vkn_merge_series(ctx, cb, &pp, &xp, 1, verify, st); }
         return;
     }
@@ -212,7 +213,12 @@ static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int m
     order_core(v, NULL, n, ord, w + 3ull * n + ((size_t)n + 1) / 2);
     for (uint32_t i = 0; i < n; i++) { const hdraw *d = v[ord[i]]; op[i] = &d->p; ox[i] = &d->x; oh[i] = &d->hz; }
     etr_vkn_merge_series2(ctx, cb, op, ox, n, verify, st, cull ? oh : NULL);
-    scr_put(l, own);
+}
+static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int verify, int cull, etr_vkn_series_st *st) {
+    hlist *l = &g_l[ctx]; void *own = NULL;
+    uint64_t *w = scr_get(l, emit_words(n), &own);
+    emit_w(ctx, cb, v, n, verify, cull, st, w);
+    if (w) scr_put(l, own);
 }
 static void count(int ctx, int mk, int why, uint32_t n, const etr_vkn_series_st *st, uint64_t t0) {
     if (why >= 0 && why < ETR_PRE2_W_N) cinc2(ctx, mk, S_FL + why, 1);
@@ -260,20 +266,30 @@ void etr_vkn_pre2_flush(int ctx, int why) {
     if (mk && n && (why == ETR_PRE2_W_FULL || why == ETR_PRE2_W_HIZ) && (!q->n || (q->cb == l->cb && q->cls == l->cls))) for (uint32_t i = 0; i < n; i++) k2 += l->d[i].ph == 2;
     hdraw *const arr = l->d;   // (the array the entries live in: retained when kept)
     const int defer = k2 && !p2_keep(l, q, n, k2);
-    hdraw **v = (hdraw **)malloc(sizeof *v * ((size_t)n + (with_q ? q->n : 0) + 1));
+    // [5.5f.7 2.12] (review 10) the pointers and emit's arrays in one piece of the list's working memory (kept between flushes: no malloc a
+    // flush); none to be had: the draws one at a time from where they live (the phase-2 list's first, then the list's) - none lost
+    const uint32_t nmax = n + (with_q ? q->n : 0);
+    void *own = NULL;
+    uint64_t *const w = scr_get(l, (size_t)nmax + 1 + emit_words(nmax), &own);
+    hdraw *one[1], **v = w ? (hdraw **)(void *)w : one;
     uint32_t nv = 0, nq = 0;
-    if (v && with_q) {
-        if (q->cb == cb) { for (uint32_t i = 0; i < q->n; i++) v[nv++] = q->ptr[i]; nq = q->n; }
-        else { cinc2(ctx, 1, S_HZ_LOST, q->n); LOG(RED "[vkn] pre2 hiz [5.4г]: context %d: %u phase-2 draws of another command buffer dropped", ctx, q->n); }
-    }
-    for (uint32_t i = 0; i < n && v; i++) { if (defer && arr[i].ph == 2) continue; v[nv++] = &arr[i]; }
-    if (defer) cinc2(ctx, 1, S_HZ_DEFER, k2);
-    if (!v) { cinc2(ctx, mk, S_LOST, n - (defer ? k2 : 0)); if (with_q) cinc2(ctx, 1, S_HZ_LOST, q->n); }
     etr_vkn_series_st st; memset(&st, 0, sizeof st);
-    if (nv) emit(ctx, cb, v, nv, mk, verify, 0, &st);
+    if (with_q) {
+        if (q->cb == cb) {
+            for (uint32_t i = 0; i < q->n; i++) { if (w) v[nv++] = q->ptr[i]; else { one[0] = q->ptr[i]; emit_w(ctx, cb, one, 1, verify, 0, &st, NULL); nv++; } }
+            nq = q->n;
+        } else { cinc2(ctx, 1, S_HZ_LOST, q->n); LOG(RED "[vkn] pre2 hiz [5.4г]: context %d: %u phase-2 draws of another command buffer dropped", ctx, q->n); }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (defer && arr[i].ph == 2) continue;
+        if (w) v[nv++] = &arr[i]; else { one[0] = &arr[i]; emit_w(ctx, cb, one, 1, verify, 0, &st, NULL); nv++; }
+    }
+    if (defer) cinc2(ctx, 1, S_HZ_DEFER, k2);
+    if (!w) cinc2(ctx, mk, S_NOMEM, 1);
+    if (w && nv) emit_w(ctx, cb, v, nv, verify, 0, &st, w + nmax + 1);
+    if (w) scr_put(l, own);
     if (nq) cinc2(ctx, 1, S_HZ_PLAIN, nq);
     if (with_q) p2_release(q);
-    free(v);
     count(ctx, mk, why, nv, &st, t0);
 }
 uint32_t etr_vkn_pre2_hz_pending(int ctx, VkCommandBuffer *cb, int *cls, etr_vkn_dynv *dv) {
@@ -292,7 +308,7 @@ void etr_vkn_pre2_hz_emit(int ctx, int cull) {
     if (cull < 0) { cinc2(ctx, 1, S_HZ_LOST, n); p2_release(q); return; }   // (dropped: no pass to record them into)
     const uint64_t t0 = p2_ns();
     etr_vkn_series_st st; memset(&st, 0, sizeof st);
-    emit(ctx, q->cb, q->ptr, n, 1, g_min == 2, cull, &st);
+    emit(ctx, q->cb, q->ptr, n, g_min == 2, cull, &st);
     cinc2(ctx, 1, cull ? S_HZ_CULL : S_HZ_PLAIN, n);
     p2_release(q);
     count(ctx, 1, ETR_PRE2_W_HIZ, n, &st, t0);
@@ -371,14 +387,14 @@ void etr_vkn_pre2_census(void) {
     LOG("%s[vkn] pre2/10s [5.4] (PRE2=%d, N=%d, KEY=%d): \"в\" draws through the counter %.1f a frame, predicted hidden %.1f, HELD %.1f (not held: not EQUAL %.1f, no merged program %.1f, "
         "not runnable %.1f) -> draw commands %.1f instead of %.1f (-%.1f %%: runs %.1f of %.1f draws, single %.1f); why a series ended (a frame): %s; lists recorded a frame %.1f (pass end %.1f, a draw that does not "
         "commute %.1f, a visibility entry %.1f, full %.1f), CPU of the recording %.2f us a held draw; GPU verdicts: held and hidden %.1f, held but VISIBLE %.1f (%.1f %%, drawn by its "
-        "series), drawn alone but hidden %.1f, visible %.1f; slot of the surface as last time %.1f %%; [=2] runs checked %llu, MISMATCHES %llu; lost %llu",
-        d[S_BAD] || d[S_LOST] ? RED : "", g_mode, g_n, g_key, (double)d[S_SEEN] / fr, (double)d[S_SEEN + ETR_PRE2_K_PRED] / fr, (double)d[S_HELD] / fr,
+        "series), drawn alone but hidden %.1f, visible %.1f; slot of the surface as last time %.1f %%; [=2] runs checked %llu, MISMATCHES %llu; lost %llu; flushes without memory (one at a time) %llu",
+        d[S_BAD] || d[S_LOST] || d[S_NOMEM] ? RED : "", g_mode, g_n, g_key, (double)d[S_SEEN] / fr, (double)d[S_SEEN + ETR_PRE2_K_PRED] / fr, (double)d[S_HELD] / fr,
         (double)d[S_SEEN + ETR_PRE2_K_NOTEQ] / fr, (double)d[S_SEEN + ETR_PRE2_K_NOPROG] / fr, (double)d[S_SEEN + ETR_PRE2_K_ALONE] / fr,
         cmds / fr, (double)d[S_HELD] / fr, d[S_HELD] ? 100.0 * ((double)d[S_HELD] - cmds) / (double)d[S_HELD] : 0.0, (double)d[S_RUNS] / fr, (double)d[S_RUN_DRAWS] / fr,
         (double)d[S_SINGLE] / fr, why, (double)d[S_FLUSHES] / fr, (double)d[S_FL + ETR_PRE2_W_PASS] / fr, (double)d[S_FL + ETR_PRE2_W_KEEP] / fr, (double)d[S_FL + ETR_PRE2_W_VIS] / fr,
         (double)d[S_FL + ETR_PRE2_W_FULL] / fr, d[S_HELD] ? (double)d[S_NS] / 1000.0 / (double)d[S_HELD] : 0.0,
         (double)fd[F_HELD_HID] / fr, (double)fd[F_HELD_VIS] / fr, hv ? 100.0 * (double)fd[F_HELD_VIS] / (double)hv : 0.0, (double)fd[F_FREE_HID] / fr, (double)fd[F_FREE_VIS] / fr,
-        sl ? 100.0 * (double)fd[F_SLOT_SAME] / (double)sl : 0.0, (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_BAD], (unsigned long long)d[S_LOST]);
+        sl ? 100.0 * (double)fd[F_SLOT_SAME] / (double)sl : 0.0, (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_BAD], (unsigned long long)d[S_LOST], (unsigned long long)d[S_NOMEM]);
 }
 // [5.4в 1.12] the MIN lists (the pre-pass)
 static void census_min(void) {
@@ -396,13 +412,13 @@ static void census_min(void) {
     const double fr = df ? (double)df : 1.0, cmds = (double)(d[S_HELD] - d[S_RUN_DRAWS] + d[S_RUNS]);
     LOG("%s[vkn] pre2 min/10s [5.4в] (PRE2_MIN=%d, VB=%d): MIN / MAX record draws offered %.1f a frame, HELD %.1f (not held: no merged program %.1f, not runnable %.1f) -> draw "
         "commands %.1f instead of %.1f (-%.1f %%: runs %.1f of %.1f draws, single %.1f); why a series ended (a frame): %s; lists recorded a frame %.1f (pass end %.1f, a draw that "
-        "does not commute %.1f, a visibility entry %.1f, full %.1f), CPU of the recording %.2f us a held draw; [=2] runs checked %llu, MISMATCHES %llu; lost %llu; NOT DRAWN (no full set, the run failed) %llu since start",
-        d[S_BAD] || d[S_LOST] ? RED : "", g_min, g_vb, (double)d[S_SEEN] / fr, (double)d[S_HELD] / fr, (double)d[S_SEEN + ETR_PRE2_K_NOPROG] / fr,
+        "does not commute %.1f, a visibility entry %.1f, full %.1f), CPU of the recording %.2f us a held draw; [=2] runs checked %llu, MISMATCHES %llu; lost %llu; flushes without memory (one at a time) %llu; NOT DRAWN (no full set, the run failed) %llu since start",
+        d[S_BAD] || d[S_LOST] || d[S_NOMEM] ? RED : "", g_min, g_vb, (double)d[S_SEEN] / fr, (double)d[S_HELD] / fr, (double)d[S_SEEN + ETR_PRE2_K_NOPROG] / fr,
         (double)d[S_SEEN + ETR_PRE2_K_ALONE] / fr, cmds / fr, (double)d[S_HELD] / fr, d[S_HELD] ? 100.0 * ((double)d[S_HELD] - cmds) / (double)d[S_HELD] : 0.0,
         (double)d[S_RUNS] / fr, (double)d[S_RUN_DRAWS] / fr, (double)d[S_SINGLE] / fr, why, (double)d[S_FLUSHES] / fr, (double)d[S_FL + ETR_PRE2_W_PASS] / fr,
         (double)d[S_FL + ETR_PRE2_W_KEEP] / fr, (double)d[S_FL + ETR_PRE2_W_VIS] / fr, (double)d[S_FL + ETR_PRE2_W_FULL] / fr,
         d[S_HELD] ? (double)d[S_NS] / 1000.0 / (double)d[S_HELD] : 0.0, (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_BAD], (unsigned long long)d[S_LOST],
-        (unsigned long long)etr_vkn_merge_stat("noset"));
+        (unsigned long long)d[S_NOMEM], (unsigned long long)etr_vkn_merge_stat("noset"));
     if (d[S_HZ_DEFER] || d[S_HZ_CULL] || d[S_HZ_PLAIN] || d[S_HZ_LOST])   // [5.4г 1.12]
         LOG("%s[vkn] pre2 min/10s [5.4г] phase 2: kept for the loop's end %.1f a frame, recorded through the box test %.1f, without it %.1f (fewer than the minimum / no view / "
             "a flush that does not wait: pass end %.1f, a draw that does not commute %.1f, a visibility entry %.1f), boundaries' lists %.1f a frame, LOST %llu",
@@ -412,7 +428,15 @@ static void census_min(void) {
 void etr_vkn_pre2_test_min(int min_mode, int vb) { g_min = min_mode; g_vb = vb; }
 void etr_vkn_pre2_test_noset(int on) { g_t_noset = on; }   // [5.4г 1.12]
 void etr_vkn_pre2_test_reset(int mode, int n_hidden, int key_slot) {
-    for (int c = 0; c < CTX_N; c++) { g_l[c].n = 0; p2_release(&g_p2[c]); for (int m = 0; m < 2; m++) for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[m][k], 0); }
+    for (int c = 0; c < CTX_N; c++) {
+        hlist *l = &g_l[c]; p2list *q = &g_p2[c];
+        p2_release(q);
+        // [5.5f.7 2.12] every list's memory back to "never allocated" (the out-of-memory test makes a frame allocate again)
+        free(l->d); free(l->scr); l->d = NULL; l->scr = NULL; l->n = l->cap = 0; l->scap = 0; l->scr_busy = 0;
+        for (uint32_t k = 0; k < q->nfree; k++) free(q->freel[k]);
+        free(q->ptr); q->ptr = NULL; q->cap = 0; q->nfree = 0;
+        for (int m = 0; m < 2; m++) for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[m][k], 0);
+    }
     for (int k = 0; k < F_N; k++) atomic_store(&g_f[k], 0);
     for (int m = 0; m < 2; m++) for (int k = 0; k < 24; k++) atomic_store(&g_why[m][k], 0);
     for (int i = 0; i < TN; i++) atomic_store(&g_t[i], 0);

@@ -15,6 +15,9 @@
 //            lookups / borrow there, release takes the mapping away at once (private zero pages back) and frees the memory after the grace
 //            without touching the owner's pages; refusals (no address, unaligned address, allocation failure, address limit) give the
 //            address back and leave the owner's bytes as they were.
+//   oom      [5.5f.7 2.12] (review 23) the lookup snapshot cannot be allocated (the failing allocator, vkn_fail_alloc.h): a release takes
+//            the pool out of the published snapshot all the same (the map generation moves), the collect after the grace frees it and no
+//            lookup returns it; a pool made while no snapshot can be had is refused (nothing left behind) instead of living unseen.
 // Ends with "vkn_pool_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -26,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "vkn_fail_alloc.h"   // [5.5f.7] (linked with -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc: vkn_host_test.sh; before the mock: its own allocations never fail)
 #include "vkn_mock_vk.h"
 #include "../vkn.h"
 #include "../vkn_policy.h"
@@ -529,6 +533,40 @@ static void test_alias(void) {
     size_t n = 0; const uint32_t *w = vkn_pool_st_spv(&n); CHECK(w && n > 100 && w[0] == 0x07230203u);
 }
 
+// ================================================================================================================ [5.5f.7] oom
+static void test_oom(void) {
+    static uint8_t h1[8192] __attribute__((aligned(4096))), h2[8192] __attribute__((aligned(4096))), h3[8192] __attribute__((aligned(4096)));
+    vkn_pool_set_grace_ms(0);
+    const int n0 = vkn_pool_count();
+    vkn_pool *a = vkn_pool_wrap(h1, sizeof h1, 501), *b = vkn_pool_wrap(h2, sizeof h2, 502);
+    CHECK(a && b); if (!a || !b) return;
+    CHECK(vkn_pool_find(h1 + 8, 8) == a); CHECK(vkn_pool_find(h2 + 8, 8) == b);
+    // the release while no snapshot can be allocated
+    const uint64_t g0 = vkn_pool_map_gen();
+    fa_arm(1, 0); vkn_pool_release(a); const uint64_t nf = fa_failed(); fa_disarm();
+    CHECK(nf >= 1);                                   // (the snapshot's allocation was tried and failed)
+    CHECK(vkn_pool_map_gen() != g0);                  // cached lookups see a change
+    CHECK(vkn_pool_find(h1 + 8, 8) == NULL);          // out of what the readers see at once
+    CHECK(vkn_pool_find(h2 + 8, 8) == b);             // the others stay
+    vkn_pool_collect(0);                              // the grace (0) passed: a freed
+    CHECK(vkn_pool_find(h1 + 8, 8) == NULL); CHECK(vkn_pool_find(h1, sizeof h1) == NULL);
+    VkBuffer bb; uint64_t bo; CHECK_EQ(vkn_pool_resolve(h1, 16, &bb, &bo), -1);
+    CHECK_EQ(vkn_pool_count(), n0 + 1);
+    // a pool made while no snapshot can be had: refused, nothing left (k-th allocation of the wrap: 1 the pool, then the table / snapshot)
+    fa_count(); vkn_pool *t = vkn_pool_wrap(h3, sizeof h3, 503); const uint64_t calls = fa_calls(); fa_disarm();
+    CHECK(t && calls >= 2); if (t) { vkn_pool_release(t); vkn_pool_collect(0); }
+    for (uint64_t k = 1; k <= calls; k++) {
+        fa_arm(k, 1); vkn_pool *u = vkn_pool_wrap(h3, sizeof h3, 504); fa_disarm();
+        CHECK(u == NULL); CHECK(vkn_pool_find(h3 + 8, 8) == NULL); CHECK_EQ(vkn_pool_count(), n0 + 1);
+        if (u) { vkn_pool_release(u); vkn_pool_collect(0); }
+    }
+    vkn_pool *c = vkn_pool_wrap(h1, sizeof h1, 505); CHECK(c && vkn_pool_find(h1 + 8, 8) == c);   // (the range again, a new pool)
+    vkn_pool_release(b); if (c) vkn_pool_release(c); vkn_pool_collect(0);
+    CHECK_EQ(vkn_pool_count(), n0); CHECK(vkn_pool_find(h2, 8) == NULL);
+    printf("oom: a release without a snapshot hides the pool at once (%llu allocation(s) failed), a make without one is refused (%llu ways)\n",
+           (unsigned long long)nf, (unsigned long long)calls);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -542,6 +580,7 @@ int main(void) {
     test_placed();   // [pool fix 2]
     test_bisect();   // [pool fix 2, bisect]
     test_alias();    // [2.11] the second-buffer self-test
+    test_oom();      // [5.5f.7]
     vkn_pool_collect(1);
     vkn_retire_all();
     CHECK_EQ(mk_errors, 0);
