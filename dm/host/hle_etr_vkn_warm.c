@@ -150,7 +150,7 @@ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER, g_idle_cv = PTHREAD_COND_
 static __thread int t_warm;   // 1 on a warm-up thread: the build hook leaves its builds to the worker's counters
 static __thread int t_bg, t_async;   // [Р6] the merge worker (etr_vkn_warm_mark_bg) / the async worker: builds outside the frame, listed
 // [Р6] the stage-set class of a key's variant: 0..15 = its own stages / the writer kind (variant & 0x0f), 16.. = merged; -1 = diagnostics
-static int cls_of(uint8_t variant) { return variant & (0x10 | 0x80) ? -1 : (variant & 0x0f) | (variant & 0x40 ? 16 : 0); }
+static int cls_of(uint8_t variant) { return variant & (0x10 | 0x80) ? -1 : (variant & 0x0f) | (variant & 0x40 ? 16 : 0) | (variant & 0x20 ? 32 : 0); }   // ([5.15д] 0x20: pulled)
 enum { PROXY = 0x80000000u, PWCAP = 1 << 14, PWMAX = PWCAP / 2 };
 // the list (g_mu)
 static wrec *g_list; static uint8_t *g_list_seed; static int32_t *g_rnext; static uint64_t *g_rkh; static uint32_t g_nlist;
@@ -160,7 +160,7 @@ static uint64_t *g_sident; static uint32_t g_nsident;  // DM_VK_NATIVE_SEED=2: t
 static uint64_t *g_skeys; static uint32_t g_nskeys;    // DM_VK_NATIVE_SEED=2: the seed's program keys hashes
 static int g_loaded;                                   // the list (and the seed) read: programs get their jobs
 // programs (g_mu)
-typedef struct preg { const void *g; etr_vkn_draw_parts parts; uint64_t kh; int32_t next; uint8_t matched; uint32_t done; } preg;   // [Р6] done: classes built
+typedef struct preg { const void *g; etr_vkn_draw_parts parts; uint64_t kh; int32_t next; uint8_t matched; uint64_t done; } preg;   // [Р6] done: classes built
 static preg *g_p; static uint32_t g_np; static uint32_t *g_ph; static int32_t g_pk[KH];
 // queues (g_mu)
 static wrec g_notes[NOTE_Q]; static uint32_t g_notes_p[NOTE_Q], g_nnotes;   // the in-frame builds' records + the program that built each
@@ -248,11 +248,11 @@ static void jobs_of_prog(uint32_t p) {   // under g_mu: every record of the prog
 static void proxies_of_prog(uint32_t p) {
     if (!g_replay || !g_progs_on) return;
     const preg *e = &g_p[p];
-    uint32_t have = 0;
+    uint64_t have = 0;
     for (int32_t r = g_rk[e->kh & (KH - 1)] - 1; r >= 0; r = g_rnext[r] - 1)
-        if (g_rkh[r] == e->kh && !memcmp(g_list[r].skey, e->parts.skey, 40) && g_list[r].stages == e->parts.stages) { const int c = cls_of(g_list[r].variant); if (c >= 0) have |= 1u << c; }
+        if (g_rkh[r] == e->kh && !memcmp(g_list[r].skey, e->parts.skey, 40) && g_list[r].stages == e->parts.stages) { const int c = cls_of(g_list[r].variant); if (c >= 0) have |= 1ull << c; }
     uint32_t want = 1u | (e->parts.mod[4] ? 0u : g_wkinds);
-    want &= ~have & ~e->done;
+    want &= ~(uint32_t)have & ~(uint32_t)e->done;   // (classes 0..15 only)
     for (uint32_t c = 0; c < 16; c++) {
         if (!(want >> c & 1)) continue;
         if (set_has(g_pw_skip, PWCAP, pw_ident(e->kh, c))) { atomic_fetch_add_explicit(&a_px_file, 1, RLX); continue; }
@@ -304,7 +304,7 @@ static void hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uin
     if (cls >= 0 && p) {
         pthread_mutex_lock(&g_mu);
         const int q = preg_find((const void *)(uintptr_t)k->prog);
-        if (q >= 0) { before = (int)(g_p[q].done >> cls & 1); matched = g_p[q].matched; g_p[q].done |= 1u << cls; vsk = g_p[q].parts.skey[0]; fsk = g_p[q].parts.skey[4]; }
+        if (q >= 0) { before = (int)(g_p[q].done >> cls & 1); matched = g_p[q].matched; g_p[q].done |= 1ull << cls; vsk = g_p[q].parts.skey[0]; fsk = g_p[q].parts.skey[4]; }
         pthread_mutex_unlock(&g_mu);
     }
     if (t_warm && !t_async) return;   // (the worker counts its own builds)
@@ -638,7 +638,7 @@ out:
     pthread_mutex_lock(&g_mu);
     if (defer) { if (g_ndefer < DEFER) g_defer[g_ndefer++] = j; else atomic_fetch_add_explicit(&a_px_writer, 1, RLX); }
     if (ok) {
-        g_p[j.p].done |= 1u << c;
+        g_p[j.p].done |= 1ull << c;
         const uint64_t id = pw_ident(e.kh, c);
         if (g_npw_done < PWMAX && set_add(g_pw_skip, &g_npw_skip, PWCAP, id)) g_pw_done[g_npw_done++] = id;
     }
