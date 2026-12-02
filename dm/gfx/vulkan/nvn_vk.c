@@ -59,6 +59,11 @@ int dm_vk_xlat_inited;
 int dm_vk_initialize(const dm_vk_config *config,char *error,size_t bytes){
     if(!config||config->size!=sizeof(*config)||!config->game.present){if(error&&bytes)snprintf(error,bytes,"Invalid Android Vulkan config/present callback");return -1;}
     if(g_ready){if(error&&bytes)snprintf(error,bytes,"Vulkan adapter already initialized");return -1;}
+#ifdef DM_NO_TRANSLATOR
+    // [ETERNAL 7.4] no translator in this build (DM_WITH_TRANSLATOR=OFF): always the null backend, whatever DM_VK_NATIVE_NONVN says
+    // (host/hle_etr_safe.c forces route B and the mask's NOINIT bit before this runs; nvn_vk_absent.c answers the names below)
+    dm_vk_nonvn_noinit=1;
+#endif
     if(dm_vk_nonvn_noinit){g_config=*config;g_ready=g_null=g_nonvn=1;
         VLOG("DM_VK_NATIVE=1, DM_VK_NATIVE_NONVN: the translator is NOT initialised (xbg_game_initialize not called: no translator threads, warm-up, texture streaming, sparse probe; no write-tracking / event-guard fault hooks; no sampler setters); route B takes the presenter's device; a call that still reaches the translator's doors is a counted no-op");
         return 0;}
