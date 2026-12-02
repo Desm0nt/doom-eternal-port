@@ -750,5 +750,9 @@ else echo "etr_vkn_mp_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $B/out
 # [Р1 2.12] etr_hangwatch_test.sh: the hang watch (hle_hangwatch.c) and its report body (hle_thread.c dm_thread_hang_report); plain, ASan, TSan
 if B=$B/hangwatch WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_hangwatch_test.sh") > $B/out_etr_hangwatch.txt 2>&1; then grep -E "^etr_hangwatch_test" $B/out_etr_hangwatch.txt
 else echo "etr_hangwatch_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_hangwatch.txt | head -20; rc=1; fi
+# [5.7 2.12] etr_vkn_taalite_test.sh: DM_VK_NATIVE_TAALITE - our TAA / last-pass modules against the translated ones in the interpreter (both packs),
+# the interface check, the chain, the driver side on the mock (plain, ASan, TSan), the generated words current, spirv-val
+if B=$B/taalite WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_taalite_test.sh") > $B/out_etr_vkn_taalite.txt 2>&1; then echo "etr_vkn_taalite_test: $(grep -E '^etr_vkn_taalite_test rc' $B/out_etr_vkn_taalite.txt)"
+else echo "etr_vkn_taalite_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $B/out_etr_vkn_taalite.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc
