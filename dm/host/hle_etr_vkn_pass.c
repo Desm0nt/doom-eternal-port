@@ -38,6 +38,9 @@ void dm_texsum_frame(int path, uint64_t frame) __attribute__((weak));
 #pragma weak etr_vkn_loadclr_install
 #pragma weak etr_vkn_loadclr_target
 #pragma weak etr_vkn_loadclr_frame
+#include "hle_etr_vkn_fxpass.h"   // [5.8 2.12] DM_VK_NATIVE_FXPASS (weak: links without it)
+#pragma weak etr_vkn_fx_install
+#pragma weak etr_vkn_fx_census
 static int g_lclr;   // [ghost6] etr_vkn_loadclr_install said on
 // [5.3а 30.11] the front end enabled a STORE_OP_NONE extension (android/vulkan_present.cpp: 1 VK_KHR_load_store_op_none, 2 VK_EXT_load_store_op_none,
 // 3 VK_QCOM_render_pass_store_ops; 0 none listed; absent in links without the front end)
@@ -159,6 +162,7 @@ int etr_vkn_pass_install(void) {
           : !vkn_rp_depth_general() ? "set, but DEPTH_GENERAL=0: no effect (an in-place read needs the GENERAL depth layout)"
           : vkn_rp_fbdepth() && vkn_rp_fbbreak() ? "a pass whose draws all say they write neither depth nor stencil keeps reading its depth in place (GENERAL: the feedback-loop layout, read-only); a writer after such a read ends the pass first"
           : "FBDEPTH / FBBREAK off: in-place reads are kept anyway; a writer after such a read ends the pass first"); }
+    if (etr_vkn_fx_install) etr_vkn_fx_install();   // [5.8 2.12] DM_VK_NATIVE_FXPASS (after RODEPTH: the aspects of its rules)
     {   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP (vkn_rpass.h "store part"): 1 (the table's default on every class) / 2 count only / 0 off
         const char *oe = getenv("DM_VK_NATIVE_ONCHIP");
         int ov = oe && *oe ? atoi(oe) : etr_vkn_pol_defv(VKN_RB_ONCHIP, VKN_RP_WS_ON);
@@ -220,6 +224,7 @@ void etr_vkn_pass_frame_end(uint64_t frame) {
 }
 void etr_vkn_pass_census(void) {
     if (!g_on) return;
+    if (etr_vkn_fx_census) etr_vkn_fx_census(atomic_load(&c_frames), k_ctx_name, CTX_N);   // [5.8 2.12] why passes end, by context and drawing key
     {   // [ghost 27.11] the census of replaced remembered clears (every 10 s while it grows; PASSLOG not needed)
         static uint64_t last; vkn_rp_stats gs; vkn_rp_stats_get(&gs);
         if (gs.clears_replaced != last) {

@@ -50,6 +50,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache 
 COMMON="$COMMON dm/host/hle_etr_vkn_direct.c"   # [1.1 27.11] NVN calls straight into our driver (hle_etr_vkn.c boots it, the state hooks ask it)
 COMMON="$COMMON dm/host/hle_etr_vkn_texmem.c"   # [0.7 27.11] DM_VK_NATIVE_TEXMEM (hle_etr_vkn_tex.c's census calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_loadclr.c"   # [ghost6 29.11] DM_VK_NATIVE_LOADCLEAR (hle_etr_vkn_pass.c calls it, weak)
+COMMON="$COMMON dm/host/hle_etr_vkn_fxpass.c"   # [5.8 2.12] DM_VK_NATIVE_FXPASS (hle_etr_vkn_pass.c / _draw.c call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_rtalias.c"   # [3.1 29.11] DM_VK_NATIVE_RTALIAS (hle_etr_vkn_tex.c calls it)
 COMMON="$COMMON dm/host/hle_etr_vkn_ceil.c"   # [5.1 29.11] DM_VK_NATIVE_CEIL (the draws / the state / the census call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_fsout.c"   # [5.3 30.11] DM_VK_NATIVE_FSOUT (the draws call it)
@@ -513,6 +514,17 @@ for v in plain asan; do
     ASAN_OPTIONS=detect_leaks=0 $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^flow1 +L1 journal" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|missing|runtime error|ERROR" $B/out_${t}_$v.txt | head -30; }
+done
+# [5.8 2.12] etr_vkn_fxpass_test.c: hle_etr_vkn_fxpass.c alone (the pass layer stubbed): DM_VK_NATIVE_FXPASS at install, the census of the
+# draws that end a pass from 4 threads (exact counts), the full table, the 10 s line. Plain, ASan and TSan.
+t=etr_vkn_fxpass_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_fxpass.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [4.6 27.11] etr_vkn_shcache_test.c: hle_etr_vkn_shcache.c alone (XXH64, held draws and the decision through a model atlas, lost references,
 # the GPU-write registry and the late check, the budget, =2, a random walk against the cache-free picture; a census and a writer thread).
