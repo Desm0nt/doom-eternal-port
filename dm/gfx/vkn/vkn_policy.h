@@ -272,7 +272,7 @@ static inline int vkn_policy_rewrite_fault(int real_cls, uint32_t vendor, const 
 enum { VKN_RB_VIS, VKN_RB_VIS_CPUQ, VKN_RB_PLAN, VKN_RB_TRICULL, VKN_RB_WIDEBALLOT, VKN_RB_SH, VKN_RB_WARP32_LIST, VKN_RB_POOL_EXPORT,
        VKN_RB_NONVN_KIND, VKN_RB_WARM_JOBS, VKN_RB_PC16, VKN_RB_DRAWFAST, VKN_RB_GPU_FLOOR, VKN_RB_SHCACHE, VKN_RB_SHADOWAREA,
        VKN_RB_NOOUT_MASK, VKN_RB_PIPE_SERIAL, VKN_RB_CLEAR_REBIND, VKN_RB_DEPTH_BIAS_X2,
-       VKN_RB_MEDIUMP, VKN_RB_VSLITE, VKN_RB_ONCHIP, VKN_RB_N };   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP (vkn_rpass.h: STORE_OP_NONE for what a pass never writes)   // [5.4б 30.11] light vertex modules (hle_etr_vkn_vslite.c)   // [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp)   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
+       VKN_RB_MEDIUMP, VKN_RB_VSLITE, VKN_RB_ONCHIP, VKN_RB_GATHEREXT, VKN_RB_N };   // [7.1/7.2 3.12] DM_VK_NATIVE_GATHEREXT (hle_etr_vkn_gext.c)   // [5.3а 30.11] DM_VK_NATIVE_ONCHIP (vkn_rpass.h: STORE_OP_NONE for what a pass never writes)   // [5.4б 30.11] light vertex modules (hle_etr_vkn_vslite.c)   // [4.8 29.11] RelaxedPrecision on the colour math (hle_etr_vkn_mp_spv.cpp)   // [4.3 27.11] the DOS2 driver corrections (hle_etr_vkn_drv.c)
 typedef struct vkn_rb_row { const char *name; int8_t def[VKN_CLS_N]; const char *why; } vkn_rb_row;
 static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
     static const vkn_rb_row t[VKN_RB_N] = {
@@ -305,6 +305,9 @@ static inline const vkn_rb_row *vkn_policy_rb_row(int id) {
         // [5.3а 30.11] exact (an attachment begun STORE_OP_NONE is never written in its pass: a write splits the pass first); tile GPUs gain the
         // write-back, Turnip sysmem ~0 (a misprediction costs one pass end) - the phone run decides Turnip; needs the device's STORE_OP_NONE
         {"DM_VK_NATIVE_ONCHIP", {1, 1, 1, 1, 1, 1}, "exact (5.3а): what a pass never writes is not stored (STORE_OP_NONE, predicted + proven); tile GPUs gain the write-back, Turnip sysmem ~0; off without the device's op"},
+        // [7.1/7.2 3.12] exact: every pack module declares ImageGatherExtended, five use it (ConstOffsets gathers -> four ConstOffset gathers);
+        // acts only where the device (or the model) lacks shaderImageGatherExtended - PowerVR BXM on its 1.15 driver; 2 = on every device
+        {"DM_VK_NATIVE_GATHEREXT", {1, 1, 1, 1, 1, 1}, "exact (7.1/7.2): modules without ImageGatherExtended where the device lacks shaderImageGatherExtended (old PowerVR drivers): the capability dropped, a ConstOffsets gather = four ConstOffset gathers' w; =2 on every device (picture check on Turnip), 0 off"},
     };
     return id >= 0 && id < VKN_RB_N ? &t[id] : NULL;
 }
@@ -317,7 +320,8 @@ static inline int vkn_policy_rb_same(int id) {   // 1 = one default for every cl
 // What the model of a class lacks (applied by hle_etr_vkn_policy.c to the backend's view of the device, mode 1 only). Bits:
 enum { VKN_MODEL_NOBC = 1, VKN_MODEL_NOCOND = 2, VKN_MODEL_NOTS = 4, VKN_MODEL_NOANISO = 8, VKN_MODEL_NOGATHER_EXT = 16, VKN_MODEL_NODEPTHBOUNDS = 32,
        VKN_MODEL_NOPRECISE = 64, VKN_MODEL_NOFILLMODE = 128, VKN_MODEL_TEXEL64K = 256,
-       VKN_MODEL_UBDYN8 = 512 };   // [ubo 29.11] the ubdyn8 token (by name, any class): maxDescriptorSetUniformBuffersDynamic at most 8
+       VKN_MODEL_UBDYN8 = 512,     // [ubo 29.11] the ubdyn8 token (by name, any class): maxDescriptorSetUniformBuffersDynamic at most 8
+       VKN_MODEL_A6XX = 1024 };    // [7.1 3.12] the a6xx token (any class): the limits of Adreno 618 (vkn_policy_a6xx_limits)
 static inline uint32_t vkn_policy_model_hides(int c) {
     switch (c) {
     case VKN_CLS_MALI: return VKN_MODEL_NOBC | VKN_MODEL_NOCOND | VKN_MODEL_NOFILLMODE;   // KB MALI-02; conditional rendering: "may not" (plan §3.10 / 2.6)
@@ -327,6 +331,27 @@ static inline uint32_t vkn_policy_model_hides(int c) {
     default: return 0;                             // stock Qualcomm: the same hardware as Turnip's
     }
 }
+// [7.1 3.12] DM_GFX_SIM_GPU=a6xx (also a618 / adreno6xx): the limits of the owner's Adreno 618 on the Mi 14 (vulkan.gpuinfo.org reports
+// 52624 Turnip 26.2.3 / Vulkan 1.3.354, 53705 stock 512.502 / 1.1.128, 48249 stock 512.819 / 1.1.295; the same on every A618 report):
+// both drivers maxBoundDescriptorSets 4, maxComputeSharedMemorySize 32768; Turnip dynamic uniform / storage buffers 16 / 8, push 256;
+// stock 32 / 16, push 128. Only lowered, never raised. With the stock class (DM_GFX_SIM_GPU=stock,a6xx) the model also lacks what the
+// 512.502 driver lacks: conditional rendering (no VK_EXT_conditional_rendering) and BC (textureCompressionBC 0; 512.8xx has it).
+// Not modelled (the front end decides them before the device; the census names them): Vulkan 1.1 on stock (no timeline semaphores,
+// descriptor indexing absent on 512.502 -> plain heaps), the subgroup width (A618: 64 stock / 128 Turnip, 64..128 by size control).
+static inline int vkn_policy_sim_a6xx(const char *sim) {
+    return vkn_policy_sim_token(sim, "a6xx") || vkn_policy_sim_token(sim, "a618") || vkn_policy_sim_token(sim, "adreno6xx");
+}
+typedef struct vkn_a6xx_limits { uint32_t sets, dyn_ubo, dyn_ssbo, push, shared; } vkn_a6xx_limits;
+static inline vkn_a6xx_limits vkn_policy_a6xx_limits(int cls) {
+    vkn_a6xx_limits l = {4u, 16u, 8u, 256u, 32768u};
+    if (cls == VKN_CLS_QCOM) { l.dyn_ubo = 32u; l.dyn_ssbo = 16u; l.push = 128u; }
+    return l;
+}
+static inline uint32_t vkn_policy_a6xx_hides(int cls) { return cls == VKN_CLS_QCOM ? (uint32_t)(VKN_MODEL_NOCOND | VKN_MODEL_NOBC) : 0u; }
+// [7.1 3.12] the descriptor sets route B binds at most: two heaps (textures, samplers) + the program's set + one more (the merged
+// pipelines' predicate set, the "в" writer's set, the visibility buffer's set - hle_etr_vkn_draw.c / _vbr.c). 4 is the Vulkan minimum of
+// maxBoundDescriptorSets and exactly what Adreno 6xx (Turnip and stock) and Mali drivers before r38 report: a fifth set breaks them.
+enum { VKN_RB_SETS_MAX = 4 };
 static inline uint32_t vkn_policy_model_subgroup(int c) {   // the subgroup width the class runs (decisions only; 0 = the device's)
     return c == VKN_CLS_MALI ? 16u : c == VKN_CLS_POWERVR ? 128u : c == VKN_CLS_XCLIPSE ? 64u : c == VKN_CLS_QCOM ? 64u : 0u;
 }

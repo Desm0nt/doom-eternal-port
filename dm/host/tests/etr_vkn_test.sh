@@ -759,5 +759,9 @@ else echo "etr_jobs_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B
 # the interface check, the chain, the driver side on the mock (plain, ASan, TSan), the generated words current, spirv-val
 if B=$B/taalite WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_taalite_test.sh") > $B/out_etr_vkn_taalite.txt 2>&1; then echo "etr_vkn_taalite_test: $(grep -E '^etr_vkn_taalite_test rc' $B/out_etr_vkn_taalite.txt)"
 else echo "etr_vkn_taalite_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $B/out_etr_vkn_taalite.txt | head -20; rc=1; fi
+# [7.1/7.2 3.12] etr_vkn_gext_test.sh: DM_VK_NATIVE_GATHEREXT - modules without ImageGatherExtended (our TAA module + the whole pack, the
+# interpreter: the same bits), the driver side on the mock (plain, ASan, TSan), spirv-val
+if B=$B/gext WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_gext_test.sh") > $B/out_etr_vkn_gext.txt 2>&1; then echo "etr_vkn_gext_test: $(grep -E '^etr_vkn_gext_test rc' $B/out_etr_vkn_gext.txt)"
+else echo "etr_vkn_gext_test: FAILED"; grep -E "FAIL|differs|INVALID|BUILD" $B/out_etr_vkn_gext.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

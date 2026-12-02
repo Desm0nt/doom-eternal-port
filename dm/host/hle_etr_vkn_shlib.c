@@ -34,6 +34,7 @@
 #include <time.h>
 #include "hle_etr_vkn.h"
 #include "hle_etr_vkn_shlib.h"
+#include "hle_ram.h"   // [7.1 3.12]
 
 #define RLX memory_order_relaxed
 const char *dm_vk_shader_directory(void) __attribute__((weak));   // android/vulkan_present.cpp
@@ -77,7 +78,7 @@ static uint64_t sl_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static int decide_locked(void) {
     if (g_dec >= 0) return g_dec;
     g_dec = etr_vkn_mode() == 1 && env_int("DM_VK_NATIVE_SHLIB", 1) != 0;
-    const int mb = env_int("DM_VK_NATIVE_SHLIB_MB", 48); g_cap = mb > 0 ? (uint64_t)mb << 20 : 0;
+    const int mb = env_int("DM_VK_NATIVE_SHLIB_MB", dm_ram_shlib_mb_default(dm_ram_small())); g_cap = mb > 0 ? (uint64_t)mb << 20 : 0;   // [7.1 3.12] 16 on small RAM
     return g_dec;
 }
 int etr_vkn_shlib_on(void) { pthread_mutex_lock(&g_mu); const int r = decide_locked(); pthread_mutex_unlock(&g_mu); return r; }

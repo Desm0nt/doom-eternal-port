@@ -48,6 +48,8 @@
 #include "hle_etr_vkn_draw.h"  // [2.3] package 2.3 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_make.h"  // [3.1] package 3.1 (DM_VK_NATIVE=1)
 #include "hle_etr_vkn_shlib.h" // [3.2] package 3.2 (DM_VK_NATIVE=1)
+#include "hle_etr_vkn_gext.h"   // [7.1/7.2 3.12] modules without ImageGatherExtended
+void etr_vkn_mem_census(void) __attribute__((weak));   // [7.1 3.12] hle_etr_vkn_mem.c: the memory line
 #include "hle_etr_vkn_warm.h"  // [3.3] package 3.3 (DM_VK_NATIVE=1)
 void etr_vkn_warm_install(void) __attribute__((weak));   // [3.3] (a link without hle_etr_vkn_warm.c: no warm-up)
 void etr_vkn_warm_census(void) __attribute__((weak));
@@ -288,6 +290,8 @@ static void *census_thread(void *arg) {
         if (g_mode == VKN_NATIVE && etr_vkn_shc_census) etr_vkn_shc_census();   // [4.6 27.11] the shadow cache
         if (g_mode == VKN_NATIVE && etr_vkn_post_census) etr_vkn_post_census();   // [4.3 28.11] the reduction chains as compute
         if (g_mode == VKN_NATIVE && etr_vkn_taalite_census) etr_vkn_taalite_census();   // [5.7 2.12] DM_VK_NATIVE_TAALITE
+        if (g_mode == VKN_NATIVE && etr_vkn_gext_census) etr_vkn_gext_census();   // [7.1/7.2 3.12] DM_VK_NATIVE_GATHEREXT
+        if (g_mode == VKN_NATIVE && etr_vkn_mem_census) etr_vkn_mem_census();   // [7.1 3.12] RAM: total / available / process, the small-RAM defaults
         if (g_mode == VKN_NATIVE) etr_vkn_make_census();   // [3.1] created N of N by our functions
         if (g_mode == VKN_NATIVE) etr_vkn_shlib_census();   // [3.2] the shader library
         if (g_mode == VKN_NATIVE && etr_vkn_warm_census) etr_vkn_warm_census();   // [3.3] the warm-up: builds in a frame / by the warm-up, cache, list
