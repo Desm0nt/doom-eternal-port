@@ -5,7 +5,7 @@
 // (vkn_img.last_write, vkn_img_stamp: pass begins, remembered clears, storage binds) is older than DM_VK_NATIVE_STALE_FRAMES (120) frames.
 // Static targets that are legitimately old (a cached shadow page, a LUT made once) show up too: the line lists them all with their size,
 // format, age and the contexts that sample them; the ghost is the one sampled by POST_PROCESS_GUI / END_FRAME (the line is red then).
-// DM_VK_NATIVE_STALE: 1 (default, counting: two loads and a compare per texture binding) / 0 off. Only at DM_VK_NATIVE=1.
+// DM_VK_NATIVE_STALE: 1 (counting: two loads and a compare per texture binding) / 0 off ([5.15ж 1.12] the default: a diagnostic). Only at DM_VK_NATIVE=1.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -45,7 +45,7 @@ static vkn_tc_reg g_tc = VKN_TC_REG_INIT; static __thread uint64_t *t_tc; static
 
 int etr_vkn_stale_on(void) {
     if (g_on < 0) {
-        const char *e = getenv("DM_VK_NATIVE_STALE"); const int on = e && *e ? atoi(e) != 0 : 1;
+        const char *e = getenv("DM_VK_NATIVE_STALE"); const int on = e && *e ? atoi(e) != 0 : 0;   // [5.15ж 1.12] default 0: a diagnostic
         const char *f = getenv("DM_VK_NATIVE_STALE_FRAMES"); if (f && *f && atoi(f) > 0) g_frames = (uint32_t)atoi(f);
         g_on = on;
         LOG("[vkn] stale [pic29]: DM_VK_NATIVE_STALE=%d (sampled render targets / storage images not written for > %u frames are counted and named "

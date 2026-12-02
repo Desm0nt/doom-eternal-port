@@ -74,7 +74,8 @@ int etr_vkn_tricull_records(void);
 int etr_vkn_tricull_program(const uint32_t *const words[5], const size_t nw[5], uint64_t gs_key);
 // Mode 2: this draw (context ctx, recording serial `serial`) draws with the geometry stage (1) or without (0); mode 1: 0; mode 0: 1.
 int etr_vkn_tricull_use_gs(int ctx, uint64_t serial);
-void etr_vkn_tricull_note_draw(int dropped, uint32_t count, int indirect);   // a draw of a program with a geometry stage: counted
+void etr_vkn_tricull_note_draw(int ctx, int dropped, uint32_t count, int indirect);   // a draw of a program with a geometry stage: counted
+                                                                                     // ([5.15ж 1.12] on ctx's own counters: one recording thread a context)
 void etr_vkn_tricull_note_bindings(int n);   // mode 1: n bindings of a dropped stage left out of its program's set layout
 void etr_vkn_tricull_census(void);
 

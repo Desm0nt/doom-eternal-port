@@ -121,6 +121,10 @@ enum { VKN_PSO_NULL_BINDING = 15, VKN_PSO_REC_BINDING = 14 };
 // it. VK_NULL_HANDLE: src NULL and not built yet / the build failed (cached: no rebuild storm, counted) / no device.
 // *built (non-NULL) = 1 when this call built it (the caller counts builds in a frame); *ns = the build time.
 VkPipeline vkn_pso_get(const vkn_pso_key *k, const vkn_pso_src *src, int *built, uint64_t *ns);
+// [5.15ж 1.12] the same; its lookup / hit counters go to the caller's slot 0..VKN_PSO_SLOTS-1, which ONE thread at a time uses (a recording
+// context: plain adds); another slot - the shared shards, as vkn_pso_get
+enum { VKN_PSO_SLOTS = 64 };
+VkPipeline vkn_pso_get_at(int slot, const vkn_pso_key *k, const vkn_pso_src *src, int *built, uint64_t *ns);
 // The key's table entry without a build (DM_VK_NATIVE=2: the census of distinct keys). 1 = new key, 0 = known, -1 = table full.
 int vkn_pso_touch(const vkn_pso_key *k);
 // The create info of key k (for the host test and for logging); *storage keeps the arrays it points into. 0 = ok.

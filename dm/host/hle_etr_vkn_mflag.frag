@@ -2,6 +2,8 @@
 // [ETERNAL route B 3.6б] hle_etr_vkn_merge.c: the "в" writer fragment shader (vkn_vis_flag.frag) of a MERGED run of pre-pass draws: the
 // bracket's stamp comes from the draw's record (x of the flat input the vertex stage forwards: record vector 1), not from the stamp ring
 // entry at the draw's dynamic offset. Location and set are patched at module creation. KIND 0 store, 1 check, 2 one store a subgroup.
+// [5.20 V0 1.12] ID 1 (DM_VK_NATIVE_VISBUF=3): one more output, colour location 0 (the pre-pass's R32UI id target) = stamp << 18 | primitive
+// id & 0x3ffff; the module patch moves only the input's Location (the output keeps 0); gl_PrimitiveID needs the device's geometryShader.
 #if KIND == 2
 #extension GL_KHR_shader_subgroup_ballot : require
 #endif
@@ -13,6 +15,9 @@ layout(set = 0, binding = 0, std430) buffer F { uint f[]; };
 layout(set = 0, binding = 0, std430) writeonly buffer F { uint f[]; };
 #endif
 layout(location = 0) flat in uvec4 m;
+#if ID
+layout(location = 0) out uint o_id;
+#endif
 void main() {
     const uint stamp = m.x;
 #if KIND == 0
@@ -23,5 +28,8 @@ void main() {
     const bool live = !gl_HelperInvocation;
     const uvec4 b = subgroupBallot(live);
     if (live && gl_SubgroupInvocationID == subgroupBallotFindLSB(b)) f[stamp & ring_mask] = stamp;
+#endif
+#if ID
+    o_id = stamp << 18 | (uint(gl_PrimitiveID) & 0x3ffffu);
 #endif
 }

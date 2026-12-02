@@ -18,11 +18,12 @@
 #include "vkn_vis_flag_chk_frag.inc"   // [3.5 26.11] writer kinds CHECK / ONE
 #include "vkn_vis_flag_one_frag.inc"
 #include "vkn_vis_flag_pc_frag.inc"     // [5.13 30.11] the writers with the stamp in push constants (DM_VK_NATIVE_VIS_WPC)
+#include "vkn_vis_flag_id_frag.inc"     // [5.20 V0 1.12] the writers with the id output (DM_VK_NATIVE_VISBUF=3: kind | VKN_VIS_W_ID)
 #include "vkn_vis_cnt_comp.inc"       // [2.2 27.11] the counter apply (and its bufferDeviceAddress twin)
 #include "vkn_vis_cnt_bda_comp.inc"
 #pragma weak vkGetPhysicalDeviceProperties2   // [3.5 26.11] (Vulkan 1.1; a host test's mock may lack it)
 
-enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 24 };
+enum { NREG = VKN_MT_CTX_MAX * VKN_MT_RING, WRITER_MODS = 48 };   // [5.20 V0] 48: the id writers too
 static vkn_vis_stats g_st;
 #define ST(f, v) __atomic_add_fetch(&g_st.f, (v), RLX)
 void vkn_vis_stats_get(vkn_vis_stats *s) { memcpy(s, &g_st, sizeof *s); }
@@ -211,6 +212,7 @@ int vkn_vis_v_ready(void) {
     return r ? 0 : -1;
 }
 VkBuffer vkn_vis_pred_buffer(void) { return g.v_ok ? g.pred.b : VK_NULL_HANDLE; }
+VkBuffer vkn_vis_flag_buffer(void) { return g.v_ok ? g.flag.b : VK_NULL_HANDLE; }   // [5.4г 1.12] (vkn_hiz.c: its check reads the flags)
 VkDescriptorSetLayout vkn_vis_v_dsl(void) { return g.v_ok ? g.w_dsl : VK_NULL_HANDLE; }
 VkDescriptorSet vkn_vis_v_set(void) { return g.v_ok ? g.w_set : VK_NULL_HANDLE; }
 void vkn_vis_v_set_compare(int on) { g.compare = on; }
@@ -234,19 +236,24 @@ int vkn_vis_v_pc_check(uint32_t *bad, uint32_t *push, uint32_t *ring) {
     return 0;
 }
 VkShaderModule vkn_vis_v_module_kind(uint32_t set_index, int kind) {
-    if (!vkn_vis_v_kind_ok(kind)) return VK_NULL_HANDLE;
-    static const struct { const uint32_t *w; uint32_t n; } k_src[3][VKN_VIS_W_KINDS] = {
+    const int id = (kind & VKN_VIS_W_ID) != 0, kd = kind & ~VKN_VIS_W_ID;   // [5.20 V0 1.12] the id writers (gl_PrimitiveID: geometryShader)
+    if (!vkn_vis_v_kind_ok(kd)) return VK_NULL_HANDLE;
+    if (id) { const vkn_dev *d = vkn_device(); if (!d || !d->feat.geometryShader) return VK_NULL_HANDLE; }
+    static const struct { const uint32_t *w; uint32_t n; } k_src[2][3][VKN_VIS_W_KINDS] = {{
         {{k_vis_flag_spv, sizeof k_vis_flag_spv / 4}, {k_vis_flag_chk_spv, sizeof k_vis_flag_chk_spv / 4}, {k_vis_flag_one_spv, sizeof k_vis_flag_one_spv / 4}},
         {{k_vis_flag_pc0_spv, sizeof k_vis_flag_pc0_spv / 4}, {k_vis_flag_pc1_spv, sizeof k_vis_flag_pc1_spv / 4}, {k_vis_flag_pc2_spv, sizeof k_vis_flag_pc2_spv / 4}},
-        {{k_vis_flag_pcv0_spv, sizeof k_vis_flag_pcv0_spv / 4}, {k_vis_flag_pcv1_spv, sizeof k_vis_flag_pcv1_spv / 4}, {k_vis_flag_pcv2_spv, sizeof k_vis_flag_pcv2_spv / 4}}};
-    enum { NWMAX = 512 };
+        {{k_vis_flag_pcv0_spv, sizeof k_vis_flag_pcv0_spv / 4}, {k_vis_flag_pcv1_spv, sizeof k_vis_flag_pcv1_spv / 4}, {k_vis_flag_pcv2_spv, sizeof k_vis_flag_pcv2_spv / 4}}}, {
+        {{k_vis_flag_id_s0_k0, sizeof k_vis_flag_id_s0_k0 / 4}, {k_vis_flag_id_s0_k1, sizeof k_vis_flag_id_s0_k1 / 4}, {k_vis_flag_id_s0_k2, sizeof k_vis_flag_id_s0_k2 / 4}},
+        {{k_vis_flag_id_s1_k0, sizeof k_vis_flag_id_s1_k0 / 4}, {k_vis_flag_id_s1_k1, sizeof k_vis_flag_id_s1_k1 / 4}, {k_vis_flag_id_s1_k2, sizeof k_vis_flag_id_s1_k2 / 4}},
+        {{k_vis_flag_id_s2_k0, sizeof k_vis_flag_id_s2_k0 / 4}, {k_vis_flag_id_s2_k1, sizeof k_vis_flag_id_s2_k1 / 4}, {k_vis_flag_id_s2_k2, sizeof k_vis_flag_id_s2_k2 / 4}}}};
+    enum { NWMAX = 768 };
     pthread_mutex_lock(&g.mu);
     VkShaderModule m = VK_NULL_HANDLE;
     const int pc = g.wpc;
     for (uint32_t i = 0; i < g.nwmod; i++) if (g.wmod[i].set == set_index && g.wmod[i].kind == kind && g.wmod[i].pc == pc) m = g.wmod[i].m;
-    if (!m && g.nwmod < WRITER_MODS && k_src[pc][kind].n <= NWMAX) {
-        const uint32_t nw = k_src[pc][kind].n;
-        uint32_t w[NWMAX]; memcpy(w, k_src[pc][kind].w, nw * 4);
+    if (!m && g.nwmod < WRITER_MODS && k_src[id][pc][kd].n <= NWMAX) {
+        const uint32_t nw = k_src[id][pc][kd].n;
+        uint32_t w[NWMAX]; memcpy(w, k_src[id][pc][kd].w, nw * 4);
         for (uint32_t i = 5; i + 3 < nw;) {   // OpDecorate %v DescriptorSet n  ->  n = set_index
             const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16; if (!wc) break;
             if (op == 71 && wc == 4 && w[i + 2] == 34) w[i + 3] = set_index;

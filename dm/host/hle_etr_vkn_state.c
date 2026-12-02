@@ -63,6 +63,8 @@
 #include "hle_etr_vkn_state.h"
 #include "hle_etr_vkn_ctx.h"   // [P3]
 #include "hle_etr_vkn_direct.h"   // [1.1 27.11] the hooks without the host-stack stub (DM_VK_NATIVE_DIRECT=1)
+#include "hle_etr_vkn_fsprog.h"   // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG: the query spans by bound pipeline
+#include "hle_etr_vkn_visbuf.h"   // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the id target of the pre-pass (ETR_VISBUF_VARIANT)
 #pragma weak etr_vkn_direct_hook
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
@@ -167,8 +169,10 @@ typedef struct st_ctx {
     int32_t ov_n, ov_328, ov_410;               // W_VtxLayout's extra-stream path bound ov_n attributes (valid while 0x328 / 0x410 hold these)
     // DM_VK_NATIVE=1
     VkPipeline bound; VkCommandBuffer bound_cb, dyn_cb; st_dyn dyn; uint32_t dirty;
+    VkPipeline kp; VkCommandBuffer kp_cb; uint32_t kp_gen;   // [5.15ж 1.12] the pipeline of `key` (this recording, this vkn_pso_gen): no table lookup while the key stays
     // PIPECHECK
     _Atomic uint64_t draws, binds, passes, keys, raw_changes, prog_other, no_pipe;
+    _Atomic uint64_t kp_hits;   // [5.15ж] draws whose pipeline came from kp (no vkn_pso lookup)
     _Atomic uint64_t cb_gen;
     // the old path's side (translator thread only)
     uint64_t o_pipe, o_pass, o_layout, o_cbgen; int o_ok; _Atomic uint64_t o_binds;
@@ -467,6 +471,13 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
     k->depth_fmt = r->depth ? (uint16_t)((const tex_t *)(uintptr_t)r->depth)->d.format : 0;
     k->word = vkn_pso_key_word(r->word, r->nrt, vkn_pso_depth_aspects(k->depth_fmt));
     k->prog = r->prog; k->prim = (uint8_t)r->prim; k->restart = (uint8_t)r->restart; k->pass = pass; k->variant = (uint8_t)r->variant; k->ceil = (uint8_t)(r->variant >> 8);
+    // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: a draw of a pre-pass pass whose colour slot 0 is the id target (the engine set no colour target there):
+    // one R32UI target, no blending; the "в" writer (its kind in the low nibble) writes it, any other draw leaves it (every channel masked)
+    if (k->variant & ETR_VISBUF_VARIANT) {
+        k->nrt = 1; memset(k->fmt, 0, sizeof k->fmt); k->fmt[0] = ETR_VISBUF_NVN_FMT;
+        k->word = vkn_pso_key_word(r->word, 0, vkn_pso_depth_aspects(k->depth_fmt));
+        if (!(k->variant & 0x0f)) k->word |= 0x780;
+    }
     vkn_pso_vtx v; memset(&v, 0, sizeof v);
     v.nattr = (uint8_t)r->nattr; v.nstream = (uint8_t)r->nstream;
     for (uint32_t i = 0; i < r->nattr; i++) { va_st a; memcpy(&a, &r->attr[i], 4); v.a[i].fmt = (uint16_t)a.fmt; v.a[i].stream = (uint8_t)a.stream; v.a[i].offset = a.offset; }
@@ -475,24 +486,26 @@ static void key_of(const st_raw *r, vkn_pso_key *k, uint16_t pass) {
 }
 // One draw of context idx (both modes): the raw inputs, the key on a change, the counters. 1 = the key differs from the last one
 // bound in this command buffer (a bind).
+// [5.15ж 1.12] the census counters of a context: one recording thread writes them - a plain load + store (was an atomic add each, 4-6 a draw)
+#define SADD(x, v) atomic_store_explicit(&(x), atomic_load_explicit(&(x), RLX) + (v), RLX)
 static int st_draw_key(int idx, const uint8_t *c, uint64_t cb, uint32_t prim, uint64_t restart, uint16_t pass, uint64_t prog_id, uint32_t variant) {
     st_ctx *s = &g_ctx[idx];
     st_raw r; raw_read(s, c, prim, restart, &r);
     if (prog_id) r.prog = prog_id;   // [2.3] the draw's program object (hle_etr_vkn_draw.c)
     r.variant = variant;             // [хвосты 26.11] the "в" writer variant: its own key; [5.1] bits 8..15 = the ceil bits
-    atomic_fetch_add_explicit(&s->draws, 1, RLX);
-    if (s->prog && U64(0x130) && (uint64_t)(uintptr_t)s->prog != U64(0x130) + 0x2b88) atomic_fetch_add_explicit(&s->prog_other, 1, RLX);
+    SADD(s->draws, 1);
+    if (s->prog && U64(0x130) && (uint64_t)(uintptr_t)s->prog != U64(0x130) + 0x2b88) SADD(s->prog_other, 1);
     if (!s->raw_ok || memcmp(&r, &s->raw, sizeof r)) {
-        atomic_fetch_add_explicit(&s->raw_changes, 1, RLX);
+        SADD(s->raw_changes, 1);
         s->raw = r; s->raw_ok = 1;
-        key_of(&r, &s->key, pass);
-        if (vkn_pso_touch(&s->key) == 1) atomic_fetch_add_explicit(&s->keys, 1, RLX);
+        key_of(&r, &s->key, pass); s->kp = VK_NULL_HANDLE;   // [5.15ж] (a new key: its pipeline looked up again)
+        if (vkn_pso_touch(&s->key) == 1) SADD(s->keys, 1);
     }
     uint64_t rtid[13] = {U64(0x988), U64(0x990), (uint64_t)atomic_load_explicit(&s->cb_gen, RLX), r.nrt, r.depth};   // the pass: description, level / layer, recording, targets
     memcpy(rtid + 5, r.rt, sizeof r.rt);
-    if (!s->rt_ok || memcmp(rtid, s->rtid, sizeof rtid) || s->cb != cb) { memcpy(s->rtid, rtid, sizeof rtid); s->rt_ok = 1; atomic_fetch_add_explicit(&s->passes, 1, RLX); }
+    if (!s->rt_ok || memcmp(rtid, s->rtid, sizeof rtid) || s->cb != cb) { memcpy(s->rtid, rtid, sizeof rtid); s->rt_ok = 1; SADD(s->passes, 1); }
     int bind = 0;
-    if (s->cb != cb || !s->bound_ok || memcmp(&s->key, &s->bound_key, sizeof s->key)) { s->bound_key = s->key; s->bound_ok = 1; bind = 1; atomic_fetch_add_explicit(&s->binds, 1, RLX); }
+    if (s->cb != cb || !s->bound_ok || memcmp(&s->key, &s->bound_key, sizeof s->key)) { s->bound_key = s->key; s->bound_ok = 1; bind = 1; SADD(s->binds, 1); }
     s->cb = cb;
     return bind;
 }
@@ -633,7 +646,7 @@ void etr_vkn_state_fork(int from, int to) {
     if (from < 0 || from >= CTX_N || to < 0 || to >= CTX_N) return;
     st_ctx *s = &g_ctx[from], *d = &g_ctx[to];
     if (from != to) {
-        d->raw = s->raw; d->raw_ok = s->raw_ok; d->key = s->key; d->prog = s->prog; d->pk_prog = s->pk_prog; memcpy(d->pk, s->pk, sizeof d->pk); d->npk = s->npk;
+        d->raw = s->raw; d->raw_ok = s->raw_ok; d->key = s->key; d->kp = VK_NULL_HANDLE; d->prog = s->prog; d->pk_prog = s->pk_prog; memcpy(d->pk, s->pk, sizeof d->pk); d->npk = s->npk;
         d->ov_n = s->ov_n; d->ov_328 = s->ov_328; d->ov_410 = s->ov_410; d->dyn = s->dyn;
         memcpy(d->rtid, s->rtid, sizeof d->rtid);
     }
@@ -701,29 +714,37 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
     st_ctx *s = &g_ctx[i];
     if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
     st_draw_key(i, ctx, (uint64_t)(uintptr_t)cb, (uint32_t)prim, b->restart, b->pass_compat, b->prog_id, (uint32_t)b->variant | (uint32_t)b->ceil << 8);
+    // [5.15ж 1.12] the key unchanged in this recording (and no vkn_pso_reset): the pipeline found last time, no hash / table lookup; the
+    // build inputs (src: the open pass via rec_cur) only for a miss - a hit never reads them
+    const uint32_t pgen = vkn_pso_gen();
+    VkPipeline p = s->kp && s->kp_cb == cb && s->kp_gen == pgen ? s->kp : VK_NULL_HANDLE;
+    if (p) { SADD(s->kp_hits, 1); goto have; }
     vkn_pso_src src; memset(&src, 0, sizeof src);
     src.layout = b->layout; src.pass = b->pass; src.subpass = b->subpass;
+    uint64_t keys[6];
+    p = vkn_pso_get_at(i, &s->key, NULL, NULL, NULL);
 #if ST_HAVE_RPASS
-    if (!src.pass && etr_vkn_rec_cur && etr_vkn_rec_pass) {   // the open pass of package 2.4 (any pass of the same formats is compatible)
+    if (!p && !src.pass && etr_vkn_rec_cur && etr_vkn_rec_pass) {   // the open pass of package 2.4 (any pass of the same formats is compatible)
         etr_vkn_rec *rec = etr_vkn_rec_cur((void *)(uintptr_t)RU64(ctx, 0x6c8)); const vkn_rp_info *pi = rec ? etr_vkn_rec_pass(rec) : NULL;
         if (pi) src.pass = pi->rp;
     }
 #endif
-    uint64_t keys[6];
-    VkPipeline p = vkn_pso_get(&s->key, NULL, NULL, NULL);
     if (!p && b->mod) {   // [2.3] the draw's own modules (rewritten for its set layout)
         memcpy(src.mod, b->mod, sizeof src.mod); src.vs_inputs = b->vs_inputs;
         int built = 0; uint64_t ns = 0;
-        p = vkn_pso_get(&s->key, &src, &built, &ns);
+        p = vkn_pso_get_at(i, &s->key, &src, &built, &ns);
         if (built) { atomic_fetch_add_explicit(&c_builds_draw, 1, RLX); atomic_fetch_add_explicit(&c_build_ns_draw, ns, RLX); }
     } else if (!p && etr_vkn_create_program_info && etr_vkn_create_program_info(s->prog, keys, src.mod, &src.vs_inputs) > 0) {
         int built = 0; uint64_t ns = 0;
-        p = vkn_pso_get(&s->key, &src, &built, &ns);
+        p = vkn_pso_get_at(i, &s->key, &src, &built, &ns);
         if (built) { atomic_fetch_add_explicit(&c_builds_draw, 1, RLX); atomic_fetch_add_explicit(&c_build_ns_draw, ns, RLX); }
     }
     if (!p) { atomic_fetch_add_explicit(&s->no_pipe, 1, RLX); return VK_NULL_HANDLE; }
+    s->kp = p; s->kp_cb = cb; s->kp_gen = pgen;
+have:
     if (b->dry) return p;   // [3.8 26.11] the sort: the pipeline only, nothing recorded (etr_vkn_state_dyn_values / _dyn_emit at the replay)
     if (p != s->bound) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p; }
+    if (etr_vkn_fsprog_armed(i)) etr_vkn_fsprog_bind(i, cb, p);   // [5.20 V0 1.12] (every draw: a span begins in a new pass too)
     etr_vkn_state_flush(i, cb);
     return p;
 }
@@ -760,6 +781,7 @@ int etr_vkn_state_bind_pipe(int i, VkCommandBuffer cb, VkPipeline p) {
     if (i < 0 || i >= CTX_N || !cb || !p) return 0;
     st_ctx *s = &g_ctx[i];
     if (s->bound_cb != cb) { s->bound_cb = cb; s->bound = VK_NULL_HANDLE; atomic_fetch_add_explicit(&s->cb_gen, 1, RLX); }
+    if (etr_vkn_fsprog_armed(i)) etr_vkn_fsprog_bind(i, cb, p);   // [5.20 V0 1.12] (the draw follows this call: bound now or before)
     if (p == s->bound) return 0;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); s->bound = p;
     return 1;
@@ -849,10 +871,12 @@ void etr_vkn_state_census(void) {
         if (d && g_pc >= 2 && o < (int)sizeof b - 60) o += snprintf(b + o, sizeof b - (size_t)o, ", old path %llu binds (%.1f %%)", (unsigned long long)ob, 100.0 * (double)ob / (double)d);
     }
     vkn_pso_stats ps; vkn_pso_stats_get(&ps);
+    static uint64_t g_last_kp; uint64_t KP = 0; for (int i = 0; i < CTX_N; i++) KP += atomic_load(&g_ctx[i].kp_hits);   // [5.15ж]
+    const uint64_t kpd = KP - g_last_kp; g_last_kp = KP;
     char oldp[48] = "";   // [2.13] (was "%s%.1f%s": a stray "0.0" when PIPECHECK < 2)
     if (g_pc >= 2) snprintf(oldp, sizeof oldp, ", old path's %.1f %%", D ? 100.0 * (double)O / (double)D : 0.0);
-    LOG("[vkn] state/10s: %llu draws, %llu passes, our pipeline binds %llu (%.1f %% of draws)%s; distinct keys %u, vertex layouts %u%s; by context: %s",
-        (unsigned long long)D, (unsigned long long)P, (unsigned long long)B, D ? 100.0 * (double)B / (double)D : 0.0, oldp, ps.entries, ps.vtx_ids, ps.table_full ? " (TABLE FULL)" : "", o ? b : "no draws");
+    LOG("[vkn] state/10s: %llu draws, %llu passes, our pipeline binds %llu (%.1f %% of draws)%s; pipeline without a table lookup %.1f %% of draws [5.15ж]; distinct keys %u, vertex layouts %u%s; by context: %s",
+        (unsigned long long)D, (unsigned long long)P, (unsigned long long)B, D ? 100.0 * (double)B / (double)D : 0.0, oldp, D ? 100.0 * (double)kpd / (double)D : 0.0, ps.entries, ps.vtx_ids, ps.table_full ? " (TABLE FULL)" : "", o ? b : "no draws");
     if (g_pc < 2) return;
     const uint64_t cmp = atomic_load(&c_pc_cmp), bad = atomic_load(&c_pc_bad);
     o = 0;

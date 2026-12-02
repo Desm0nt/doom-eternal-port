@@ -249,6 +249,7 @@ static void hook(const vkn_pso_key *k, const vkn_pso_src *src, VkPipeline p, uin
     // not listed (its program's parts have no geometry module: the warm-up builds what =1 draws - parts.mod as the draw's g->mod)
     if (k->ceil) return;   // [5.1 29.11] a DM_VK_NATIVE_CEIL pipeline (diagnostics): never listed for the next launch
     if (k->variant & 0x10) return;   // [3.15] (the geometry stage back: TRICULL=2 diagnostics)
+    if (k->variant & 0x80) return;   // [5.20 V0 1.12] (DM_VK_NATIVE_VISBUF=3: the id writer's pipelines, diagnostics)
     // [5.15 30.11] 0x40: a merged pipeline (the record draws of 5.15, the series of 5.4, the runs of 3.6б) - listed; the replay builds it from the
     // program's merged modules (etr_vkn_draw_merged_src). [3.6б 27.11] left them out.
     if (k->variant) atomic_store(&a_kick, 1);   // the writer exists now: the deferred writer variants again at once

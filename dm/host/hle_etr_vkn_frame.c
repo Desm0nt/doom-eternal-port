@@ -89,6 +89,8 @@ void etr_vkn_vis_rec_split_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t sl
 void etr_vkn_shc_event(int ctx, int ev) __attribute__((weak));            // [4.6 27.11] hle_etr_vkn_shcache.c: held shadow draws go in before the close
 void etr_vkn_shc_rec_begin(int ctx, uint32_t slot) __attribute__((weak));
 void etr_vkn_vis_rec_end(etr_vkn_rec *r) __attribute__((weak));
+void etr_vkn_fsprog_rec_begin(int ctx, VkCommandBuffer cb, uint32_t slot, uint64_t frame) __attribute__((weak));   // [5.20 V0 1.12] hle_etr_vkn_fsprog.c
+void etr_vkn_fsprog_rec_end(int ctx) __attribute__((weak));
 
 struct etr_vkn_rec {
     int ctx; uint32_t slot; int rec;    // rec: recording natively (between our begin and end)
@@ -310,7 +312,7 @@ static void n_begin(NVNcommandBuffer *c) {
     if (v < 0) { atomic_fetch_add_explicit(&c_begin_other, 1, RLX); return; }
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
-    if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
+    if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_fsprog_rec_end) etr_vkn_fsprog_rec_end(r->ctx); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
     if (r->ctx == 0) cpu_frame_start(); else cpu_mark();   // [fps 29.11] MAIN's begin = the frame start
     const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0, w0 = vkn_mtf_thread_wait_ns();
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
@@ -323,6 +325,7 @@ static void n_begin(NVNcommandBuffer *c) {
     if (etr_vkn_shc_rec_begin) etr_vkn_shc_rec_begin(r->ctx, slot);   // [4.6] the slot's GPU work is done: the verify copies, the late check
     vkn_mprof_rec_begin((uint32_t)r->ctx, slot, cb, atomic_load_explicit(&g_frames, RLX));   // [2.8]
     if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, slot);   // [2.6] the slot's query pools reset (nothing recorded before)
+    if (etr_vkn_fsprog_rec_begin) etr_vkn_fsprog_rec_begin(r->ctx, cb, slot, atomic_load_explicit(&g_frames, RLX));   // [5.20 V0 1.12] (after the profiler: its detailed choice)
 }
 static NVNcommandHandle n_end(NVNcommandBuffer *c) {
     fn_end o = OLD(fn_end, "nvnCommandBufferEndRecording");
@@ -339,6 +342,7 @@ static NVNcommandHandle n_end(NVNcommandBuffer *c) {
         vkn_rp_rec_close(r->rp);
         for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);   // [2.13] the syncs fenced inside a pass: marked here, outside it
         r->npm = 0;
+        if (etr_vkn_fsprog_rec_end) etr_vkn_fsprog_rec_end(r->ctx);   // [5.20 V0 1.12] (no pass open: its spans ended with the pass)
         if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);   // [2.6] query / timestamp results into their reports (outside the pass, before vkEndCommandBuffer)
         vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [2.8] (no pass open: its bottom stamp, the canary)
         r->rec = 0;

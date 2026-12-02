@@ -117,6 +117,7 @@ typedef struct mk_obj {
     uint32_t nbind, bind_idx; uint64_t bind_off; int exportable;  // [2.11] memory: buffers bound so far, allocated exportable; buffer: its order among them, offset
     // [stage 4: queries] occlusion pools: samples and state per query (0 undefined, 1 reset, 2 active, 3 available)
     int qocclusion; uint32_t *qocc; uint8_t *qst;
+    uint32_t qnstat; uint64_t *qsv;                               // [ETERNAL 5.20 V0] pipeline statistics pools: values (qnstat a query, bit order), states in qst
     uint16_t *dpx;                                                // [stage 5.1 A5] D16 image: the depth model's texels (mk_depth_on)
     uint64_t mmap_len;                                            // [ETERNAL pool] memory: cpu is an mmap of this length
     int placed;                                                   // [pool fix 2] memory: cpu was moved to a placed address (vkMapMemory2KHR)
@@ -221,7 +222,7 @@ static void mk_del(uint64_t h, int kind) {
     else {
         o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; if (o->xfd1) close(o->xfd1 - 1); o->xfd1 = 0; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; free(o->ipx); o->ipx = NULL; }   // [stage 5.1 A5]; [ETERNAL 2.12] ipx
-        if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; }   // [2.8]
+        if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; free(o->qsv); o->qsv = NULL; }   // [2.8] [5.20 V0]
         if (kind == MK_DPOOL)   // its sets die with it
             for (uint32_t i = 0; i < mk_nobj; i++) { mk_obj *s = mk_obj_tab[i]; if (s->kind == MK_DSET && s->live && s->dpool == h) { s->live = 0; mk_destroyed[MK_DSET]++; } }
     }
@@ -317,6 +318,7 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMem
     m->memoryHeapCount = 1; m->memoryHeaps[0].size = 8ull << 30; m->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 }
 static float mk_ts_period MK_U; static uint32_t mk_api_version MK_U; static int mk_feat_vis MK_U;   // [2.8] timestampPeriod; [ETERNAL 2.6] (0 = as before)
+static int mk_feat_v0 MK_U;   // [ETERNAL 5.20 V0] 1 = the device has pipelineStatisticsQuery and geometryShader (0 = as before)
 static PFN_vkVoidFunction mk_dic_fn MK_U;   // [5.4б 30.11] VK_KHR_draw_indirect_count: vkGetDeviceProcAddr hands this out (and maxDrawIndirectCount 2^20)
 static uint32_t mk_ssbo_range MK_U;   // [ETERNAL 2.12] limits.maxStorageBufferRange (0 = as before: the other tests' device)
 // [ETERNAL ubo 29.11] limits.maxUniformBufferRange (0 = not reported; the write check stays 64 KiB), limits.minStorageBufferOffsetAlignment
@@ -347,6 +349,7 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n, V
 void vkGetPhysicalDeviceFeatures(VkPhysicalDevice p, VkPhysicalDeviceFeatures *f) {
     (void)p; memset(f, 0, sizeof *f);
     if (mk_feat_vis) { f->occlusionQueryPrecise = VK_TRUE; f->fragmentStoresAndAtomics = VK_TRUE; }   /* [ETERNAL 2.6] */
+    if (mk_feat_v0) { f->pipelineStatisticsQuery = VK_TRUE; f->geometryShader = VK_TRUE; }   /* [ETERNAL 5.20 V0] */
     f->samplerAnisotropy = VK_TRUE; f->independentBlend = VK_TRUE; /* [VK-DRV] as every real device here */ f->depthBiasClamp = VK_TRUE; f->fillModeNonSolid = VK_TRUE; f->textureCompressionASTC_LDR = VK_TRUE;
 }
 void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) {
@@ -1040,7 +1043,24 @@ void vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRec
 // mk_draw_samples to the active query unless the active predicate (read when the conditional block began) discards it; e->u[7] = 1
 // marks a draw the predicate discarded. mk_cond_ext: vkGetDeviceProcAddr hands out the two entry points.
 static uint32_t mk_draw_samples = 1; static int mk_cond_ext;
-static mk_obj *mk_q_pool; static uint32_t mk_q_idx; static int mk_q_on;
+// [ETERNAL 5.20 V0] the active queries are the state of THEIR command buffer (Vulkan's rule): two buffers recorded at once (the pre-pass and
+// OPAQUE of one frame) may each hold one; the first 64 buffers that begin one keep a slot (then slot 0 is shared, as before)
+typedef struct { VkCommandBuffer cb; mk_obj *pool; uint32_t idx; int on; mk_obj *spool; uint32_t sidx; int son; } mk_qa_st;
+static mk_qa_st mk_qas[64];
+static mk_qa_st *mk_qa_of(VkCommandBuffer cb) {   // under mk_mu
+    for (int i = 0; i < 64; i++) if (mk_qas[i].cb == cb) return &mk_qas[i];
+    for (int i = 0; i < 64; i++) if (!mk_qas[i].cb) { mk_qas[i].cb = cb; return &mk_qas[i]; }
+    return &mk_qas[0];
+}
+#define mk_q_pool (mk_qa_of(cb)->pool)
+#define mk_q_idx (mk_qa_of(cb)->idx)
+#define mk_q_on (mk_qa_of(cb)->on)
+// [ETERNAL 5.20 V0] the active pipeline statistics query (one at a time, beside an occlusion one): a draw adds, in bit order of the five the
+// fsprog census asks - input-assembly primitives 2, vertex invocations 6, clipping invocations 2, clipping primitives 2, fragment invocations
+// 2 x mk_draw_samples (2 invocations a visible sample)
+#define mk_qs_pool (mk_qa_of(cb)->spool)
+#define mk_qs_idx (mk_qa_of(cb)->sidx)
+#define mk_qs_on (mk_qa_of(cb)->son)
 static uint64_t mk_cond_draws, mk_cond_discarded;
 // [5.1b 30.11] the active conditional block is the state of ITS command buffer (Vulkan's rule): several threads record buffers at once
 // (P3's chunks), each with its own blocks; the first 64 buffers that begin one keep a slot (then slot 0 is shared, as before)
@@ -1052,12 +1072,25 @@ static mk_cond_st *mk_cond_of(VkCommandBuffer cb) {   // under mk_mu
     return &mk_conds[0];
 }
 static void mk_q_draw(mk_ev *e) {   // under mk_mu
+    const VkCommandBuffer cb = e->cb;   // [ETERNAL 5.20 V0] (the draw's buffer's queries)
     const mk_cond_st *cs = mk_cond_of(e->cb);
     if (cs->on) { mk_cond_draws++; if (!cs->pass) { e->u[7] = 1; mk_cond_discarded++; return; } }
     if (mk_q_on && mk_q_pool) mk_q_pool->qocc[mk_q_idx] += mk_draw_samples;
+    if (mk_qs_on && mk_qs_pool) { static const uint64_t per[5] = {2, 6, 2, 2, 0}; uint64_t *v = mk_qs_pool->qsv + (size_t)mk_qs_idx * mk_qs_pool->qnstat;
+                                  for (uint32_t k = 0; k < mk_qs_pool->qnstat && k < 5; k++) v[k] += k == 4 ? 2ull * mk_draw_samples : per[k]; }
 }
 void vkCmdBeginQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags fl) {
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdBeginQuery", MK_E_BEGIN_Q); e->a[0] = MK_H(p); e->u[0] = q; e->u[1] = fl;
+    { mk_obj *so = mk_find(MK_H(p), MK_QPOOL);   // [ETERNAL 5.20 V0] a pipeline statistics pool
+      if (so && so->qnstat) {
+          e->u[2] = 1;
+          if (q >= so->size) mk_err("vkCmdBeginQuery: statistics query %u out of the pool", q);
+          else if (mk_qs_on) mk_err("vkCmdBeginQuery: statistics query %u begun while %u is active", q, mk_qs_idx);
+          else if (so->qst[q] != 1) mk_err("vkCmdBeginQuery: statistics query %u not reset (state %u)", q, so->qst[q]);
+          else if (fl) mk_err("vkCmdBeginQuery: statistics query %u with flags %#x", q, fl);
+          else { so->qst[q] = 2; memset(so->qsv + (size_t)q * so->qnstat, 0, 8ull * so->qnstat); mk_qs_pool = so; mk_qs_idx = q; mk_qs_on = 1; }
+          pthread_mutex_unlock(&mk_mu); return;
+      } }
     mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
     if (!o || !o->qocclusion || q >= o->size) mk_err("vkCmdBeginQuery: bad pool / query %u", q);
     else if (mk_q_on) mk_err("vkCmdBeginQuery: query %u begun while query %u is active", q, mk_q_idx);
@@ -1067,6 +1100,13 @@ void vkCmdBeginQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryContr
 }
 void vkCmdEndQuery(VkCommandBuffer cb, VkQueryPool p, uint32_t q) {
     pthread_mutex_lock(&mk_mu); mk_ev *e = mk_cmd(cb, "vkCmdEndQuery", MK_E_END_Q); e->a[0] = MK_H(p); e->u[0] = q;
+    { mk_obj *so = mk_find(MK_H(p), MK_QPOOL);   // [ETERNAL 5.20 V0]
+      if (so && so->qnstat) {
+          e->u[2] = 1;
+          if (!mk_qs_on || mk_qs_pool != so || mk_qs_idx != q) mk_err("vkCmdEndQuery: statistics query %u is not the active one", q);
+          else { so->qst[q] = 3; mk_qs_on = 0; }
+          pthread_mutex_unlock(&mk_mu); return;
+      } }
     mk_obj *o = mk_find(MK_H(p), MK_QPOOL);
     if (!o || !mk_q_on || mk_q_pool != o || mk_q_idx != q) mk_err("vkCmdEndQuery: query %u is not the active one", q);
     else { o->qst[q] = 3; mk_q_on = 0; e->u[1] = o->qocc[q]; }
@@ -1388,9 +1428,12 @@ void vkDestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallb
 VkResult vkCreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *out) {
     (void)a; mk_dev_check(d, "vkCreateQueryPool");
     const int occ = ci->queryType == VK_QUERY_TYPE_OCCLUSION;   // [stage 4: queries]
-    if ((ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount > 65536 || !ci->queryCount) && !(occ && ci->queryCount <= 4096)) mk_err("vkCreateQueryPool: type %d count %u", (int)ci->queryType, ci->queryCount);
+    const int stp = ci->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS;   // [ETERNAL 5.20 V0]
+    if (stp && !ci->pipelineStatistics) mk_err("vkCreateQueryPool: statistics pool without statistics");
+    if ((ci->queryType != VK_QUERY_TYPE_TIMESTAMP || ci->queryCount > 65536 || !ci->queryCount) && !((occ || stp) && ci->queryCount && ci->queryCount <= 4096)) mk_err("vkCreateQueryPool: type %d count %u", (int)ci->queryType, ci->queryCount);
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_QPOOL, &o); o->size = ci->queryCount; o->qv = (uint64_t *)calloc(ci->queryCount ? ci->queryCount : 1, 8);   // [2.8]
     if (occ) { o->qocclusion = 1; o->qocc = (uint32_t *)calloc(ci->queryCount, 4); o->qst = (uint8_t *)calloc(ci->queryCount, 1); }
+    if (stp) { o->qnstat = (uint32_t)__builtin_popcount(ci->pipelineStatistics); o->qsv = (uint64_t *)calloc((size_t)ci->queryCount * o->qnstat, 8); o->qst = (uint8_t *)calloc(ci->queryCount, 1); }   // [ETERNAL 5.20 V0]
     pthread_mutex_unlock(&mk_mu);
     *out = (VkQueryPool)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -1401,6 +1444,8 @@ void vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool p, uint32_t first, uint
     if (!o || first + n > o->size) mk_err("vkCmdResetQueryPool: bad pool / range");
     else if (o->qocclusion) {   // [stage 4: queries]
         for (uint32_t i = 0; i < n; i++) { if (o->qst[first + i] == 2) mk_err("vkCmdResetQueryPool: query %u is active", first + i); o->qocc[first + i] = 0; o->qst[first + i] = 1; }
+    } else if (o->qnstat) {   // [ETERNAL 5.20 V0]
+        for (uint32_t i = 0; i < n; i++) { if (o->qst[first + i] == 2) mk_err("vkCmdResetQueryPool: statistics query %u is active", first + i); o->qst[first + i] = 1; }
     } else for (uint32_t i = 0; i < n; i++) o->qv[first + i] = 0;
     pthread_mutex_unlock(&mk_mu);
 }
@@ -1413,6 +1458,16 @@ void vkCmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQuery
 VkResult vkGetQueryPoolResults(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t sz, void *data, VkDeviceSize stride, VkQueryResultFlags fl) {
     (void)d; pthread_mutex_lock(&mk_mu); mk_obj *o = mk_find(MK_H(p), MK_QPOOL); VkResult r = VK_SUCCESS;
     if (!o || first + n > o->size || !(fl & VK_QUERY_RESULT_64_BIT) || stride < 8 || sz < stride * (n - 1) + 8) { mk_err("vkGetQueryPoolResults: bad arguments"); r = VK_ERROR_DEVICE_LOST; }
+    else if (o->qocclusion || o->qnstat) {   // [ETERNAL 5.20 V0] occlusion / statistics: the values of the available ones (the mock GPU ran as recorded), + availability
+        const uint32_t nv = o->qocclusion ? 1 : o->qnstat, nw = nv + ((fl & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1 : 0);
+        if (stride < 8ull * nw || sz < stride * (n - 1) + 8ull * nw) { mk_err("vkGetQueryPoolResults: stride %llu for %u words", (unsigned long long)stride, nw); r = VK_ERROR_DEVICE_LOST; }
+        else for (uint32_t i = 0; i < n; i++) {
+            uint64_t *d = (uint64_t *)(void *)((uint8_t *)data + stride * i); const int av = o->qst[first + i] == 3;
+            if (av) for (uint32_t k = 0; k < nv; k++) d[k] = o->qocclusion ? o->qocc[first + i] : o->qsv[(size_t)(first + i) * nv + k];
+            if (fl & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) d[nv] = (uint64_t)av;
+            if (!av) r = VK_NOT_READY;
+        }
+    }
     else for (uint32_t i = 0; i < n; i++) { const uint64_t v = o->qv[first + i]; memcpy((uint8_t *)data + stride * i, &v, 8); if (!v) r = VK_NOT_READY; }
     pthread_mutex_unlock(&mk_mu); return r;
 }
@@ -1526,6 +1581,7 @@ typedef struct mk_vstate {
     uint64_t vb[16]; VkDeviceSize vboff[16]; uint64_t ib; VkDeviceSize iboff; uint32_t itype;
     int vp, sc; VkRect2D scr; VkViewport vpv;
     int qon, condon, cond_in;   // [stage 4: queries]; [ETERNAL 2.6] cond_in: the block began inside a pass
+    int qson;                   // [ETERNAL 5.20 V0] a pipeline statistics query is active
     uint64_t gpush;             // [ETERNAL 3.7] the layout of the last vkCmdPushConstants with a graphics stage
     uint8_t fbr[12], awr[12]; uint64_t h0[12];   // [ETERNAL 5.17] per attachment of the open pass: sampled by a draw of it, written by it (depth); its texels at the begin (mk_rdj_on)
 } mk_vstate;
@@ -1918,7 +1974,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         const mk_ev *e = mk_ev_at(seq);
         if (e->cb != cb) continue;
         mk_v_ev = e;
-        if (e->op == MK_E_END_CB) { if (st.in && !stp) MK_V("command buffer ended inside a render pass"); if (st.qon || st.condon) MK_V("command buffer ended with a query / conditional block active"); break; }
+        if (e->op == MK_E_END_CB) { if (st.in && !stp) MK_V("command buffer ended inside a render pass"); if (st.qon || st.qson || st.condon) MK_V("command buffer ended with a query / conditional block active"); break; }
         if (e->op == MK_E_SUBMIT || e->op == MK_E_BEGIN_CB) { MK_V("recording without its end"); break; }
         const int outside = e->op == MK_E_BARRIER || e->op == MK_E_COPY_BUF_IMG || e->op == MK_E_COPY_IMG || e->op == MK_E_BLIT_IMG || e->op == MK_E_CLEAR_COLOR_IMG ||
                             e->op == MK_E_CLEAR_DS_IMG || e->op == MK_E_DISPATCH || e->op == MK_E_RESET_QP || e->op == MK_E_BEGIN_RP || e->op == MK_E_COPY_Q ||
@@ -1936,7 +1992,7 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
         case MK_E_NEXT_SUBPASS: {   // [P10] the next subpass: its view of the pass, the layouts of what it references
             if (!st.rp_real) break;
             const mk_rp *r = &st.rp_real->rp;
-            if (st.qon || st.condon) MK_V("subpass ended with a query / conditional block active");
+            if (st.qon || st.qson || st.condon) MK_V("subpass ended with a query / conditional block active");
             if (st.sub + 1 >= r->nsub) { MK_V("vkCmdNextSubpass beyond the pass's %u subpasses", r->nsub); break; }
             st.sub++; st.contents = e->u[0];
             mk_subview = *st.rp_real; mk_subview.rp.ncolor = r->sub[st.sub].ncolor; memcpy(mk_subview.rp.color, r->sub[st.sub].color, sizeof mk_subview.rp.color);
@@ -2048,13 +2104,17 @@ static void mk_replay_x(mk_obj *cbo, mk_obj *src, VkCommandBuffer cb, mk_vstate 
             }
             break;
         }
-        case MK_E_BEGIN_Q: if (st.qon) MK_V("query begun while one is active"); st.qon = 1; break;   // [stage 4: queries]
-        case MK_E_END_Q: if (!st.qon) MK_V("query ended without one active"); st.qon = 0; break;
+        case MK_E_BEGIN_Q:   // [stage 4: queries]; [ETERNAL 5.20 V0] u[2]: a pipeline statistics query (one of each type at a time)
+            if (e->u[2]) { if (st.qson) { MK_V("statistics query begun while one is active"); } st.qson = 1; break; }
+            if (st.qon) { MK_V("query begun while one is active"); } st.qon = 1; break;
+        case MK_E_END_Q:
+            if (e->u[2]) { if (!st.qson) { MK_V("statistics query ended without one active"); } st.qson = 0; break; }
+            if (!st.qon) { MK_V("query ended without one active"); } st.qon = 0; break;
         case MK_E_BEGIN_COND: if (st.condon) MK_V("conditional block nested"); st.condon = 1; st.cond_in = st.in; break;
         // [ETERNAL 2.6] Vulkan allows a block outside a pass too (dispatches): it must end in the state it began in (VUID 01986 / 01987)
         case MK_E_END_COND: if (!st.condon) MK_V("conditional block ended without one active"); if (st.condon && st.cond_in != st.in) MK_V("conditional block ended in another pass state than it began"); st.condon = 0; break;
         case MK_E_END_RP:
-            if (st.qon) MK_V("render pass ended with an active query");
+            if (st.qon || st.qson) MK_V("render pass ended with an active query");
             if (st.condon && st.cond_in) MK_V("render pass ended inside a conditional block");
             if (st.rp_real && st.sub + 1 != st.rp_real->rp.nsub) MK_V("render pass ended in subpass %u of %u", st.sub, st.rp_real->rp.nsub);   // [P10]
             for (int a = 0; a < 12; a++) if (st.fbr[a] && st.awr[a]) MK_V("attachment %d (image %#llx) is sampled by a draw of the subpass and written in it (a feedback loop with a write)", a, (unsigned long long)st.att_img[a]);   // [ETERNAL 5.17]

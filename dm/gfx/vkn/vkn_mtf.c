@@ -43,7 +43,8 @@ static struct {
     mtf_ctx c[VKN_MT_CTX_MAX];
     mtf_sub sub[SUBS];
     mtf_item list[LIST]; uint32_t nlist;
-    uint64_t qserial, flush_upto, submitted;   // under mu
+    _Atomic uint64_t qserial;   // written under mu; [5.15ж 1.12] read without it by vkn_mtf_queued (was lock + unlock per pool lookup of route B)
+    uint64_t flush_upto, submitted;   // under mu
     _Atomic uint64_t done;
     VkCommandPool pool; VkCommandBuffer pro[PRO_RING], pres[PRES_RING]; uint64_t pro_serial[PRO_RING], pres_serial[PRES_RING];
     uint32_t pro_cur, pres_cur; int pro_open; uint32_t pro_cmds;
@@ -502,7 +503,7 @@ uint64_t vkn_mtf_queue(uint32_t ctx) {
     pthread_mutex_unlock(&g.mu);
     return s;
 }
-uint64_t vkn_mtf_queued(void) { pthread_mutex_lock(&g.mu); const uint64_t s = g.qserial; pthread_mutex_unlock(&g.mu); return s; }
+uint64_t vkn_mtf_queued(void) { return atomic_load_explicit(&g.qserial, memory_order_acquire); }   // [5.15ж 1.12] no lock: the newest serial only grows
 int vkn_mtf_flush(void) {
     if (!g.on) return -1;
     pthread_mutex_lock(&g.mu);
