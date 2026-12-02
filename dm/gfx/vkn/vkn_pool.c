@@ -152,15 +152,28 @@ static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 static uint64_t pow2_up(uint64_t v) { uint64_t p = 1; while (p < v) p <<= 1; return p; }
 
 static int cmp_ent(const void *a, const void *b) { const snap_ent *x = a, *y = b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
-static void publish(void) {   // under g_mu
+// [5.5f.7 2.12] (review 23) 0 = the snapshot of g_live published; -1 = no memory for it (the previous one stays: the caller decides)
+static int publish(void) {   // under g_mu
     snap *s = (snap *)malloc(sizeof *s + sizeof(snap_ent) * (g_nlive ? g_nlive : 1));
-    if (!s) { vkn_logf(RED "pool: no memory for the lookup snapshot (lookups see the previous one)"); return; }
+    if (!s) return -1;
     s->n = g_nlive; s->dead_ns = 0; s->next = NULL;
     for (uint32_t i = 0; i < g_nlive; i++) s->e[i] = (snap_ent){(uintptr_t)g_live[i]->cpu, (uintptr_t)g_live[i]->cpu + g_live[i]->size, g_live[i]};
     qsort(s->e, s->n, sizeof *s->e, cmp_ent);
     snap *old = __atomic_exchange_n(&g_snap, s, __ATOMIC_SEQ_CST);
     vkn_pool_map_bump();   // [3.14]
     if (old) { old->dead_ns = vkn_now_ns(); old->next = g_old_snaps; g_old_snaps = old; }
+    return 0;
+}
+// [5.5f.7 2.12] (review 23) p leaves what the readers see, whatever memory there is: a new snapshot without it, or - none to be had - its
+// entry of the published one cleared in place (one pointer store: a lookup reads the pool or NULL; one that read the pool before is in flight,
+// and the collect frees nothing while one is). Either way the map's generation moves (cached answers drop) BEFORE p may be freed.
+static void unpublish(vkn_pool *p) {   // under g_mu, p already out of g_live
+    if (!publish()) return;
+    snap *s = __atomic_load_n(&g_snap, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; s && i < s->n; i++) if (__atomic_load_n(&s->e[i].p, __ATOMIC_RELAXED) == p) __atomic_store_n(&s->e[i].p, NULL, __ATOMIC_SEQ_CST);
+    vkn_pool_map_bump();
+    g_st.snap_nomem++;
+    vkn_logf(RED "pool: no memory for the lookup snapshot: the released pool's entry cleared in place");
 }
 static int slot_take(vkn_pool *p) {   // under g_mu
     for (uint32_t k = 0; k < SLOTS - 1; k++) {
@@ -181,7 +194,13 @@ static int live_add(vkn_pool *p) {   // under g_mu
     }
     if (slot_take(p)) return -1;
     g_live[g_nlive] = p; __atomic_store_n(&g_nlive, g_nlive + 1, __ATOMIC_RELAXED);   // (read lock-free by vkn_pool_count / _borrow)
-    publish();
+    if (publish()) {   // [5.5f.7 2.12] (review 23) no snapshot with it: refused (the callers give everything back) - not a live pool nobody finds
+        __atomic_store_n(&g_nlive, g_nlive - 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_slot[p->slot & 0xffff], NULL, __ATOMIC_SEQ_CST);
+        g_st.snap_nomem++;
+        vkn_logf(RED "pool: no memory for the lookup snapshot: the new pool refused");
+        return -1;
+    }
     return 0;
 }
 
@@ -761,7 +780,7 @@ void vkn_pool_release(vkn_pool *p) {
     g_live[i] = g_live[g_nlive - 1]; __atomic_store_n(&g_nlive, g_nlive - 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_slot[p->slot & 0xffff], NULL, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&g_pool_dead, 1, __ATOMIC_ACQ_REL);   // [3.14б] (after the slot: a run table built under the new count sees it gone)
-    publish();
+    unpublish(p);   // [5.5f.7] (out of the readers' snapshot before it is pending: a collect may free it)
     p->released = 1; p->release_ns = vkn_now_ns(); p->next = g_pending; g_pending = p;
     g_st.released++;
     // [pool fix 2] a placed pool's mapping goes now (its owner hands the address back right after this call), the memory after the grace
@@ -805,7 +824,7 @@ static vkn_pool *find_in(const snap *s, const void *cpu, uint64_t n) {
     while (lo < hi) { const uint32_t mid = (lo + hi) / 2; if (s->e[mid].lo <= a) lo = mid + 1; else hi = mid; }
     if (!lo) return NULL;
     const snap_ent *e = &s->e[lo - 1];
-    return a < e->hi && n <= e->hi - a ? e->p : NULL;
+    return a < e->hi && n <= e->hi - a ? __atomic_load_n(&e->p, __ATOMIC_ACQUIRE) : NULL;   // ([5.5f.7] a released pool's entry may be cleared in place)
 }
 vkn_pool *vkn_pool_find(const void *cpu, uint64_t n) {
     rd_enter(); vkn_pool *p = find_in(__atomic_load_n(&g_snap, __ATOMIC_SEQ_CST), cpu, n); rd_exit();

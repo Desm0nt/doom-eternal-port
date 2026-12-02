@@ -174,6 +174,8 @@ typedef struct vkn_heap_stats {
     uint64_t modules_live, modules_made, modules_refused, module_bytes;
     uint64_t grp_live, grp_bytes, grp_made, grp_refused, grp_imgs, grp_img_need, grp_bind_refused, grp_nozero;   // [3.1] groups, their bytes; images bound in them, what they would cost alone
     uint64_t imgs_held_gpu;   // [5.5f.8 2.12] collects that kept a released image past its grace: a submit queued before its release still ran
+    uint64_t chunk_used;      // [5.5f.7 2.12] bytes taken in the shared chunks now (their ranges: 0 once every image in them is gone)
+    uint64_t chunk_nomem, fr_lost;   // [5.5f.7] chunks not made for want of CPU memory (the bind: lazy, no memory); ranges not given back (never: the take reserves)
 } vkn_heap_stats;
 void vkn_heap_stats_get(vkn_heap_stats *s);
 
