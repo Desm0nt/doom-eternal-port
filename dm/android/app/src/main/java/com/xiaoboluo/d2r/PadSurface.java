@@ -46,6 +46,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
 //    (the latest state, the requests in between fold into it). Touch handling and game input are not delayed: only the picture of the knob.
 //  - DM_PAD_STATS=1: every 10 s "[java] pad draw stats" = frames, this thread's CPU ms per second and per frame, lockCanvas / paint / post ms,
 //    the share of the screen redrawn (dm-pad-draw before / after: DM_PAD_DIRTY=0 DM_PAD_MAXHZ=0 against the defaults).
+// [r9b 2.12] Why the partial lockCanvas(dirty) cost MORE than a whole one (fast65 s65: lock 4.4-7.1 ms against 1.5): libgui Surface::lock
+// (frameworks/native/libs/gui/Surface.cpp) copies back from the last posted buffer the region "dirty in the other buffers minus the new dirty
+// rect" (copyBlt). copyBlt locks the front buffer for CPU read and the back buffer for CPU write, copies, unlocks both, then the back buffer is
+// locked once more for the canvas: three gralloc CPU locks of a whole-screen 10-18 MB buffer instead of one (each lock / unlock of a
+// CPU-cached buffer pays a dma-buf cache sync of the WHOLE buffer, whatever the rect), and the first two partial frames after a whole one copy
+// almost the whole screen (those buffers never got it). It copies whenever the rect moves: the old "old box + new box of the knob" moved with
+// the knob on every frame. Now:
+//  - DM_PAD_STABLE (default 1): a Painter's damage boxes do not move while a control works (DoomPadView: a stick's box = its whole travel), so
+//    the same rect comes back frame after frame and the copy-back region is empty: one lock per frame, as a whole frame, but a small paint.
+//    DM_PAD_STABLE=0 = the R9 boxes (knob where it is).
+//  - DM_PAD_HW=1 (default 0, a test): lockHardwareCanvas, the pad drawn by HWUI on the GPU (like Eden's / nxnative's InputOverlay View, but on
+//    this thread's own surface): no CPU buffer, no copy-back, no CPU raster; it costs GPU time (a whole-surface frame each time) and the
+//    process's shared RenderThread (its CPU is in the stats line). Risk: a GPU stall holds RenderThread on this surface's buffer, and a window
+//    frame on the UI thread then waits for it (the ANR this class removed): default off until measured. Switching it needs a new native
+//    surface (a CPU-locked window cannot be given to EGL): the surface is hidden for 100 ms once and made again.
+//  - DM_PAD_BENCH=N (default 0): N frames a second of a stick-like test knob circling over the move stick (as a held stick), so a run gives
+//    hundreds of pad frames without fingers. Drawn on top of the pad, damage like a control (stable box or old + new knob box).
+//  - DM_PAD_STATS splits each frame: prep (signature, damage, the pad lock), lock wall / thread CPU (max), paint, post wall / CPU; the lock CPU
+//    of the frames whose rect does not hold the last two rects (copy-back likely) apart from the rest; the RenderThread's CPU ms/s.
 final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
     interface Painter {
         Object paintLock();
@@ -111,6 +130,8 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         boolean end() { return !more; }
     }
     static volatile int stallMs;   // debug: the draw thread sleeps this long holding a buffer (dmPadStallMs / DM_PAD_STALL_MS)
+    // [r9b] DM_PAD_STABLE: a Painter's damage boxes stay put while a control works (a stick: its whole travel), see the class comment
+    static volatile boolean stableBoxes = true;
     static native Surface nativeWrap(Surface s);   // jni_android.c: a new Java Surface over the same ANativeWindow
 
     private final Painter painter;
@@ -125,6 +146,14 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
     // [r9] switches (env, read again every 2 s: dm/env is loaded after the pad's first frames) and the counters of DM_PAD_STATS
     private boolean partOn = true, statsOn; private long gapNs = 1000000000L / 60, envAt;
     private long stT0, stCpu, stLockNs, stPaintNs, stPostNs, stPx, stAllPx; private int stFrames, stPart, stSkip;
+    // [r9b] the split counters, the bench, the HWUI mode
+    private long stPrepNs, stLockCpu, stLockMax, stPostCpu, stMovedCpu, stRt0 = -1; private int stMoved;
+    private final Rect prev1 = new Rect(), prev2 = new Rect(), bt = new Rect();
+    private int benchHz, benchPhase, benchShown = -1; private volatile boolean benchTicking; private final Runnable benchTick = this::benchTick;
+    private android.graphics.Paint benchLine, benchFill;
+    private boolean hwOn; private int surfMode; private boolean recreateAsked; private int surfW, surfH;   // surfMode: 0 none yet, 1 CPU, 2 HWUI
+    private int rtTid;   // the RenderThread's tid (0 = not looked up, -1 = none)
+    private int wantVis;   // what the owner set (View.VISIBLE = 0); the HWUI switch hides the surface for a moment
     private static int envInt(String k, int def) {
         String v = null; try { v = android.system.Os.getenv(k); } catch (Throwable e) { /* none */ }
         if (v == null || v.isEmpty()) return def;
@@ -134,11 +163,43 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         if (envAt != 0 && now - envAt < 2000000000L) return;
         boolean first = envAt == 0; envAt = now;
         boolean p = envInt("DM_PAD_DIRTY", 1) != 0; int hz = envInt("DM_PAD_MAXHZ", 60); boolean st = envInt("DM_PAD_STATS", 0) != 0;
+        boolean sb = envInt("DM_PAD_STABLE", 1) != 0, hw = envInt("DM_PAD_HW", 0) != 0; int bench = Math.max(0, Math.min(240, envInt("DM_PAD_BENCH", 0)));
         long g = hz > 0 ? 1000000000L / hz : 0;
-        if (first || p != partOn || g != gapNs || st != statsOn)
-            android.util.Log.i("dm", "[java] pad draw: partial redraw " + (p ? "on" : "off (DM_PAD_DIRTY=0)") + ", " + (hz > 0 ? "at most " + hz + " frames/s" : "no frame cap (DM_PAD_MAXHZ=0)") + (st ? ", stats every 10 s (DM_PAD_STATS)" : ""));
+        if (first || p != partOn || g != gapNs || st != statsOn || sb != stableBoxes || hw != hwOn || bench != benchHz)
+            android.util.Log.i("dm", "[java] pad draw: partial redraw " + (p ? "on" : "off (DM_PAD_DIRTY=0)") + ", " + (hz > 0 ? "at most " + hz + " frames/s" : "no frame cap (DM_PAD_MAXHZ=0)")
+                + (sb ? ", stable damage boxes" : ", moving damage boxes (DM_PAD_STABLE=0)") + (hw ? ", HWUI canvas on the GPU (DM_PAD_HW=1)" : "")
+                + (bench > 0 ? ", test knob " + bench + " frames/s (DM_PAD_BENCH)" : "") + (st ? ", stats every 10 s (DM_PAD_STATS)" : ""));
         if (p != partOn) forced = true;
-        partOn = p; gapNs = g; statsOn = st;
+        partOn = p; gapNs = g; statsOn = st; stableBoxes = sb; hwOn = hw; benchHz = bench;
+        if (benchHz > 0 && !benchTicking && h != null) { benchTicking = true; h.post(benchTick); }
+    }
+    // [r9b] DM_PAD_BENCH: one step of the test knob (draw thread), then the next in 1000/N ms; stops when the switch goes 0 or the surface does
+    private void benchTick() {
+        Handler hh = h;
+        if (hh == null || benchHz <= 0 || out == null) { benchTicking = false; if (benchShown >= 0) request(); return; }   // one more frame erases it
+        benchPhase = (benchPhase + 1) & 0xffff; request();
+        hh.postDelayed(benchTick, Math.max(1, 1000 / benchHz));
+    }
+    // the test knob's box for state ph (-1 = not shown: empty): stable = the whole circle it runs on, else the knob where it is
+    private void benchRect(int ph, boolean stable, Rect r) {
+        if (ph < 0 || surfW <= 0) { r.setEmpty(); return; }
+        float cx = 0.17f * surfW, cy = 0.70f * surfH, R = 0.12f * surfH, kh = 0.3f * R, m = 3;
+        if (stable) { float e = Math.max(R + 2, 0.8f * R + kh) + m; r.set((int) Math.floor(cx - e), (int) Math.floor(cy - e), (int) Math.ceil(cx + e), (int) Math.ceil(cy + e)); return; }
+        double a = ph * (Math.PI / 30);   // 6 degrees a step: one turn a second at 60 frames/s, about 10 px a frame (a moving knob)
+        float x = cx + 0.8f * R * (float) Math.cos(a), y = cy + 0.8f * R * (float) Math.sin(a), e = kh + m;
+        r.set((int) Math.floor(x - e), (int) Math.floor(y - e), (int) Math.ceil(x + e), (int) Math.ceil(y + e));
+    }
+    private void benchPaint(Canvas c, int ph) {
+        if (ph < 0 || surfW <= 0) return;
+        if (benchLine == null) {
+            benchLine = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG); benchLine.setStyle(android.graphics.Paint.Style.STROKE); benchLine.setStrokeWidth(2); benchLine.setColor(0xa0ffd040);
+            benchFill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG); benchFill.setColor(0xa0ffd040);
+        }
+        float cx = 0.17f * surfW, cy = 0.70f * surfH, R = 0.12f * surfH, kh = 0.3f * R;
+        double a = ph * (Math.PI / 30);
+        float x = cx + 0.8f * R * (float) Math.cos(a), y = cy + 0.8f * R * (float) Math.sin(a);
+        c.drawCircle(cx, cy, R, benchLine);
+        c.drawRect(x - kh, y - kh, x + kh, y + kh, benchFill);
     }
 
     PadSurface(Context c, Painter p) {
@@ -151,6 +212,7 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
     }
     private void startThread() {
         if (thread != null && thread.isAlive()) return;
+        benchTicking = false;   // [r9b] a tick posted to the old (quit) thread never runs
         thread = new HandlerThread("dm-pad-draw", Process.THREAD_PRIORITY_DISPLAY);
         thread.start();
         h = new Handler(thread.getLooper());
@@ -173,6 +235,15 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         Handler hh = h; if (hh != null) hh.post(() -> adopt(use, owned, w, ht));
     }
     @Override public void surfaceDestroyed(SurfaceHolder holder) { Handler hh = h; if (hh != null) hh.post(() -> adopt(null, false, 0, 0)); }
+    // [r9b] the owner's visibility is kept apart from the moment the HWUI switch hides the surface to get a new native window
+    @Override public void setVisibility(int v) { wantVis = v; super.setVisibility(v); }
+    private void rawVisibility(int v) { super.setVisibility(v); }
+    private void remakeSurface() {   // UI thread: hide (SurfaceView drops its surface on the next frame), show again 100 ms later
+        if (wantVis != VISIBLE || getVisibility() != VISIBLE) return;
+        android.util.Log.i("dm", "[java] pad surface: made again for the canvas switch (DM_PAD_HW)");
+        rawVisibility(INVISIBLE);
+        postDelayed(() -> { if (wantVis == VISIBLE && getVisibility() != VISIBLE) rawVisibility(VISIBLE); }, 100);
+    }
     @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); startThread(); }
     @Override protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
@@ -184,7 +255,8 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
     // ---- draw thread
     private void adopt(Surface s, boolean owned, int w, int ht) {
         if (out != null && out != s && outOwned) try { out.release(); } catch (RuntimeException e) { /* gone already */ }
-        out = s; outOwned = owned; forced = true; frames = 0;
+        out = s; outOwned = owned; forced = true; frames = 0; surfMode = 0; recreateAsked = false; surfW = w; surfH = ht;
+        if (s != null && benchHz > 0 && !benchTicking && h != null) { benchTicking = true; h.post(benchTick); }
         if (s != null) { android.util.Log.i("dm", "[java] pad surface " + w + "x" + ht + " (draw thread dm-pad-draw" + (owned ? "" : ", SurfaceView's Surface") + ")"); drawNow(); }
     }
     private void drawNow() {
@@ -193,19 +265,33 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         long n0 = System.nanoTime(); readEnv(n0);
         if (gapNs > 0 && n0 < nextNs - 1000000) { request(); return; }   // early (a request raced the last frame): wait out the gap
         long cpu0 = statsOn ? android.os.Debug.threadCpuTimeNanos() : 0;
+        // [r9b] the canvas kind is fixed for a native surface (a CPU-locked window cannot be given to EGL): a switch of DM_PAD_HW asks for a new one
+        boolean wantHw = hwOn && outOwned && !hwBroken;
+        int mode = surfMode != 0 ? surfMode : (wantHw ? 2 : 1);
+        if (surfMode != 0 && (surfMode == 2) != wantHw && !recreateAsked) { recreateAsked = true; post(this::remakeSurface); }
+        int bWant = benchHz > 0 && surfW > 0 ? benchPhase : -1;   // [r9b] the test knob (DM_PAD_BENCH)
+        boolean bDue = bWant != benchShown;
         Object lock = painter.paintLock();
         boolean part = false;
         synchronized (lock) {
-            long sig = painter.paintSignature(); if (sig == NOT_READY || (!forced && !again && sig == shownSig)) return;
-            if (partOn && !forced && painter.damage(dirty)) {
-                if (dirty.isEmpty()) { shownSig = sig; again = false; if (statsOn) { stSkip++; stat(n0, cpu0); } return; }   // nothing visible changed
+            long sig = painter.paintSignature(); if (sig == NOT_READY || (!forced && !again && !bDue && sig == shownSig)) return;
+            if (mode == 1 && partOn && !forced && painter.damage(dirty)) {
+                if (bDue) { benchRect(benchShown, stableBoxes, bt); dirty.union(bt); benchRect(bWant, stableBoxes, bt); dirty.union(bt); }
+                if (dirty.isEmpty()) { shownSig = sig; again = false; benchShown = bWant; if (statsOn) { stSkip++; stat(n0, cpu0); } return; }   // nothing visible changed
                 part = true;
             }
         }
+        long nL = System.nanoTime(), lc0 = statsOn ? android.os.Debug.threadCpuTimeNanos() : 0;
         long t0 = SystemClock.uptimeMillis();
         Canvas c;
-        try { c = s.lockCanvas(part ? dirty : null); } catch (RuntimeException e) { android.util.Log.i("dm", "[java] pad surface: lockCanvas failed (" + e + ")"); return; }
-        long n1 = System.nanoTime();
+        try { c = mode == 2 ? s.lockHardwareCanvas() : s.lockCanvas(part ? dirty : null); }
+        catch (RuntimeException e) {
+            android.util.Log.i("dm", "[java] pad surface: " + (mode == 2 ? "lockHardwareCanvas" : "lockCanvas") + " failed (" + e + ")");
+            if (mode == 2 && surfMode == 0) { hwBroken = true; android.util.Log.i("dm", "[java] pad surface: HWUI canvas off for this run, CPU canvas"); request(); }
+            return;
+        }
+        long n1 = System.nanoTime(), lc1 = statsOn ? android.os.Debug.threadCpuTimeNanos() : 0;
+        if (surfMode == 0) surfMode = mode;
         long waited = SystemClock.uptimeMillis() - t0;
         if (waited >= 500 && t0 - slowTold >= 5000) { slowTold = t0; android.util.Log.i("dm", "[java] pad draw thread waited " + waited + " ms for a buffer (the compositor / GPU was stalled; the UI thread did not wait)"); }
         int st = stallMs;
@@ -214,7 +300,10 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         whole.set(0, 0, c.getWidth(), c.getHeight());
         boolean full = !part || dirty.contains(whole);
         if (full) dirty.set(whole);
-        long sig = NOT_READY, p0 = 0, p1 = 0, n2 = n1; boolean done = true;
+        // [r9b] libgui copies back what the other buffers miss: none when this rect holds the last two (the buffers in turn); else likely a copy
+        boolean moved = part && !(dirty.contains(prev1) && dirty.contains(prev2));
+        prev2.set(prev1); prev1.set(dirty);
+        long sig = NOT_READY, p0 = 0, p1 = 0, n2 = n1, pc0 = 0; boolean done = true;
         try {
             c.drawColor(0, PorterDuff.Mode.CLEAR);   // clipped to dirty on a partial frame
             synchronized (lock) {
@@ -222,33 +311,61 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
                 if (sig != NOT_READY) { painter.paint(c); done = painter.painted(dirty, full); }
                 p1 = SystemClock.uptimeMillis();
             }
+            benchPaint(c, bWant);
         } finally {
-            n2 = System.nanoTime();
+            n2 = System.nanoTime(); if (statsOn) pc0 = android.os.Debug.threadCpuTimeNanos();
             try { s.unlockCanvasAndPost(c); } catch (RuntimeException e) { android.util.Log.i("dm", "[java] pad surface: post failed (" + e + ")"); sig = NOT_READY; }
         }
+        benchShown = bWant;
         nextNs = n0 + gapNs;
         // the UI thread's touch handler waits for this lock while the pad is painted: say so when painting is slow (touch latency)
         if (p1 - p0 >= 8 && p0 - slowPaintTold >= 10000) { slowPaintTold = p0; android.util.Log.i("dm", "[java] pad paint took " + (p1 - p0) + " ms under the pad lock"); }
         if (statsOn) {
-            long n3 = System.nanoTime(); stLockNs += n1 - n0; stPaintNs += n2 - n1; stPostNs += n3 - n2;
+            long n3 = System.nanoTime(), pc1 = android.os.Debug.threadCpuTimeNanos();
+            stPrepNs += nL - n0; stLockNs += n1 - nL; stLockCpu += lc1 - lc0; stLockMax = Math.max(stLockMax, n1 - nL);
+            stPaintNs += n2 - n1; stPostNs += n3 - n2; stPostCpu += pc1 - pc0;
+            if (moved) { stMoved++; stMovedCpu += lc1 - lc0; }
             stFrames++; if (!full) stPart++; stPx += (long) dirty.width() * dirty.height(); stAllPx += (long) whole.width() * whole.height(); stat(n0, cpu0);
         }
         if (sig == NOT_READY) { forced = true; return; }   // posted without the pad on it: whole next time
         shownSig = sig; forced = false; again = !done;
         if (again) request();
-        if (frames++ == 0) android.util.Log.i("dm", "[java] pad surface: first frame in " + (SystemClock.uptimeMillis() - t0) + " ms (paint " + (p1 - p0) + " ms)");
+        if (frames++ == 0) android.util.Log.i("dm", "[java] pad surface: first frame in " + (SystemClock.uptimeMillis() - t0) + " ms (paint " + (p1 - p0) + " ms" + (mode == 2 ? ", HWUI canvas" : "") + ")");
     }
+    private boolean hwBroken;   // [r9b] lockHardwareCanvas failed once: CPU canvas for the rest of the run
     // [r9] DM_PAD_STATS=1: one line every 10 s; a window starts at its first frame, the CPU time is this thread's from the start to the end of each frame
     private void stat(long n0, long cpu0) {
-        if (stT0 == 0) stT0 = n0;
+        if (stT0 == 0) { stT0 = n0; stRt0 = rtCpuNs(); }
         stCpu += android.os.Debug.threadCpuTimeNanos() - cpu0;
         long span = System.nanoTime() - stT0;
         if (span < 10000000000L) return;
         int f = Math.max(1, stFrames); double sec = span / 1e9;
+        long rt1 = rtCpuNs(); String rt = stRt0 >= 0 && rt1 >= stRt0 ? String.format(java.util.Locale.ROOT, "%.2f ms/s", (rt1 - stRt0) / 1e6 / sec) : "n/a";
+        int held = stFrames - stMoved;
         android.util.Log.i("dm", String.format(java.util.Locale.ROOT,
-            "[java] pad draw stats %.1f s: %d frames (%.1f/s, %d partial, %d unchanged skipped), cpu %.2f ms/s = %.3f ms/frame; per frame: lock %.3f, paint %.3f, post %.3f ms; area %.1f %% of the surface (%s, %s)",
-            sec, stFrames, stFrames / sec, stPart, stSkip, stCpu / 1e6 / sec, stCpu / 1e6 / f, stLockNs / 1e6 / f, stPaintNs / 1e6 / f, stPostNs / 1e6 / f,
-            stAllPx > 0 ? 100.0 * stPx / stAllPx : 0.0, partOn ? "partial" : "DM_PAD_DIRTY=0", gapNs > 0 ? "cap " + (1000000000L / gapNs) + "/s" : "no cap"));
+            "[java] pad draw stats %.1f s: %d frames (%.1f/s, %d partial, %d unchanged skipped), cpu %.2f ms/s = %.3f ms/frame; per frame: prep %.3f, lock %.3f (thread cpu %.3f, max %.2f), paint %.3f, post %.3f (thread cpu %.3f) ms;"
+                + " lock cpu: rect moved (copy-back likely) %d frames %.3f ms, rect held %d frames %.3f ms; area %.1f %% of the surface (%s, %s, %s, %s); RenderThread cpu %s",
+            sec, stFrames, stFrames / sec, stPart, stSkip, stCpu / 1e6 / sec, stCpu / 1e6 / f,
+            stPrepNs / 1e6 / f, stLockNs / 1e6 / f, stLockCpu / 1e6 / f, stLockMax / 1e6, stPaintNs / 1e6 / f, stPostNs / 1e6 / f, stPostCpu / 1e6 / f,
+            stMoved, stMoved > 0 ? stMovedCpu / 1e6 / stMoved : 0.0, held, held > 0 ? (stLockCpu - stMovedCpu) / 1e6 / held : 0.0,
+            stAllPx > 0 ? 100.0 * stPx / stAllPx : 0.0, surfMode == 2 ? "HWUI canvas" : partOn ? "partial" : "DM_PAD_DIRTY=0", stableBoxes ? "stable boxes" : "moving boxes",
+            gapNs > 0 ? "cap " + (1000000000L / gapNs) + "/s" : "no cap", benchHz > 0 ? "test knob " + benchHz + "/s" : "no test knob", rt));
         stT0 = 0; stCpu = 0; stLockNs = stPaintNs = stPostNs = stPx = stAllPx = 0; stFrames = stPart = stSkip = 0;
+        stPrepNs = stLockCpu = stLockMax = stPostCpu = stMovedCpu = 0; stMoved = 0;
+    }
+    // [r9b] the CPU ns of the process's HWUI RenderThread (/proc/self/task/<tid>/schedstat, first field), -1 when not found
+    private long rtCpuNs() {
+        if (rtTid == 0) {
+            java.io.File[] ts = new java.io.File("/proc/self/task").listFiles();
+            if (ts != null) for (java.io.File t : ts) if ("RenderThread".equals(line(new java.io.File(t, "comm")))) { try { rtTid = Integer.parseInt(t.getName()); } catch (NumberFormatException e) { /* no */ } break; }
+            if (rtTid == 0) return -1;   // not there yet: looked up again next window
+        }
+        String l = line(new java.io.File("/proc/self/task/" + rtTid + "/schedstat"));
+        if (l == null) { rtTid = 0; return -1; }
+        try { return Long.parseLong(l.split(" ")[0]); } catch (NumberFormatException e) { return -1; }
+    }
+    private static String line(java.io.File f) {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) { String s = r.readLine(); return s == null ? null : s.trim(); }
+        catch (java.io.IOException e) { return null; }
     }
 }
