@@ -6,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,8 @@ static void *reader(void *arg) {
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    snprintf(g_root, sizeof g_root, "/tmp/etr_vkn_shlib_unit_%d", (int)getpid()); mkdir(g_root, 0755);
+    { const char *td = getenv("TMPDIR"); snprintf(g_root, sizeof g_root, "%s/etr_vkn_shlib_unit_%d", td && *td ? td : "/tmp", (int)getpid()); }   // [5.5f.6] TMPDIR (/dev/shm: nothing on C:)
+    mkdir(g_root, 0755);
     snprintf(g_dir, sizeof g_dir, "%s/shaders", g_root); mkdir(g_dir, 0755);
     const size_t l1 = make(0x1, 0, 64, 0); make(0x2, 4, 32, 1); make(0x3, 5, 32, 2); make(0x4, 4, 1000, 0);
     for (uint64_t k = 0x100; k < 0x100 + 40; k++) make(k, (uint32_t)(k % 5), 64, 0);
@@ -75,13 +77,54 @@ int main(void) {
       b = etr_vkn_shlib_bundle(0x1, &n); CHECK(b && !etr_vkn_shlib_parse(b, n, &s) && s.nwords == 80); free(b);   // dropped as the oldest: read again (the new file)
       make(0x300, 4, 20000, 0); b = etr_vkn_shlib_bundle(0x300, &n); CHECK(b && n > (64u << 10)); free(b);   // bigger than the cap: served, not kept
     }
+    // ---- [5.5f.6 / review 18] a temporary failure is not remembered: an unreadable bundle (EACCES - the storage's answer, not "no such
+    //      file") comes back once it is readable again (not before the retry pause: no read per call); a missing one stays missing
+    { size_t n = 0; char bp[400]; snprintf(bp, sizeof bp, "%s/%016llx.xgs", g_dir, 0x500ull); make(0x500, 4, 64, 0);
+      if (chmod(bp, 0) == 0 && access(bp, R_OK) != 0) {
+          uint8_t *b = etr_vkn_shlib_bundle(0x500, &n); CHECK(!b);
+          chmod(bp, 0644);
+          usleep(150000);   // (past the retry pause)
+          b = etr_vkn_shlib_bundle(0x500, &n); etr_shb s; CHECK(b && !etr_vkn_shlib_parse(b, n, &s) && s.nwords == 64); free(b);
+      } else printf("  (skip: chmod 0 does not make the file unreadable here)\n");
+      uint8_t *b = etr_vkn_shlib_bundle(0x501, &n); CHECK(!b && n == 0); make(0x501, 4, 64, 0); usleep(150000);
+      b = etr_vkn_shlib_bundle(0x501, &n); CHECK(!b && n == 0); }   // a confirmed "no such file": remembered (as before)
+    // injected ENOMEM / EIO: "temporary"; asked again before the pause: no read; after it: the bundle (the same process, the same key)
+    { make(0x502, 4, 64, 0); size_t n = 0; int why = -1; etr_shl_stats a, z;
+      etr_vkn_shlib_test_fail(1, ENOMEM); uint8_t *b = etr_vkn_shlib_bundle_why(0x502, &n, &why); CHECK(!b && n == 0 && why == ETR_SHL_TRANSIENT);
+      etr_vkn_shlib_stats(&a); b = etr_vkn_shlib_bundle_why(0x502, &n, &why); etr_vkn_shlib_stats(&z);
+      CHECK(!b && why == ETR_SHL_TRANSIENT && z.reads == a.reads && z.transient_wait == a.transient_wait + 1);
+      usleep(150000); b = etr_vkn_shlib_bundle_why(0x502, &n, &why); CHECK(b && why == ETR_SHL_OK); free(b);
+      make(0x503, 4, 64, 0); etr_vkn_shlib_test_fail(1, EIO); b = etr_vkn_shlib_bundle_why(0x503, &n, &why); CHECK(!b && why == ETR_SHL_TRANSIENT);
+      usleep(150000); b = etr_vkn_shlib_bundle_why(0x503, &n, &why); CHECK(b && why == ETR_SHL_OK); free(b);
+      b = etr_vkn_shlib_bundle_why(0x999, &n, &why); CHECK(!b && why == ETR_SHL_MISSING);
+      b = etr_vkn_shlib_bundle_why(0x2, &n, &why); CHECK(!b && n > 0 && why == ETR_SHL_REFUSED); }
+    // ---- [5.5f.10 / review 11] the header only: stage, bindings, inputs, SPIR-V size; at most 8.1 KB read, nothing kept
+    { etr_shh h; etr_shl_stats a, z;
+      make(0x600, 4, 30000, 0);   // 120 KB of SPIR-V
+      etr_vkn_shlib_stats(&a);
+      CHECK(etr_vkn_shlib_head(0x600, &h) == ETR_SHL_OK && h.stage == 4 && h.nbind == 2 && h.ninput == 1 && h.inputs[0] == 3 && h.c1_bytes == 16 && h.nwords == 30000 &&
+            h.len == 32 + 64 + 4 + 16 + 120000);
+      etr_vkn_shlib_stats(&z);
+      CHECK(z.heads == a.heads + 1 && z.head_bytes - a.head_bytes <= 32 + 256 * 32 + 64 && z.reads == a.reads && z.bytes == a.bytes);
+      size_t n = 0; uint8_t *b = etr_vkn_shlib_bundle(0x600, &n); etr_vkn_shlib_stats(&a);
+      CHECK(b && n == h.len && a.reads == z.reads + 1 && a.hits == z.hits); free(b);   // nothing kept by the header read: the build reads it
+      CHECK(etr_vkn_shlib_head(0x1, &h) == ETR_SHL_OK && h.stage == 0 && h.nwords == 80);   // 0x1 is kept: from memory
+      etr_vkn_shlib_stats(&z); CHECK(z.head_mem == a.head_mem + 1);
+      CHECK(etr_vkn_shlib_head(0x777, &h) == ETR_SHL_MISSING && etr_vkn_shlib_head(0x777, &h) == ETR_SHL_MISSING);
+      CHECK(etr_vkn_shlib_head(0x2, &h) == ETR_SHL_REFUSED && etr_vkn_shlib_head(0x3, &h) == ETR_SHL_REFUSED);   // a wrong version / extent
+      make(0x601, 1, 64, 2); CHECK(etr_vkn_shlib_head(0x601, &h) == ETR_SHL_REFUSED);   // the extent against the file's size
+      make(0x602, 0, 64, 0); etr_vkn_shlib_test_fail(1, EINTR); CHECK(etr_vkn_shlib_head(0x602, &h) == ETR_SHL_TRANSIENT);
+      CHECK(etr_vkn_shlib_head(0x602, &h) == ETR_SHL_TRANSIENT);   // (before the pause)
+      usleep(150000); CHECK(etr_vkn_shlib_head(0x602, &h) == ETR_SHL_OK && h.stage == 0 && h.nwords == 64);
+      CHECK(etr_vkn_shlib_head(0x4, &h) == ETR_SHL_OK && h.nwords == 21); }   // spv-override: the override's size
     // ---- 4 threads
     pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, reader, (void *)(intptr_t)i); for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
     etr_vkn_shlib_census();
     // ---- DM_VK_NATIVE=2: off whatever DM_VK_NATIVE_SHLIB says
     unsetenv("DM_VK_NATIVE_SHLIB"); g_mode = 2; etr_vkn_shlib_test_reset(-1, NULL, 64u << 10);
     CHECK(etr_vkn_shlib_on() == 0);
-    { size_t n = 0; uint8_t *b = etr_vkn_shlib_bundle(0x4, &n); etr_shb s; CHECK(b && !etr_vkn_shlib_parse(b, n, &s) && s.nwords == 1000); free(b); }
+    { size_t n = 0; uint8_t *b = etr_vkn_shlib_bundle(0x4, &n); etr_shb s; CHECK(b && !etr_vkn_shlib_parse(b, n, &s) && s.nwords == 1000); free(b);
+      etr_shh h; CHECK(etr_vkn_shlib_head(0x4, &h) == -1); }   // [5.5f.10] off: the caller reads the whole bundle as before
     char cmd[400]; snprintf(cmd, sizeof cmd, "rm -rf %s", g_root); if (system(cmd)) {}
     printf("etr_vkn_shlib_unit_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails != 0;

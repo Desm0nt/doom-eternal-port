@@ -17,7 +17,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;    // the decision
 static pthread_mutex_t g_own = PTHREAD_MUTEX_INITIALIZER;   // DM_GFX_PIPE_SERIAL: the creation lock
 static vkn_drv_cfg g_cfg; static atomic_int g_ready; static int g_applied_mode;
 static const vkn_drv_cfg k_none = {.resolved = 0, .family = VKN_FAM_OTHER, .ubo_dyn = 1};   // before the policy: nothing changes
-static _Atomic uint64_t c_masked, c_nofs, c_kept, c_unknown, c_bias, c_rebinds, c_locked, c_facts[3];
+static _Atomic uint64_t c_masked, c_nofs, c_kept, c_unknown, c_bias, c_rebinds, c_locked, c_facts[3], c_fskip;
 static atomic_int g_told_rebind;
 
 // one row of the 4.1 table: the environment wins, -1 = the old rule `rule` over the driverID / family in force; noted for the census
@@ -131,6 +131,11 @@ static uint8_t fget(uint64_t h) {
 }
 void vkn_drv_module_note(VkShaderModule m, const uint32_t *words, size_t n) {
     if (!m) return;
+    // [5.5f.10 / review 30] the facts serve DM_GFX_NOOUT_MASK alone: once the corrections are decided with it off (Adreno / Turnip, the
+    // phone's profile), no parse of the module's SPIR-V (5380 parses + a calloc of its id bound each at the start); still parsed before
+    // the decision (the class is not known yet) and with it on
+    const vkn_drv_cfg *c = vkn_drv();
+    if (c->resolved && !c->noout) { atomic_fetch_add_explicit(&c_fskip, 1, RLX); return; }
     const int r = etr_vkn_drv_spv_noout(words, n);
     const uint8_t v = r == 1 ? 1 : r == 0 ? 2 : 3;
     atomic_fetch_add_explicit(&c_facts[v - 1], 1, RLX);
@@ -160,22 +165,22 @@ void vkn_drv_stats_get(vkn_drv_stats *s) {
     if (!s) return;
     memset(s, 0, sizeof *s);
     s->noout_masked = atomic_load(&c_masked); s->noout_nofs = atomic_load(&c_nofs); s->noout_kept = atomic_load(&c_kept); s->noout_unknown = atomic_load(&c_unknown);
-    s->bias_x2 = atomic_load(&c_bias); s->rebinds = atomic_load(&c_rebinds); s->locked = atomic_load(&c_locked);
+    s->bias_x2 = atomic_load(&c_bias); s->rebinds = atomic_load(&c_rebinds); s->locked = atomic_load(&c_locked); s->facts_skipped = atomic_load(&c_fskip);
 }
 void vkn_drv_census(void) { etr_vkn_drv_census(); }
 void etr_vkn_drv_census(void) {
     if (!atomic_load_explicit(&g_ready, memory_order_acquire)) return;
     static uint64_t last; vkn_drv_stats s; vkn_drv_stats_get(&s);
-    const uint64_t sum = s.noout_masked + s.noout_nofs + s.noout_kept + s.noout_unknown + s.bias_x2 + s.rebinds + s.locked + atomic_load(&c_facts[0]) + atomic_load(&c_facts[1]);
+    const uint64_t sum = s.noout_masked + s.noout_nofs + s.noout_kept + s.noout_unknown + s.bias_x2 + s.rebinds + s.locked + atomic_load(&c_facts[0]) + atomic_load(&c_facts[1]) + s.facts_skipped;
     if (sum == last) return;
     last = sum;
     const vkn_drv_cfg *c = &g_cfg;
     LOG("[vkn] driver corrections: family %s driverID %u | noout %d: pipelines masked %llu (no fragment stage %llu), kept (writes colour) %llu, "
-        "no facts %llu; modules: fragment without colour %llu, with colour %llu, other %llu | serial %d: creations locked %llu | rebind %d: "
+        "no facts %llu; modules: fragment without colour %llu, with colour %llu, other %llu, not parsed (noout off) %llu | serial %d: creations locked %llu | rebind %d: "
         "clears %llu | bias x2 %d: bias sets %llu%s",
         vkn_policy_family_name(c->family), c->driver_id, c->noout, (unsigned long long)s.noout_masked, (unsigned long long)s.noout_nofs,
         (unsigned long long)s.noout_kept, (unsigned long long)s.noout_unknown, (unsigned long long)atomic_load(&c_facts[0]),
-        (unsigned long long)atomic_load(&c_facts[1]), (unsigned long long)atomic_load(&c_facts[2]), c->serial, (unsigned long long)s.locked,
+        (unsigned long long)atomic_load(&c_facts[1]), (unsigned long long)atomic_load(&c_facts[2]), (unsigned long long)s.facts_skipped, c->serial, (unsigned long long)s.locked,
         c->rebind, (unsigned long long)s.rebinds, c->bias_x2, (unsigned long long)s.bias_x2, g_applied_mode == VKN_NATIVE ? "" : " (not applied: DM_VK_NATIVE != 1)");
 }
 void vkn_drv_test_set(const vkn_drv_cfg *c) {
@@ -188,6 +193,6 @@ void etr_vkn_drv_test_reset(void) {
     vkn_drv_test_set(NULL);
     pthread_mutex_lock(&g_fmu); free(g_ft); g_ft = NULL; g_fcap = g_fn = 0; pthread_mutex_unlock(&g_fmu);
     atomic_store(&c_masked, 0); atomic_store(&c_nofs, 0); atomic_store(&c_kept, 0); atomic_store(&c_unknown, 0); atomic_store(&c_bias, 0);
-    atomic_store(&c_rebinds, 0); atomic_store(&c_locked, 0); for (int i = 0; i < 3; i++) atomic_store(&c_facts[i], 0);
+    atomic_store(&c_rebinds, 0); atomic_store(&c_locked, 0); for (int i = 0; i < 3; i++) atomic_store(&c_facts[i], 0); atomic_store(&c_fskip, 0);
     atomic_store(&g_told_rebind, 0);
 }

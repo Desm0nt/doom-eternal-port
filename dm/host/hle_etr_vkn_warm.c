@@ -441,15 +441,17 @@ static size_t cache_loader(void **data) {
 }
 static uint64_t compiles(void) { vkn_pso_stats s; vkn_pso_stats_get(&s); return s.builds + atomic_load(&a_cs); }
 static void pw_save(uint32_t upto);   // [Р6] (below the list's loader)
-static uint64_t g_saved_at = ~0ull, g_last_save_ns, g_change_ns, g_seen;
+// [5.5f.6 / review 17] g_saved_at = the builds count of the last SUCCESSFUL write (it was set before the data was even taken: after a
+// VK_INCOMPLETE / a failed write nothing was written again until a new build); a failure is tried again SAVE_RETRY_NS after it (g_fail_ns)
+static uint64_t g_saved_at = ~0ull, g_last_save_ns, g_change_ns, g_seen, g_fail_ns;
+#define SAVE_RETRY_NS 2000000000ull
 static void cache_save(int force) {   // the main worker (or the test door): under g_save_mu
     pthread_mutex_lock(&g_save_mu);
     const uint64_t c = compiles(), now = vkn_now_ns();
     if (c != g_seen) { g_seen = c; g_change_ns = now; }
-    const int due = force || (c != g_saved_at && (now - g_change_ns >= QUIET_NS || now - g_last_save_ns >= SAVE_EVERY_NS));
+    const int due = force || (c != g_saved_at && (now - g_change_ns >= QUIET_NS || now - g_last_save_ns >= SAVE_EVERY_NS) && (!g_fail_ns || now - g_fail_ns >= SAVE_RETRY_NS));
     const vkn_dev *d = vkn_device(); const VkPipelineCache pc = d ? vkn_pso_cache() : VK_NULL_HANDLE;
     if (!due || !g_files || !pc) { pthread_mutex_unlock(&g_save_mu); return; }
-    g_saved_at = c; g_last_save_ns = now;
     pthread_mutex_lock(&g_mu); const uint32_t pw_upto = g_npw_done; pthread_mutex_unlock(&g_mu);   // [Р6] (built before the data is taken: in it)
     size_t n = 0; uint8_t *data = NULL; int ok = 0;
     if (vkGetPipelineCacheData(d->dev, pc, &n, NULL) == VK_SUCCESS && n && (data = (uint8_t *)malloc(n))) {
@@ -459,8 +461,8 @@ static void cache_save(int force) {   // the main worker (or the test door): und
         }
     }
     free(data);
-    if (ok) { atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); pw_save(pw_upto); }
-    else { atomic_fetch_add(&a_save_fail, 1); if (g_reds++ < 4) vkn_logf(RED "warm (3.3): the pipeline cache could not be written to %s (%zu bytes)", g_dir, n); }
+    if (ok) { g_saved_at = c; g_last_save_ns = now; g_fail_ns = 0; atomic_fetch_add(&a_saves, 1); atomic_store(&a_cache_saved, n); pw_save(pw_upto); }
+    else { g_fail_ns = now ? now : 1; atomic_fetch_add(&a_save_fail, 1); if (g_reds++ < 4) vkn_logf(RED "warm (3.3): the pipeline cache could not be written to %s (%zu bytes)", g_dir, n); }
     pthread_mutex_unlock(&g_save_mu);
 }
 // The device's list and the seed (the main worker, once, with the device known)
@@ -895,13 +897,13 @@ void etr_vkn_warm_census(void) {
     if (g_seed_mode == 2) snprintf(seed, sizeof seed, "; seed verify (=2): in-frame builds the seed had %llu, its program with other state %llu, unknown program %llu",
                                    (unsigned long long)s.seed_had, (unsigned long long)s.seed_differ, (unsigned long long)s.seed_unknown);
     LOG("[vkn] warm (3.3): in frames: pipeline builds %llu (+%llu), %.1f ms, max %.1f ms, fast (<= 2 ms, driver cache) %llu, failed %llu; by the warm-up: built %llu (+%llu), %.1f ms, "
-        "there already %llu, failed %llu, waited for a frame's build %llu (%.1f ms), jobs taken by age %llu; graphics builds at once: peak %u; waits for a build in flight %llu; "
+        "there already %llu, failed %llu, waited for a frame's build %llu (%.1f ms), jobs taken by age %llu; graphics builds at once: peak %u; waits for a build in flight %llu; [5.5f.6] builds failed for a while %u (built again later), for good %u; "
         "compute builds with the cache %llu; programs ready %u (with records %u); list %u (of this device's file %u, "
         "new %u, seed %u, the device had %u, bad %u): replayed %u, waiting for the writer %u, refused %u%s%s%s; not listable: %s; cache file %s %.1f KB, saved %.1f KB (saves %llu, failed %llu); "
         "list file %.1f KB%s%s",
         (unsigned long long)s.frame_builds, (unsigned long long)(s.frame_builds - last_fb), s.frame_build_ns / 1e6, s.frame_build_max_ns / 1e6, (unsigned long long)s.frame_fast,
         (unsigned long long)s.frame_fail, (unsigned long long)s.warm_builds, (unsigned long long)(s.warm_builds - last_wb), s.warm_build_ns / 1e6, (unsigned long long)s.warm_had,
-        (unsigned long long)s.warm_fail, (unsigned long long)s.yields, s.yield_ns / 1e6, (unsigned long long)s.jobs_old, s.inflight_peak, (unsigned long long)ps.waits, (unsigned long long)s.compute_builds, s.progs, s.progs_matched, s.listed, s.loaded, s.appended,
+        (unsigned long long)s.warm_fail, (unsigned long long)s.yields, s.yield_ns / 1e6, (unsigned long long)s.jobs_old, s.inflight_peak, (unsigned long long)ps.waits, ps.retries, ps.failed, (unsigned long long)s.compute_builds, s.progs, s.progs_matched, s.listed, s.loaded, s.appended,
         s.seed_loaded, s.seed_known, s.bad, s.replayed, s.deferred, s.refused[0] + s.refused[1] + s.refused[2] + s.refused[3] + s.refused[4] + s.refused[5], q ? " (" : "", rf, q ? ")" : "",
         o ? nl : "none", k_cs[s.cache_state >= 0 && s.cache_state < 4 ? s.cache_state : 0], s.cache_loaded / 1024.0, s.cache_saved / 1024.0, (unsigned long long)s.saves,
         (unsigned long long)s.save_fail, s.list_bytes / 1024.0, s.jobs_lost ? "; JOBS LOST" : "", seed);

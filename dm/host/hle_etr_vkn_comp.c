@@ -101,11 +101,13 @@ typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slo
 typedef struct { uint32_t magic, version, stage, binding_count, input_count, c1_bytes, spirv_bytes, reserved; } xhdr;   // xbg_shader_header
 enum { NB = 64, SUPPORT_BYTES = 1392 };
 enum { ST_QUEUED, ST_READY, ST_FAILED, ST_NOTCS, ST_PARKED };   // [2.13] ST_PARKED: built before the bindless heaps, built again at its first dispatch after
-enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_NOHEAP, W_N };
+enum { W_NONE, W_MISSING, W_BADHDR, W_SOURCE, W_COUNT, W_POOLS, W_SPV, W_MODULE, W_LAYOUT, W_PIPE, W_NODEV, W_NOHEAP, W_TRANSIENT, W_N };   // [5.5f.6] W_TRANSIENT: the bundle could not be read now (parked, read again)
 static const char *const k_why[W_N] = {"-", "no bundle", "bad bundle", "unsupported binding source", "binding array", "bindless pools absent / too small",
-                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device", "bindless heaps not made yet (parked)"};
+                                       "SPIR-V", "module refused", "set / pipeline layout refused", "pipeline refused", "no device", "bindless heaps not made yet (parked)",
+                                       "bundle not readable now (parked, read again)"};
 typedef struct etr_comp {
     uint64_t key; _Atomic int state; uint8_t why, pools, nb, ndyn_u, ndyn_s, fitted; uint32_t bad_source;   // [2.13] fitted: a pool array got the heap's length
+    _Atomic uint64_t retry_ns; uint8_t tries;   // [5.5f.6] parked after a temporary read failure: built again at a dispatch after retry_ns (0 = parked for the heaps)
     xbind b[NB]; VkDescriptorType vt[NB]; uint8_t dyn[NB];
     uint8_t ifmt[NB];   // [С4/1 fast28] the SPIR-V ImageFormat a storage image binding declares (0 Unknown)
     VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
@@ -426,9 +428,13 @@ static int build(etr_comp *e, uint8_t *bytes, size_t len) {
 }
 static void work(etr_comp *e) {
     const uint64_t t0 = vkn_now_ns();
-    int st = ST_FAILED; size_t blen = 0;
-    uint8_t *bb = etr_vkn_shlib_bundle(e->key, &blen);   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
-    if (!bb && !blen) fail(e, W_MISSING);
+    int st = ST_FAILED; size_t blen = 0; int bwhy = ETR_SHL_MISSING;
+    uint8_t *bb = etr_vkn_shlib_bundle_why(e->key, &blen, &bwhy);   // [3.2] the shader library (hle_etr_vkn_shlib.c; off: the file as before)
+    if (!bb && bwhy == ETR_SHL_TRANSIENT) {   // [5.5f.6 / review 18] EIO / ENOMEM / EINTR ...: parked, read again at a dispatch 0.2 s later (doubling up to 12.8 s); was failed for the run
+        fail(e, W_TRANSIENT); st = ST_PARKED;
+        atomic_store_explicit(&e->retry_ns, vkn_now_ns() + (200000000ull << (e->tries < 6 ? e->tries++ : 6)), RLX);
+    }
+    else if (!bb && !blen) fail(e, W_MISSING);
     else {
         xhdr h; memset(&h, 0, sizeof h);
         if (bb && blen >= sizeof h) memcpy(&h, bb, sizeof h);
@@ -440,6 +446,7 @@ static void work(etr_comp *e) {
             if (b && !build(e, b, (size_t)len)) st = ST_READY;
             else if (!b) fail(e, W_BADHDR);
             else if (e->why == W_NOHEAP) {   // [2.13] what build filled goes, the next build starts from nothing
+                atomic_store_explicit(&e->retry_ns, 0, RLX);   // [5.5f.6] (parked for the heaps)
                 if (e->c1.cpu) vkn_block_free(&e->c1);
                 memset(&e->c1, 0, sizeof e->c1); e->c1_bytes = 0; e->nb = 0; e->pools = e->ndyn_u = e->ndyn_s = e->fitted = 0; memset(e->dyn, 0, sizeof e->dyn);
                 st = ST_PARKED; atomic_fetch_add_explicit(&c_parked, 1, RLX);
@@ -481,7 +488,8 @@ static int wait_ready(const etr_comp *cc) {
     etr_comp *c = (etr_comp *)(uintptr_t)cc;
     int s = atomic_load_explicit(&c->state, memory_order_acquire);
     if (s == ST_PARKED && g_mode == VKN_NATIVE) {   // [2.13] the heaps came after its build: queued again (one caller wins)
-        if (!heaps_exist()) return ST_QUEUED;
+        const uint64_t ra = atomic_load_explicit(&c->retry_ns, RLX);   // [5.5f.6] a temporary read failure: not before its time
+        if (ra ? vkn_now_ns() < ra : !heaps_exist()) return ST_QUEUED;
         int want = ST_PARKED;
         if (atomic_compare_exchange_strong_explicit(&c->state, &want, ST_QUEUED, memory_order_acq_rel, memory_order_acquire)) {
             pthread_mutex_lock(&g_mu);
@@ -1177,17 +1185,17 @@ void etr_vkn_comp_census(void) {
     const uint64_t k = atomic_load(&c_progs) + atomic_load(&c_ready) * 3 + atomic_load(&c_disp) * 5 + atomic_load(&c_verify) * 7;
     if (k == last) return;
     last = k;
-    uint64_t fl = 0; for (int i = 1; i < W_N; i++) if (i != W_NOHEAP) fl += atomic_load(&c_failed[i]);   // [2.13] (parked programs are not failed)
+    uint64_t fl = 0; for (int i = 1; i < W_N; i++) if (i != W_NOHEAP && i != W_TRANSIENT) fl += atomic_load(&c_failed[i]);   // [2.13] (parked programs are not failed)
     LOG("[vkn] comp programs: one-stage programs %llu, bundles queued %llu (lost %llu): compute ready %llu, not compute %llu, failed %llu (missing %llu, bad %llu, source %llu, "
         "pools %llu, SPIR-V %llu, module %llu, layout %llu, pipeline %llu, no device %llu); [2.13] pool arrays fitted to the heap %llu in %llu programs (DM_VK_NATIVE_POOLFIT=%d), "
-        "parked before the heaps %llu (built again %llu); pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
+        "parked before the heaps %llu (built again %llu), [5.5f.6] parked after a temporary read failure %llu; pool arrays moved %llu, warp rewrites %llu; build %.0f ms; waits at a dispatch %llu (%.1f ms); "
         "program map full %llu; subgroup %u, dynamic limits %u / %u; [ubo 29.11] buffer limits per stage %u / %u, bundles over them %llu; [1.3] modules dropped after their pipelines %llu",
         (unsigned long long)atomic_load(&c_progs), (unsigned long long)atomic_load(&c_queued), (unsigned long long)atomic_load(&c_qlost), (unsigned long long)atomic_load(&c_ready),
         (unsigned long long)atomic_load(&c_notcs), (unsigned long long)fl, (unsigned long long)atomic_load(&c_failed[W_MISSING]), (unsigned long long)atomic_load(&c_failed[W_BADHDR]),
         (unsigned long long)atomic_load(&c_failed[W_SOURCE]) + atomic_load(&c_failed[W_COUNT]), (unsigned long long)atomic_load(&c_failed[W_POOLS]), (unsigned long long)atomic_load(&c_failed[W_SPV]),
         (unsigned long long)atomic_load(&c_failed[W_MODULE]), (unsigned long long)atomic_load(&c_failed[W_LAYOUT]), (unsigned long long)atomic_load(&c_failed[W_PIPE]),
         (unsigned long long)atomic_load(&c_failed[W_NODEV]), (unsigned long long)atomic_load(&c_fit), (unsigned long long)atomic_load(&c_fit_progs), g_poolfit,
-        (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
+        (unsigned long long)atomic_load(&c_parked), (unsigned long long)atomic_load(&c_unparked), (unsigned long long)atomic_load(&c_failed[W_TRANSIENT]), (unsigned long long)atomic_load(&c_pool_moved), (unsigned long long)atomic_load(&c_spv_rw), atomic_load(&c_built_ns) / 1e6,
         (unsigned long long)atomic_load(&c_wait), atomic_load(&c_wait_ns) / 1e6, (unsigned long long)atomic_load(&c_pm_full), g_subgroup, g_dyn_ubo, g_dyn_ssbo,
         g_ps_ubo, g_ps_ssbo, (unsigned long long)atomic_load(&c_lim_over), (unsigned long long)atomic_load(&c_mod_drop));
     {   // [pic29 26.11] the old path's compute chain on our modules: lone-lane > 0 expected on a 64 / 128-lane subgroup (fast29: 0 = raw warp idioms)

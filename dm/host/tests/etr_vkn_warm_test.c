@@ -313,6 +313,24 @@ static void run_as1(void) {
     CHECK_EQ(t.frame_builds, s.frame_builds);
     end_launch("as1");
 }
+// [5.5f.6 / review 17] a failed write of the pipeline cache is written again without a new build (the temporary file cannot be made: a
+// directory in its place); a written file survives a later failed write
+static void run_savefail(void) {
+    char blk[400]; snprintf(blk, sizeof blk, "%s/etr-vkn-pipeline-cache.bin.tmp", g_wdir); CHECK(mkdir(blk, 0755) == 0);
+    setup(NULL); etr_vkn_warm_drain();
+    frames(); etr_vkn_warm_drain();
+    etr_vkn_warm_save();   // (forced: fails)
+    etr_vkn_warm_stats s = W(); CHECK(s.save_fail >= 1); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), -1);
+    CHECK(rmdir(blk) == 0);   // the storage writable again; no build from here on
+    for (int i = 0; i < 120 && fsize("etr-vkn-pipeline-cache.bin") < 0; i++) usleep(100000);   // (the worker: after its retry pause / the quiet spell)
+    const long want = 32 + 8 * (long)mk_pc_misses;
+    CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), want);
+    s = W(); CHECK(s.saves >= 1);
+    CHECK(mkdir(blk, 0755) == 0); etr_vkn_warm_save(); CHECK(rmdir(blk) == 0);   // a failed write later: the written file stays whole
+    CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), want);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21]; char first[4096], v1[4096];
@@ -370,6 +388,7 @@ int main(void) {
       CHECK(run(run_pxoff, "run_pxoff", out, sizeof out) == 0); HAS("DM_VK_NATIVE_WARM_PROGS=0 (off)");
       wipe(); CHECK(run(run_as1, "run_as1", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("DM_VK_NATIVE_ASYNC_PIPE=1");
       { const char *q = strstr(out, "PX as1 next"); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); } }
+    wipe(); CHECK(run(run_savefail, "run_savefail", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("the pipeline cache could not be written");   // [5.5f.6]
     printf("first launch pipelines %s\n", first);
     wipe(); rmdir(g_wdir);
     if (g_fails) { printf("etr_vkn_warm_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "vkn_mock_vk.h"
 #include "../vkn.h"
 #include "../vkn_pso.h"
@@ -316,6 +317,46 @@ static void test_threads(void) {
            (unsigned long long)st.lookups, (unsigned long long)st.hits, (unsigned long long)st.waits);
 }
 
+// [5.5f.6 / review 27] a build that failed for a temporary reason (out of memory) is built again after a pause (not at every lookup,
+// one builder); a build that failed for good (the driver refused the stages) stays failed
+static VkPipeline g_rp_seen[TH];
+static vkn_pso_key g_rk;
+static void *retry_worker(void *arg) { const vkn_pso_src s = src_vf(); g_rp_seen[(intptr_t)arg] = vkn_pso_get(&g_rk, &s, NULL, NULL); return NULL; }
+static void test_retry(void) {
+    vkn_pso_reset();
+    vkn_pso_key k = key_of(vkn_pso_key_word(0x4000, 1, 3), 1); k.prog = 0x5f6;
+    const vkn_pso_src s = src_vf();
+    const int f0 = mk_pipe_fail_calls; int built = 0;
+    mk_fail_pipe = 1;
+    CHECK(vkn_pso_get(&k, &s, &built, NULL) == VK_NULL_HANDLE && built == 1);   // out of host memory once
+    CHECK(vkn_pso_get(&k, &s, &built, NULL) == VK_NULL_HANDLE && built == 0);   // within the pause: not built again
+    CHECK_EQ(mk_pipe_fail_calls, f0 + 1);
+    usleep(150000);
+    const VkPipeline p = vkn_pso_get(&k, &s, &built, NULL);
+    CHECK(p != VK_NULL_HANDLE && built == 1);                                     // the same key, the same process: built
+    CHECK(vkn_pso_get(&k, &s, &built, NULL) == p && built == 0);
+    vkn_pso_stats st; vkn_pso_stats_get(&st);
+    CHECK_EQ(st.pipelines, 1); CHECK_EQ(st.failed, 0); CHECK_EQ(st.retries, 1);
+    // for good: the stages refused - still failed after the pause, no second create
+    vkn_pso_key kb = k; kb.prog = 0xbad5; vkn_pso_src sb = s; sb.mod[0] = MK_BAD_MODULE;
+    CHECK(vkn_pso_get(&kb, &sb, &built, NULL) == VK_NULL_HANDLE && built == 1);
+    usleep(150000);
+    CHECK(vkn_pso_get(&kb, &sb, &built, NULL) == VK_NULL_HANDLE && built == 0);
+    CHECK_EQ(mk_pipe_fail_calls, f0 + 2);
+    // 8 threads ask for a key whose retry is due: one build, every thread gets the same pipeline (or waits for it)
+    g_rk = k; g_rk.prog = 0x5f7; mk_fail_pipe = 1;
+    CHECK(vkn_pso_get(&g_rk, &s, &built, NULL) == VK_NULL_HANDLE && built == 1);
+    usleep(150000);
+    const uint64_t c0 = mk_created[MK_PIPE];
+    pthread_t th[TH];
+    for (int t = 0; t < TH; t++) pthread_create(&th[t], NULL, retry_worker, (void *)(intptr_t)t);
+    for (int t = 0; t < TH; t++) pthread_join(th[t], NULL);
+    CHECK_EQ(mk_created[MK_PIPE] - c0, 1);
+    for (int t = 0; t < TH; t++) CHECK(g_rp_seen[t] == vkn_pso_get(&g_rk, NULL, NULL, NULL) || g_rp_seen[t] == VK_NULL_HANDLE);
+    int got = 0; for (int t = 0; t < TH; t++) got += g_rp_seen[t] != VK_NULL_HANDLE; CHECK(got >= 1);
+    CHECK(vkn_pso_get(&g_rk, NULL, NULL, NULL) != VK_NULL_HANDLE);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_ALONGSIDE);
@@ -336,6 +377,7 @@ int main(void) {
     test_table();
     test_warm();   // [3.3 26.11]
     test_threads();
+    test_retry();   // [5.5f.6]
     CHECK_EQ(mk_errors, 0);
     if (g_fails) { printf("vkn_pso_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("vkn_pso_test: %d checks passed\n", g_checks);
