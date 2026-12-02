@@ -205,8 +205,8 @@ int etr_vkn_sort_take_mx(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, cons
         if (nx) l->x = nx;
         if (nh) { memset(nh + l->xcap, 0, l->cap - l->xcap); l->hx = nh; l->xcap = l->cap; }
     }
-    if (l->hx && l->n < l->xcap) { l->hx[l->n] = x != NULL; if (x) l->x[l->n] = *x; }
-    l->p[l->n] = *p; l->p[l->n].seq = l->n; l->n++;
+    if (l->hx && l->n < l->xcap) { l->hx[l->n] = x != NULL; if (x) etr_vkn_mx_copy(&l->x[l->n], x, p->ndyn); }   // [5.0г] (the used parts)
+    etr_vkn_pkt_copy(&l->p[l->n], p); l->p[l->n].seq = l->n; l->n++;
     SADD(S_TAKEN, 1);
     return 1;
 }

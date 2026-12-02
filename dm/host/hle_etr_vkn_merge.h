@@ -46,7 +46,9 @@
 // which dynamic offset differed) and the draws never offered (under a condition / other visibility work / program not merged / ...).
 #ifndef DM_HLE_ETR_VKN_MERGE_H
 #define DM_HLE_ETR_VKN_MERGE_H
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 #include "hle_etr_vkn_sort.h"
 #include "hle_etr_vkn_mrg_spv.h"
@@ -107,29 +109,49 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
                              const etr_vkn_mplan_in *in, etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs);
 
 // what the merge needs of a draw beyond its packet (the draw path fills it)
+// [5.0г 2.12] Layout: the head (every scalar, the per-stream / per-texture / census arrays: ~0.25 KB) up to `rows`, then the five per-dynamic-
+// offset arrays (rows .. addr: entries 0..ndyn-1 hold the draw's, the rest are NOT kept - stale), then the tail (any field added after addr).
+// The draw path clears the head, entries 0..ndyn-1 and the tail (etr_vkn_mx_clear), never the whole ~1.2 KB; a held copy is the same parts
+// (etr_vkn_mx_copy). Readers index the dynamic arrays below the packet's ndyn only (the merge, REC1, the census).
 typedef struct etr_vkn_mx {
     const etr_vkn_mprog *mp;            // the program's facts (NULL / !ok: never merged)
     VkPipeline mpipe;                   // the merged pipeline (VK_NULL_HANDLE: not built yet)
     VkDescriptorSet wset;               // the window set (VK_NULL_HANDLE: none)
-    uint32_t used;                      // the streams the pipeline reads (bit s)
-    uint32_t stride[ETR_SORT_NVB];      // their strides
-    uint16_t rows[ETR_SORT_NDYN];       // a dynamic uniform block's range in rows (the draw's own descriptor)
-    uint16_t win[ETR_SORT_NDYN];        // its range in the window set, in rows (= rows: not windowed)
-    uint32_t stamp;                     // the "в" writer's stamp
-    uint8_t inst, gs;                   // an instance-rate stream; a geometry / tessellation stage
-    uint64_t sh[4];                     // [3.6б-2] the census: a hash of the draw's descriptors of each kind (ETR_MRG_SC_*; what made two sets differ)
-    uint32_t th[ETR_MRG_TEXN];          // [3.6б-2] the handles of the program's bindless textures (mp->tb order)
-    uint8_t tbad;                       // [3.6б-2] a bindless texture the heaps do not hold as the draw binds it (view, layout, sampler): alone
-    uint32_t cw;                        // [3.6б-2] the condition word (0 = none; (pred slot + 1) | inverted << 31)
     VkDescriptorSet cset;               // [3.6б-2] the predicate set (mp->cond_word >= 0), bound at the program's set + 1 with cpl
     VkPipelineLayout cpl;
+    uint32_t used;                      // the streams the pipeline reads (bit s)
+    uint32_t stamp;                     // the "в" writer's stamp
+    uint32_t cw;                        // [3.6б-2] the condition word (0 = none; (pred slot + 1) | inverted << 31)
+    uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
+    uint8_t inst, gs;                   // an instance-rate stream; a geometry / tessellation stage
+    uint8_t tbad;                       // [3.6б-2] a bindless texture the heaps do not hold as the draw binds it (view, layout, sampler): alone
     uint8_t shno;                       // [mrg3 27.11] sh not made for this draw (the census hashes 64 draws of every 512): no finer "set" reason
     uint8_t fold;                       // [2.2 27.11] the visibility counter carries cw (instanceCount; hle_etr_vkn_vis.h): a program without a condition word may join
-    uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
+    uint32_t stride[ETR_SORT_NVB];      // their strides
+    uint64_t sh[4];                     // [3.6б-2] the census: a hash of the draw's descriptors of each kind (ETR_MRG_SC_*; what made two sets differ)
+    uint32_t th[ETR_MRG_TEXN];          // [3.6б-2] the handles of the program's bindless textures (mp->tb order)
+    uint16_t rows[ETR_SORT_NDYN];       // a dynamic uniform block's range in rows (the draw's own descriptor)
+    uint16_t win[ETR_SORT_NDYN];        // its range in the window set, in rows (= rows: not windowed)
     uint32_t po[ETR_SORT_NDYN], pr[ETR_SORT_NDYN];   // [5.15б 30.11] REC1's window rule: a windowed block's pool start / end as buffer offsets (the base's bounds)
     uint64_t addr[ETR_SORT_NDYN];       // [5.15в 30.11] mp->bda: a delta block's device address (its buffer's + its offset; 0 = none: never merged)
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
+// [5.0г 2.12] the parts of an etr_vkn_mx that hold the draw (the layout note above): nd = its dynamic offsets (the packet's ndyn)
+#define ETR_MX_TAIL_ (offsetof(etr_vkn_mx, addr) + sizeof(((etr_vkn_mx *)0)->addr))
+static inline void etr_vkn_mx_clear(etr_vkn_mx *x, uint32_t nd) {
+    if (nd > ETR_SORT_NDYN) nd = ETR_SORT_NDYN;
+    memset(x, 0, offsetof(etr_vkn_mx, rows));
+    memset(x->rows, 0, sizeof *x->rows * nd); memset(x->win, 0, sizeof *x->win * nd); memset(x->po, 0, sizeof *x->po * nd); memset(x->pr, 0, sizeof *x->pr * nd);
+    memset(x->addr, 0, sizeof *x->addr * nd);
+    if (sizeof *x > ETR_MX_TAIL_) memset((char *)x + ETR_MX_TAIL_, 0, sizeof *x - ETR_MX_TAIL_);
+}
+static inline void etr_vkn_mx_copy(etr_vkn_mx *d, const etr_vkn_mx *s, uint32_t nd) {
+    if (nd > ETR_SORT_NDYN) nd = ETR_SORT_NDYN;
+    memcpy(d, s, offsetof(etr_vkn_mx, rows));
+    memcpy(d->rows, s->rows, sizeof *s->rows * nd); memcpy(d->win, s->win, sizeof *s->win * nd); memcpy(d->po, s->po, sizeof *s->po * nd); memcpy(d->pr, s->pr, sizeof *s->pr * nd);
+    memcpy(d->addr, s->addr, sizeof *s->addr * nd);
+    if (sizeof *s > ETR_MX_TAIL_) memcpy((char *)d + ETR_MX_TAIL_, (const char *)s + ETR_MX_TAIL_, sizeof *s - ETR_MX_TAIL_);
+}
 
 // ---- the draw path (hle_etr_vkn_draw.c) ----
 int etr_vkn_merge_mode(void);                  // DM_VK_NATIVE_MERGE in effect (0 = off / no device support)

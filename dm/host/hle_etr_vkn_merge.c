@@ -294,8 +294,11 @@ uint64_t etr_vkn_merge_stat(const char *n) {
 }
 
 // ---------------------------------------------------------------- the runs
-typedef struct { etr_vkn_pkt p; etr_vkn_mx x; int32_t vo; const etr_vkn_hzd *hz; } mdraw;   // [5.4г] hz: a phase-2 draw (its box; NULL = none)
-typedef struct { VkCommandBuffer cb; mdraw *d; uint32_t n, cap; } __attribute__((aligned(64))) mrun;   // [mrg3] (a line of its own: r->n moves every draw)
+// [5.0г 2.12] a run's draw by reference: p / x point into the held list that hands the series over (hle_etr_vkn_pre2.c: alive until the
+// series is recorded) or into the run's own store (st: etr_vkn_merge_take's copies - the draw path's packet is gone after the take)
+typedef struct { const etr_vkn_pkt *p; const etr_vkn_mx *x; int32_t vo; const etr_vkn_hzd *hz; } mdraw;   // [5.4г] hz: a phase-2 draw (its box; NULL = none)
+typedef struct { etr_vkn_pkt p; etr_vkn_mx x; } mcopy;
+typedef struct { VkCommandBuffer cb; mdraw *d; mcopy *st; uint32_t n, cap; } __attribute__((aligned(64))) mrun;   // [mrg3] (a line of its own: r->n moves every draw)
 static mrun g_r[CTX_N];
 int etr_vkn_merge_held(int ctx) { return ctx >= 0 && ctx < CTX_N ? (int)g_r[ctx].n : 0; }
 static void one_by_one(int ctx, mrun *r, uint32_t n) {
@@ -303,13 +306,13 @@ static void one_by_one(int ctx, mrun *r, uint32_t n) {
         // [2.2 27.11] a draw under a "в" condition the counter carries: from one of its records ({count, 1, 0, 0, 0}: the index buffer at the
         // draw's offset), else as before (drawn: never hidden by mistake)
         const mdraw *m = &r->d[k]; VkBuffer rb; VkDeviceSize ro; uint32_t *w, fi;
-        if (m->x.cw && m->x.fold && etr_vkn_draw_emit_rec && etr_vkn_vis_fold_take && !etr_vkn_vis_fold_take(ctx, 1, &rb, &ro, &w, &fi)) {
-            w[0] = m->p.count; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0;   // (the draw path writes the command again with its vertexOffset)
-            etr_vkn_vis_fold_cond(ctx, fi, m->x.cw, 0);
-            if (m->x.tag && etr_vkn_vis_fold_tag) etr_vkn_vis_fold_tag(ctx, fi, m->x.tag);   // [5.4 30.11]
-            etr_vkn_draw_emit_rec(ctx, r->cb, &m->p, k == 0, rb, ro, w); fold_note(MRG_F_BACK, 1);
-        } else if (!m->p.set) CADD(ctx, S_NOSET, 1);   // [5.4в 1.12] a held pre-pass draw without its full program set (its run could not be drawn)
-        else if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, &m->p, k == 0, 0);
+        if (m->x->cw && m->x->fold && etr_vkn_draw_emit_rec && etr_vkn_vis_fold_take && !etr_vkn_vis_fold_take(ctx, 1, &rb, &ro, &w, &fi)) {
+            w[0] = m->p->count; w[1] = 1; w[2] = 0; w[3] = 0; w[4] = 0;   // (the draw path writes the command again with its vertexOffset)
+            etr_vkn_vis_fold_cond(ctx, fi, m->x->cw, 0);
+            if (m->x->tag && etr_vkn_vis_fold_tag) etr_vkn_vis_fold_tag(ctx, fi, m->x->tag);   // [5.4 30.11]
+            etr_vkn_draw_emit_rec(ctx, r->cb, m->p, k == 0, rb, ro, w); fold_note(MRG_F_BACK, 1);
+        } else if (!m->p->set) CADD(ctx, S_NOSET, 1);   // [5.4в 1.12] a held pre-pass draw without its full program set (its run could not be drawn)
+        else if (etr_vkn_draw_emit) etr_vkn_draw_emit(ctx, r->cb, m->p, k == 0, 0);
     }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
 }
@@ -318,19 +321,19 @@ void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) __attribut
 static int flush_run(int ctx, mrun *r, int verify, int fate) {   // 1 = verify found a record that differs
     const uint32_t n = r->n; if (!n) return 0;
     r->n = 0;
-    if (fate && etr_vkn_draw_mfate) etr_vkn_draw_mfate(ctx, r->d[0].x.mp, n);   // [mrg3 27.11] lone programs
+    if (fate && etr_vkn_draw_mfate) etr_vkn_draw_mfate(ctx, r->d[0].x->mp, n);   // [mrg3 27.11] lone programs
     // [5.4в 1.12] a draw without its full program set (PRE2_MIN: the set is not made for held draws, 5.15б) goes as a run of one (the window set)
     // [5.4г 1.12] a phase-2 single goes as a run too (its command is the box test's: the boundary's region)
     const int hz = r->d[0].hz != NULL && !verify;
-    if (n == 1 && (r->d[0].p.set || verify) && !hz) { one_by_one(ctx, r, 1); CADD(ctx, S_SINGLE, 1); return 0; }
-    const etr_vkn_mprog *mp = r->d[0].x.mp; const uint32_t rw = 4u * mp->nvec;
+    if (n == 1 && (r->d[0].p->set || verify) && !hz) { one_by_one(ctx, r, 1); CADD(ctx, S_SINGLE, 1); return 0; }
+    const etr_vkn_mprog *mp = r->d[0].x->mp; const uint32_t rw = 4u * mp->nvec;
     if (n == 1) CADD(ctx, S_SINGLE, 1); else { CADD(ctx, S_RUNS, 1); CADD(ctx, S_RUN_DRAWS, n); }
     if (n > atomic_load_explicit(&g_c[ctx].s[S_LONGEST], RLX)) atomic_store_explicit(&g_c[ctx].s[S_LONGEST], n, RLX);
     if (verify) {   // verify: the records and commands made and decoded back, the draws recorded one by one
         uint32_t rec[4 * ETR_MRG_VECS], cmd[5]; int bad = 0;
         for (uint32_t j = 0; j < n; j++) {
-            etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, r->d[j].vo, j, rec, cmd);
-            if (etr_vkn_merge_check(&r->d[0].p, &r->d[0].x, &r->d[j].p, &r->d[j].x, rec, cmd, j)) bad = 1;
+            etr_vkn_merge_record(r->d[0].p, r->d[j].p, r->d[j].x, r->d[j].vo, j, rec, cmd);
+            if (etr_vkn_merge_check(r->d[0].p, r->d[0].x, r->d[j].p, r->d[j].x, rec, cmd, j)) bad = 1;
         }
         CADD(ctx, S_CHECKS, 1); if (bad) { CADD(ctx, S_CHECK_BAD, 1); }
         one_by_one(ctx, r, n);
@@ -339,7 +342,7 @@ static int flush_run(int ctx, mrun *r, int verify, int fate) {   // 1 = verify f
     VkBuffer cbuf = VK_NULL_HANDLE, rbuf = VK_NULL_HANDLE; VkDeviceSize coff = 0, roff = 0; void *cc = NULL, *rc = NULL;
     // [2.2 27.11] a run with "в" conditions: its commands in records of the visibility counter (instanceCount from pred at the recording's
     // begin; mode 1: the records' condition word 0 - the merged VS no longer reads pred; 2 verify: it stays), else in the ring as before
-    uint32_t ncw = 0, fi = 0; for (uint32_t j = 0; j < n; j++) ncw += r->d[j].x.cw != 0;
+    uint32_t ncw = 0, fi = 0; for (uint32_t j = 0; j < n; j++) ncw += r->d[j].x->cw != 0;
     const int fm = ncw && etr_vkn_vis_fold_mode && etr_vkn_vis_fold_take ? etr_vkn_vis_fold_mode(ctx) : 0;
     uint32_t *fw = NULL; int folded = 0;
     if (fm && etr_vkn_draw_emit_run && !etr_vkn_vis_fold_take(ctx, n, &cbuf, &coff, &fw, &fi)) { folded = 1; cc = fw; }
@@ -355,20 +358,20 @@ static int flush_run(int ctx, mrun *r, int verify, int fate) {   // 1 = verify f
     int32_t kmin = 0, kmax = 0, v0 = 0; int fold = 0;
     if (etr_vkn_draw_run_v0 && etr_vkn_draw_emit_run2) {
         for (uint32_t j = 0; j < n; j++) { if (r->d[j].vo < kmin) kmin = r->d[j].vo; if (r->d[j].vo > kmax) kmax = r->d[j].vo; }
-        fold = !etr_vkn_draw_run_v0(ctx, &r->d[0].p, kmin, kmax, &v0);
+        fold = !etr_vkn_draw_run_v0(ctx, r->d[0].p, kmin, kmax, &v0);
     }
     for (uint32_t j = 0; j < n; j++) {
         uint32_t *rj = rec + (size_t)j * rw;
-        etr_vkn_merge_record(&r->d[0].p, &r->d[j].p, &r->d[j].x, (int32_t)((int64_t)r->d[j].vo + v0), j, rj, cmd + 5 * (size_t)j);
-        if (folded && r->d[j].x.cw) {   // [2.2 27.11]
-            etr_vkn_vis_fold_cond(ctx, fi + j, r->d[j].x.cw, 0); fold_note(MRG_F_RUNREC, 1);
-            if (r->d[j].x.tag && etr_vkn_vis_fold_tag) etr_vkn_vis_fold_tag(ctx, fi + j, r->d[j].x.tag);   // [5.4 30.11]
+        etr_vkn_merge_record(r->d[0].p, r->d[j].p, r->d[j].x, (int32_t)((int64_t)r->d[j].vo + v0), j, rj, cmd + 5 * (size_t)j);
+        if (folded && r->d[j].x->cw) {   // [2.2 27.11]
+            etr_vkn_vis_fold_cond(ctx, fi + j, r->d[j].x->cw, 0); fold_note(MRG_F_RUNREC, 1);
+            if (r->d[j].x->tag && etr_vkn_vis_fold_tag) etr_vkn_vis_fold_tag(ctx, fi + j, r->d[j].x->tag);   // [5.4 30.11]
             if (fm == 1 && mp->cond_word >= 0) rj[mp->cond_word] = 0;
         }
-        if (hzon && etr_vkn_hiz_cmd_box) etr_vkn_hiz_cmd_box(ctx, hfirst + j, &r->d[j].p, r->d[j].hz);   // [5.4г]
+        if (hzon && etr_vkn_hiz_cmd_box) etr_vkn_hiz_cmd_box(ctx, hfirst + j, r->d[j].p, r->d[j].hz);   // [5.4г]
     }
-    const int er = etr_vkn_draw_emit_run2 ? etr_vkn_draw_emit_run2(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff, kmin, kmax, fold ? v0 : -1)
-                                          : etr_vkn_draw_emit_run(ctx, r->cb, &r->d[0].p, &r->d[0].x, n, cbuf, coff, rbuf, roff);
+    const int er = etr_vkn_draw_emit_run2 ? etr_vkn_draw_emit_run2(ctx, r->cb, r->d[0].p, r->d[0].x, n, cbuf, coff, rbuf, roff, kmin, kmax, fold ? v0 : -1)
+                                          : etr_vkn_draw_emit_run(ctx, r->cb, r->d[0].p, r->d[0].x, n, cbuf, coff, rbuf, roff);
     if (er) { CADD(ctx, S_EMITFAIL, 1); one_by_one(ctx, r, n); return 0; }
     if (etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ctx);
     return 0;
@@ -384,14 +387,14 @@ void etr_vkn_merge_series(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const 
 void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, int verify, etr_vkn_series_st *st,
                            const etr_vkn_hzd *const *hz) {
     if (ctx < 0 || ctx >= CTX_N || !cb || !n) return;
-    mrun *r = &g_sr[ctx];
+    mrun *r = &g_sr[ctx];   // [5.0г 2.12] the draws by reference (p / x live in the caller's held list until this returns): no copies
     if (!r->cap) { mdraw *d = malloc(sizeof *d * 256); if (!d) return; r->d = d; r->cap = 256; }
     r->n = 0; r->cb = cb;
     const uint32_t mx = r->cap < (uint32_t)g_max ? r->cap : (uint32_t)g_max;
     for (uint32_t k = 0; k < n; k++) {
         int32_t vo = 0; int why = 0;
         if (r->n) {
-            why = r->n >= mx ? ETR_MRG_R_FULL : etr_vkn_merge_pair(&r->d[0].p, &r->d[0].x, p[k], x[k], &vo);
+            why = r->n >= mx ? ETR_MRG_R_FULL : etr_vkn_merge_pair(r->d[0].p, r->d[0].x, p[k], x[k], &vo);
             if (why) {
                 if (st) { if (r->n >= 2) { st->runs++; st->run_draws += r->n; } else st->single++; if (why > 0 && why < ETR_MRG_R_N) st->why[why]++; }
                 if (st && verify && r->n >= 2) st->checks++;
@@ -401,12 +404,16 @@ void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const
         }
         if (!r->n && etr_vkn_merge_alone(p[k], x[k])) {   // (cannot be in any run: drawn alone, as the draw path would)
             if (st) { st->single++; st->alone++; }
-            r->d[0].p = *p[k]; r->d[0].x = *x[k]; r->d[0].vo = 0; r->d[0].hz = NULL; r->n = 1; flush_run(ctx, r, verify, 0); r->cb = cb;
+            r->d[0].p = p[k]; r->d[0].x = x[k]; r->d[0].vo = 0; r->d[0].hz = NULL; r->n = 1; flush_run(ctx, r, verify, 0); r->cb = cb;
             continue;
         }
-        mdraw *m = &r->d[r->n++]; m->p = *p[k]; m->x = *x[k]; m->vo = r->n == 1 ? 0 : vo; m->hz = hz ? hz[k] : NULL;
+        mdraw *m = &r->d[r->n++]; m->p = p[k]; m->x = x[k]; m->vo = r->n == 1 ? 0 : vo; m->hz = hz ? hz[k] : NULL;
     }
     if (r->n) { if (st) { if (r->n >= 2) { st->runs++; st->run_draws += r->n; if (verify) st->checks++; } else st->single++; } if (flush_run(ctx, r, verify, 0) && st) st->bad++; }
+}
+static void take_one(mrun *r, uint32_t k, const etr_vkn_pkt *p, const etr_vkn_mx *x, int32_t vo) {   // [5.0г] the run's own copy (the used parts)
+    mcopy *c = &r->st[k]; etr_vkn_pkt_copy(&c->p, p); etr_vkn_mx_copy(&c->x, x, p->ndyn);
+    r->d[k].p = &c->p; r->d[k].x = &c->x; r->d[k].vo = vo; r->d[k].hz = NULL;
 }
 int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     if (!etr_vkn_merge_mode() || ctx < 0 || ctx >= CTX_N || !cb || !p || !x) return 0;
@@ -416,19 +423,19 @@ int etr_vkn_merge_take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const 
     const int why = etr_vkn_merge_alone(p, x);
     if (why) { cinc(&g_c[ctx].why[why], 1); return 0; }
     if (r->n) {
-        int32_t vo = 0; int sub = 0; int w2 = etr_vkn_merge_pair2(&r->d[0].p, &r->d[0].x, p, x, &vo, &sub);
+        int32_t vo = 0; int sub = 0; int w2 = etr_vkn_merge_pair2(r->d[0].p, r->d[0].x, p, x, &vo, &sub);
         if (!w2 && r->n >= (uint32_t)g_max) w2 = ETR_MRG_R_FULL;
-        if (!w2) { mdraw *m = &r->d[r->n++]; m->p = *p; m->x = *x; m->vo = vo; m->hz = NULL; CADD(ctx, S_TAKEN, 1); return 1; }
+        if (!w2) { take_one(r, r->n, p, x, vo); r->n++; CADD(ctx, S_TAKEN, 1); return 1; }
         cinc(&g_c[ctx].why[w2], 1);
         if (sub > 0 && sub < ETR_MRG_S_N) cinc(&g_c[ctx].sub[sub], 1);
         flush_run(ctx, r, g_req == 2, 1);
     }
     if (!r->cap) {
         const uint32_t cap = (uint32_t)g_max;
-        mdraw *d = malloc(sizeof *d * cap); if (!d) return 0;
-        r->d = d; r->cap = cap;
+        mdraw *d = malloc(sizeof *d * cap); mcopy *st = d ? malloc(sizeof *st * cap) : NULL; if (!st) { free(d); return 0; }
+        r->d = d; r->st = st; r->cap = cap;
     }
-    r->cb = cb; r->d[0].p = *p; r->d[0].x = *x; r->d[0].vo = 0; r->d[0].hz = NULL; r->n = 1;
+    r->cb = cb; take_one(r, 0, p, x, 0); r->n = 1;
     CADD(ctx, S_TAKEN, 1);
     return 1;
 }
@@ -551,7 +558,7 @@ void etr_vkn_merge_test_reset(int mode, int max_run) {
     }
     for (int k = 0; k < S_N; k++) atomic_store(&g_s[k], 0);
     g_req = mode; g_max = max_run > 1 ? max_run : 256; g_inst = 1; g_sync = 1; g_tex = 1; g_cond = 1; atomic_store(&g_dev, mode ? 1 : 0); atomic_store(&g_max_locs, 32);
-    for (int c = 0; c < CTX_N; c++) if (g_r[c].cap < (uint32_t)g_max) { free(g_r[c].d); g_r[c].d = NULL; g_r[c].cap = 0; }
+    for (int c = 0; c < CTX_N; c++) if (g_r[c].cap < (uint32_t)g_max) { free(g_r[c].d); free(g_r[c].st); g_r[c].d = NULL; g_r[c].st = NULL; g_r[c].cap = 0; }
     memset(g_rq, 0, sizeof g_rq); g_nrq = 0;
 }
 #endif

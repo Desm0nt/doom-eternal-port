@@ -166,7 +166,10 @@ static _Atomic int g_po_off[3];                          // a loop kind found or
 static _Atomic uint32_t g_po_clean[3];                   // checked calls of a kind without a bad draw (grouped once PO probation passed)
 static uint32_t g_po_probe = 30;                         // DM_VK_NATIVE_PREORDER_PROBE: clean calls of a kind before it is grouped
 static _Atomic uint64_t c_po[ETR_PO_N];
-int etr_vkn_lpre_po_on(void) { LPTLS; return t_po; }
+// [5.0г 2.12] (Fable review 14) threads inside a checked call: every draw asks etr_vkn_lpre_po_on, the shading's too - with none inside, the
+// answer needs no TLS access (a thread inside one counted itself first, so its own answer is still its t_po)
+static _Atomic int g_po_live;
+int etr_vkn_lpre_po_on(void) { if (!atomic_load_explicit(&g_po_live, RLX)) return 0; LPTLS; return t_po; }
 void etr_vkn_lpre_po_class(int cls) {
     LPTLS;   // [5.15е]
     if (!t_po) return;
@@ -261,6 +264,7 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
     const int probe = group && atomic_load_explicit(&g_po_clean[w], RLX) < g_po_probe;
     if (probe) group = 0;   // (after the slot check: probation counts calls that would be grouped)
     if (many) atomic_fetch_add_explicit(&c_po[ETR_PO_MANY], 1, RLX);
+    atomic_fetch_add_explicit(&g_po_live, 1, RLX);   // [5.0г]
     t_po = 1; t_po_n = 0; t_po_bad = 0; t_po_cls = -1;
     if (!group) run_plain(o, w, ctx, arg, s, e);
     else {
@@ -303,6 +307,7 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
         if (nc) atomic_fetch_add_explicit(&c_st[ETR_LP_CNT], nc, RLX);
     }
     t_po = 0;
+    atomic_fetch_sub_explicit(&g_po_live, 1, RLX);   // [5.0г]
     atomic_fetch_add_explicit(&c_po[ETR_PO_CALLS], 1, RLX);
     atomic_fetch_add_explicit(&c_po[ETR_PO_CH_ENG], nch, RLX);
     atomic_fetch_add_explicit(&c_po[ETR_PO_CH_GRP], ng ? ng - 1 : 0, RLX);

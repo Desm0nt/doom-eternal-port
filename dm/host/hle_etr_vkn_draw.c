@@ -2590,10 +2590,11 @@ static VkDescriptorSet r1_full_set(dctx *c, int i, const gprog *g) {
     if (etr_vkn_rec1_note) etr_vkn_rec1_note(i, ETR_R1_S_ENSURE, 1);
     return s;
 }
+// [5.0г 2.12] nd: the draw's dynamic offsets (its packet's ndyn): only the head and their entries are cleared (etr_vkn_mx_clear), not ~1.2 KB
 static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *pk, const etr_vkn_state_bind *bnd, const vkn_rp_info *pi, VkDescriptorSet set,
-                    int wv, const etr_vkn_vis_writer *w, uint32_t si) {
+                    int wv, const etr_vkn_vis_writer *w, uint32_t si, uint32_t nd) {
     DTLS;   // [5.15е]
-    memset(x, 0, sizeof *x);
+    etr_vkn_mx_clear(x, nd);
     x->mp = &g->mrg;
     const vkn_pso_vtx *v = vkn_pso_vtx_get(pk->vtx);
     for (uint32_t a = 0; v && a < v->nattr && a < VKN_PSO_LOCS; a++) if (v->a[a].fmt && v->a[a].stream < v->nstream && v->a[a].stream < ETR_SORT_NVB) x->used |= 1u << v->a[a].stream;
@@ -2696,7 +2697,9 @@ void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) {   // hle
 // through its merged pipeline with its record: 1 = recorded (the visibility entry made before the command: the caller does the rest of
 // the bookkeeping), 2 = the visibility entry skipped it (counted, nothing else to do), 0 = the old path draws it (the reason counted). =2: the record made against the shadow anchor / chunk and decoded back
 // against what p binds, 0 (the old path draws).
-static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) { c->r1a = *p; c->r1ax = *x; c->r1_ok = 1; c->r1_cb = cb; c->r1_rid = c->rid; }
+static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {   // ([5.0г] the used parts: etr_vkn_pkt_copy / etr_vkn_mx_copy)
+    etr_vkn_pkt_copy(&c->r1a, p); etr_vkn_mx_copy(&c->r1ax, x, p->ndyn); c->r1_ok = 1; c->r1_cb = cb; c->r1_rid = c->rid;
+}
 static _Atomic uint32_t g_r1_told;
 // [5.15б 30.11] a binding as the window set holds it (hle_etr_vkn_rec1.h "the window"): its kind, buffer, offset, range (a windowed block:
 // its window), image; the census compares an anchor's with a draw whose window set differs
@@ -2752,7 +2755,7 @@ static int r1_based(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, const 
     DTLS;   // [5.15е]
     if (!c->r1_bk_init) { const int b = etr_vkn_rec1_back ? etr_vkn_rec1_back() : -1; c->r1_back = b >= 0 ? (uint32_t)b : 8192; c->r1_bk_init = 1; c->r1_nb = c->r1_na = 0; }
     const etr_vkn_mprog *mp = x->mp; int below = 0;
-    *an = *p;
+    etr_vkn_pkt_copy(an, p);   // [5.0г]
     for (uint32_t q = 0; q < p->ndyn && q < ETR_SORT_NDYN; q++) {
         if (mp->bda && mp->dword[q] >= 0) { an->dyn[q] = 0; continue; }   // [5.15в] (the window set's zero block)
         if (mp->dword[q] < 0 || !x->pr[q]) continue;
@@ -3591,7 +3594,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->pc_st & 1) pc_bytes(c, st, 0, q->pc + ETR_PC16_VS_OFF); else memset(q->pc + ETR_PC16_VS_OFF, 0, 16);
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
             }
-            mx_fill(&p2mx, c, g, pk, &bnd, pi, set, 0, &w, si);
+            mx_fill(&p2mx, c, g, pk, &bnd, pi, set, 0, &w, si, q->ndyn);
             p2mx.cw = p2cw; p2mx.fold = 1; p2mx.tag = p2tag;
             if (etr_vkn_merge_alone(q, &p2mx)) etr_vkn_pre2_note(i, ETR_PRE2_K_ALONE);
             else taken = etr_vkn_pre2_take(i, cb, q, &p2mx);
@@ -3676,7 +3679,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (mcls != ETR_SORT_C_MIN && mcls != ETR_SORT_C_MAX) { mcls = ETR_SORT_C_KEEP; if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i); }   // [5.16] (nothing held: the open series stays open)
 #define r1x (D->r1x)
                 /* [5.15е] -> t_D */
-                t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si); t_mx_r1 = 0;
+                t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
                 int t1 = 0;
                 if (mcls != ETR_SORT_C_KEEP) {
@@ -3701,14 +3704,14 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             else if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
 #define smx (D->smx)
                 /* [5.15е] -> t_D */
-                if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
+                if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
                 else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
             }
             else if (mm) {
                 etr_vkn_sort_flush_held(i);
 #define mx (D->mx)
                 /* [5.15е] -> t_D */
-                mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si);
+                mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn);
                 mx.cw = cw; mx.fold = (uint8_t)(cplain && fold1);   // [2.2 27.11]
                 mx.tag = cplain && fold1 ? p2tag : 0;   // [5.4 30.11] (the merge's run tags its records too)
                 taken = etr_vkn_merge_take(i, cb, q, &mx);
