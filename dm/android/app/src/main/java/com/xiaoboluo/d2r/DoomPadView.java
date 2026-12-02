@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.SystemClock;
 import android.view.KeyEvent;
@@ -214,8 +215,9 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
     boolean floatingDefault() { return floatDefault; }
 
     // ---- the controls of a preset
+    private int ctlsGen;   // [r9] counts rebuilds of ctls (the partial redraw starts over with new controls)
     private void build(int layout) {
-        ctls.clear(); builtFor = layout;
+        ctls.clear(); builtFor = layout; ctlsGen++;
         if (layout < 0) {   // DOOM 2016's pad
             int B = K_BUTTON;
             // right cluster: diamond X top, A right, B bottom, Y left
@@ -799,23 +801,80 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         int w = getWidth(), ht = getHeight();
         if (w <= 0 || ht <= 0) return PadSurface.NOT_READY;
         if (builtFor != wantLayout()) { post(() -> { synchronized (lock) { ensureBuilt(); } redraw(); }); return PadSurface.NOT_READY; }   // the controls are built on the UI thread
+        long s = globalSig();
+        s = s * 31 + fpsSig();
+        for (Ctl k : ctls) s = s * 31 + ctlSig(k);
+        return s == PadSurface.NOT_READY ? s + 1 : s;
+    }
+    // [r9] the signature split for the partial redraw (PadSurface.Damage): everything that moves or restyles all controls / one control / the legacy counter
+    private long globalSig() {
         long s = 17;
-        s = s * 31 + w; s = s * 31 + ht; s = s * 31 + builtFor; s = s * 31 + ctls.size();
+        s = s * 31 + getWidth(); s = s * 31 + getHeight(); s = s * 31 + builtFor; s = s * 31 + ctls.size(); s = s * 31 + ctlsGen;
         s = s * 31 + ((edit ? 1 : 0) | (controllerMode ? 2 : 0) | (shown ? 4 : 0) | (showFps ? 8 : 0) | (split ? 16 : 0) | gearMode << 5);
         s = s * 31 + Float.floatToIntBits(opacity); s = s * 31 + Float.floatToIntBits(sizeK); s = s * 31 + gearAlpha;
         s = s * 31 + skinPack.hashCode(); s = s * 31 + preset.hashCode();
         s = s * 31 + (edSel == null ? -1 : ctls.indexOf(edSel)); s = s * 31 + edBtnDown;
-        if (showFps && legacyFps && !edit) for (float f : fstats) s = s * 31 + Float.floatToIntBits(f);
         s = s * 31 + (legacyFps ? 1 : 0);
-        for (Ctl k : ctls) {
-            s = s * 31 + (k.pointer >= 0 ? 1 : 0); s = s * 31 + k.dirBits;
-            s = s * 31 + Float.floatToIntBits(k.kx); s = s * 31 + Float.floatToIntBits(k.ky);
-            s = s * 31 + Float.floatToIntBits(k.bx); s = s * 31 + Float.floatToIntBits(k.by);
-            s = s * 31 + Float.floatToIntBits(k.px); s = s * 31 + Float.floatToIntBits(k.py); s = s * 31 + Float.floatToIntBits(k.ps);
-            s = s * 31 + (k.hidden ? 1 : 0); s = s * 31 + (k.custom == null ? 0 : k.custom.hashCode());
-        }
-        return s == PadSurface.NOT_READY ? s + 1 : s;
+        return s;
     }
+    private long fpsSig() {
+        long s = 3;
+        if (showFps && legacyFps && !edit) { for (float f : fstats) s = s * 31 + Float.floatToIntBits(f); s = s * 31 + Float.floatToIntBits(safeLeft + 7 * cornerR + 13 * cornerCx + 17 * cornerCy); }
+        return s;
+    }
+    private static long ctlSig(Ctl k) {
+        long s = 7;
+        s = s * 31 + (k.pointer >= 0 ? 1 : 0); s = s * 31 + k.dirBits;
+        s = s * 31 + Float.floatToIntBits(k.kx); s = s * 31 + Float.floatToIntBits(k.ky);
+        s = s * 31 + Float.floatToIntBits(k.bx); s = s * 31 + Float.floatToIntBits(k.by);
+        s = s * 31 + Float.floatToIntBits(k.px); s = s * 31 + Float.floatToIntBits(k.py); s = s * 31 + Float.floatToIntBits(k.ps);
+        s = s * 31 + (k.hidden ? 1 : 0); s = s * 31 + (k.custom == null ? 0 : k.custom.hashCode());
+        return s;
+    }
+    // [r9] The box drawCtl paints control k in now (out = l, t, r, b; empty when it is not drawn): the classic shapes (a stick with its knob where it
+    // is, 1.42 R at most) joined with every sprite of the skin for it, plus the outline's width and a pixel of anti-aliasing / filtering.
+    private final float[] cb = new float[4];
+    private void ctlBounds(Ctl k, float[] out) {
+        out[0] = out[1] = Float.MAX_VALUE; out[2] = out[3] = -Float.MAX_VALUE;
+        if (!(edit || visible(k))) { out[0] = out[1] = out[2] = out[3] = 0; return; }
+        float[] b = k.kind == K_STICK && !edit ? stickBox(k) : box(k);
+        float x = b[0], y = b[1], hw = b[2], hh = b[3];
+        float bw = b[2];
+        if (!k.win && (k.name.equals("l") || k.name.equals("r") || k.name.equals("zl") || k.name.equals("zr") || k.kind == K_MENU)) bw = b[2] * 1.6f;
+        if (k.kind == K_STICK) {
+            float R = b[2], kr = R * 0.42f;
+            out[0] = Math.min(x - R, x + k.kx - kr); out[1] = Math.min(y - R, y + k.ky - kr); out[2] = Math.max(x + R, x + k.kx + kr); out[3] = Math.max(y + R, y + k.ky + kr);
+        } else { out[0] = x - hw; out[1] = y - hh; out[2] = x + hw; out[3] = y + hh; }
+        if (k.custom == null) {
+            float R = b[2];
+            skin.bounds(k.name, b[0], b[1], bw, b[3], k.kind == K_STICK ? k.kx / R : 0, k.kind == K_STICK ? k.ky / R : 0, getHeight(), out);
+        }
+        float m = 3 * dp + 2;
+        out[0] -= m; out[1] -= m; out[2] += m; out[3] += m;
+    }
+    private float fpsBottom() { return 22 * dp + 2; }   // the legacy counter (drawFps): its band at the top, 15 dp text + 5 dp
+    // [r9] PadSurface.Painter partial redraw: Damage items = the controls, then the legacy counter
+    @Override public boolean damage(Rect out) {
+        if (edit) return false;
+        skin.select(skinPack, PadSkin.layoutFor(getWidth(), getHeight()));
+        PadSurface.Damage d = damage;
+        d.begin(globalSig(), ctls.size() + 1);
+        for (int i = 0; i < ctls.size(); i++) { Ctl k = ctls.get(i); ctlBounds(k, cb); d.item(i, ctlSig(k), cb[0], cb[1], cb[2], cb[3]); }
+        d.item(ctls.size(), fpsSig(), 0, 0, getWidth(), fpsBottom());
+        if (!d.done()) return false;
+        out.set((int) Math.floor(d.u[0]), (int) Math.floor(d.u[1]), (int) Math.ceil(d.u[2]), (int) Math.ceil(d.u[3]));
+        if (!out.isEmpty() && !out.intersect(0, 0, getWidth(), getHeight())) out.setEmpty();
+        return true;
+    }
+    @Override public boolean painted(Rect clip, boolean full) {
+        PadSurface.Damage d = damage;
+        if (edit) { d.reset(); return true; }   // the editor draws whole frames; the first frame after it is whole too
+        d.start(globalSig(), ctls.size() + 1, full, clip.left, clip.top, clip.right, clip.bottom);
+        for (int i = 0; i < ctls.size(); i++) { Ctl k = ctls.get(i); ctlBounds(k, cb); d.put(i, ctlSig(k), cb[0], cb[1], cb[2], cb[3]); }
+        d.put(ctls.size(), fpsSig(), 0, 0, getWidth(), fpsBottom());
+        return d.end();
+    }
+    private final PadSurface.Damage damage = new PadSurface.Damage();
     @Override public void paint(Canvas c) { drawPad(c); }
     private void drawPad(Canvas c) {
         if (!edit) drawFps(c);

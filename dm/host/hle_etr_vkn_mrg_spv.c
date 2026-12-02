@@ -5,7 +5,8 @@
 
 static const char *const k_why[ETR_MRG_W_N] = {"-", "malformed", "SPIR-V 1.4+", "entry point", "types", "other use of a block / chain",
                                               "access chain shape", "chain used other than by a float load", "row not a 32-bit integer", "plan",
-                                              "no gl_Position output (condition)", "a texture used other than by a load in its block"};
+                                              "no gl_Position output (condition)", "a texture used other than by a load in its block",
+                                              "a vertex input the pulling cannot take"};   // [5.15д]
 const char *etr_vkn_mrg_why(int why) { return why >= 0 && why < ETR_MRG_W_N ? k_why[why] : "?"; }
 
 // 1 = `id` appears in an id operand of the instruction at p (literals of the opcodes listed are skipped; anything else: every word is an
@@ -116,6 +117,9 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     if (p->vid && (p->stage != 0 || p->vid_vec < p->in_first || p->vid_vec >= p->in_first + p->in_n || p->vid_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);
     if (p->cond && (p->stage != 0 || p->cond_vec < p->in_first || p->cond_vec >= p->in_first + p->in_n || p->cond_comp > 3)) return refuse(res, ETR_MRG_W_PLAN);   // [3.6б-2]
     if (p->ntex > ETR_MRG_BLKS || (p->ntex && (!p->tex_cap || !p->samp_cap))) return refuse(res, ETR_MRG_W_PLAN);
+    if (p->pull && (p->stage != 0 || p->pull_n > ETR_MRG_PULL_SLOTS || p->pull_comp > 3 ||
+                    (p->pull_n && (4u * p->pull_vec + p->pull_comp < 4u * p->in_first || 4u * p->pull_vec + p->pull_comp + p->pull_n + 1u > 4u * (p->in_first + p->in_n)))))
+        return refuse(res, ETR_MRG_W_PLAN);   // [5.15д] (the slots' words inside the record)
     for (uint32_t k = 0; k < p->ntex; k++) if (p->tex[k].vec < p->in_first || p->tex[k].vec >= p->in_first + p->in_n || p->tex[k].comp > 3) return refuse(res, ETR_MRG_W_PLAN);
     uint32_t *w = *wp; const size_t n = *np; const uint32_t bound = w[3];
     if (w[1] > 0x10300) return refuse(res, ETR_MRG_W_VERSION);   // (1.4+: the entry point lists every global it uses)
@@ -127,8 +131,13 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     // [3.6б-2] pointer types (storage class + 1, pointee), sampled-image types (their image), texture variables / loads (1 + plan index), the
     // block each texture load is in
     uint32_t *ptsc = calloc(bound, 4), *ptpe = calloc(bound, 4), *siimg = calloc(bound, 4), *ldblk = calloc(bound, 4); uint8_t *vartex = calloc(bound, 1), *ldtex = calloc(bound, 1);
+    // [5.15д] the Location of each id, a Component decoration, the pulled inputs (1 + their index) and the chains into them
+    uint32_t *vloc = malloc(bound * 4); uint8_t *vcmp = calloc(bound, 1), *pullv = calloc(bound, 1), *pullc = calloc(bound, 1);
     int rc = 0;
-    if (!istype || !ck || !varblk || !dset || !dbind || !typeof_ || !cx || !crow || !cbool || !cval || !iscon || !ptsc || !ptpe || !siimg || !ldblk || !vartex || !ldtex) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    if (!istype || !ck || !varblk || !dset || !dbind || !typeof_ || !cx || !crow || !cbool || !cval || !iscon || !ptsc || !ptpe || !siimg || !ldblk || !vartex || !ldtex ||
+        !vloc || !vcmp || !pullv || !pullc) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    memset(vloc, 0xff, bound * 4);
+    uint32_t glsl = 0, tv2f = 0; int spec_clash = 0;   // [5.15д] the GLSL.std.450 import, vec2 of floats, a SpecId of ours taken
     uint32_t tv4 = 0, tsamp = 0, posvar = 0, posT = 0, posm = 0, posblk = 0, p_out_v4 = 0;
     uint32_t tuv2 = 0, blkst[ETR_MRG_BLKS]; memset(blkst, 0, sizeof blkst);   // [5.15в] BDA: uvec2, each block's struct type
     int has_psb_cap = 0, has_psb_ext = 0; size_t caps_end = 0;               // [5.15в] (the first instruction after the capabilities)
@@ -150,6 +159,7 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             if (op == 21 && wc == 4 && w[i + 2] == 32 && w[i + 3] == 0) tu = w[i + 1];
             if (op == 23 && wc == 4 && tu && w[i + 2] == tu && w[i + 3] == 4) tuv4 = w[i + 1];
             if (op == 23 && wc == 4 && tu && w[i + 2] == tu && w[i + 3] == 2 && !tuv2) tuv2 = w[i + 1];   // [5.15в]
+            if (op == 23 && wc == 4 && tf && w[i + 2] == tf && w[i + 3] == 2 && !tv2f) tv2f = w[i + 1];   // [5.15д]
             if (op == 20 && wc == 2) tbool = w[i + 1];
             if (op == 23 && wc == 4 && tf && w[i + 2] == tf && w[i + 3] == 4) tv4 = w[i + 1];   // [3.6б-2]
             if (op == 26 && wc == 2 && !tsamp) tsamp = w[i + 1];
@@ -159,7 +169,16 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         }
         if (op == 71 && wc == 4 && w[i + 2] == 11 && w[i + 3] == 0) posvar = w[i + 1];   // [3.6б-2] BuiltIn Position (a variable)
         if (op == 72 && wc == 5 && w[i + 3] == 11 && w[i + 4] == 0) { posT = w[i + 1]; posm = w[i + 2]; }   // (a block member)
-        if (op == 71 && wc >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34) dset[w[i + 1]] = w[i + 3]; if (w[i + 2] == 33) dbind[w[i + 1]] = w[i + 3]; if (w[i + 2] == 11 && w[i + 3] == 42) vvi = w[i + 1]; continue; }
+        if (op == 71 && wc >= 4 && w[i + 1] < bound) {
+            if (w[i + 2] == 34) dset[w[i + 1]] = w[i + 3];
+            if (w[i + 2] == 33) dbind[w[i + 1]] = w[i + 3];
+            if (w[i + 2] == 11 && w[i + 3] == 42) vvi = w[i + 1];
+            if (w[i + 2] == 30) vloc[w[i + 1]] = w[i + 3];   // [5.15д]
+            if (w[i + 2] == 31) vcmp[w[i + 1]] = 1;
+            if (w[i + 2] == 1 && p->pull && w[i + 3] >= p->pull_spec && w[i + 3] < p->pull_spec + 16u * ETR_MRG_PULL_PER) spec_clash = 1;
+            continue;
+        }
+        if (op == 11 && wc >= 6 && !memcmp(w + i + 2, "GLSL.std.450", 12) && !glsl) glsl = w[i + 1];   // [5.15д]
         if (op == 5 || op == 6 || is_anno(op) || op == 15 || op == 16) continue;
         if (wc >= 3 && w[i + 1] < bound && istype[w[i + 1]] && w[i + 2] < bound) typeof_[w[i + 2]] = w[i + 1];
         if (op == 43 && wc == 4 && w[i + 2] < bound) { iscon[w[i + 2]] = 1; cval[w[i + 2]] = w[i + 3]; }
@@ -190,6 +209,20 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             blkst[k] = w[i + 1] < bound ? ptpe[w[i + 1]] : 0;   // [5.15в] (the Block struct the variable points to)
             if (p->bda && !blkst[k]) { rc = refuse(res, ETR_MRG_W_TYPE); goto out; }
         }
+    }
+    // [5.15д] the vertex inputs to pull (every Input with a Location: a vec4 of floats each, the translator's), the VertexIndex input's type
+    uint32_t pvar[16], pvloc[16], npull = 0, vit = 0;
+    for (size_t i = 5; i < fn_at; i += w[i] >> 16) {
+        if ((w[i] & 0xffff) != 59 || (w[i] >> 16) < 4 || w[i + 2] >= bound || w[i + 1] >= bound) continue;
+        const uint32_t v = w[i + 2];
+        if (v == vvi) vit = ptpe[w[i + 1]];
+        if (!p->pull || w[i + 3] != 1 || vloc[v] == 0xffffffffu) continue;
+        if (!tv4 || ptpe[w[i + 1]] != tv4 || vcmp[v] || vloc[v] >= 16 || npull >= 16 || spec_clash) { rc = refuse(res, ETR_MRG_W_PULL); goto out; }
+        pullv[v] = (uint8_t)(npull + 1); pvar[npull] = v; pvloc[npull] = vloc[v]; npull++; res->pull_locs |= (uint16_t)(1u << vloc[v]);
+    }
+    if (npull && vvi) {   // (the VertexIndex input: a 32-bit integer)
+        int ok = 0; for (size_t j = 5; j < fn_at && !ok; j += w[j] >> 16) if ((w[j] & 0xffff) == 21 && w[j + 1] == vit && w[j + 2] == 32) ok = 1;
+        if (!ok) { rc = refuse(res, ETR_MRG_W_PULL); goto out; }
     }
     // 2. the uses: the push-constant block only through 2-index chains, a planned block only through 3-index chains; chains only loaded as float
     uint32_t curblk = 0;
@@ -243,18 +276,40 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         if (op == 59 || op == 5 || op == 6 || is_anno(op) || op == 15) continue;
         for (uint32_t k = 1; k < wc; k++) { const uint32_t x = w[i + k]; if (x < bound && (varblk[x] || vartex[x] || (vpc && x == vpc)) && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_USE); goto out; } }
     }
-    if (!res->pc_loads && !res->blk_loads && !p->fwd_n && !res->vid_loads && !res->tex_loads && !p->cond) { rc = 0; goto out; }   // nothing of the plan here
+    uint32_t pin[8], npin = 0;   // [5.15д] the Input pointer types of the chains into the pulled inputs (each gets a Private twin)
+    if (npull) {
+        for (size_t i = fn_at; i < n; i += w[i] >> 16) {
+            const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+            if ((op == 65 || op == 66) && wc >= 4 && w[i + 3] < bound && (pullv[w[i + 3]] || pullc[w[i + 3]])) {
+                const uint32_t rt = w[i + 1];
+                if (rt >= bound || w[i + 2] >= bound || ptsc[rt] != 2) { rc = refuse(res, ETR_MRG_W_PULL); goto out; }   // (an Input pointer)
+                for (uint32_t k = 4; k < wc; k++) if (w[i + k] < bound && (pullv[w[i + k]] || pullc[w[i + k]])) { rc = refuse(res, ETR_MRG_W_PULL); goto out; }
+                uint32_t j = 0; while (j < npin && pin[j] != rt) j++;
+                if (j == npin) { if (npin == 8) { rc = refuse(res, ETR_MRG_W_PULL); goto out; } pin[npin++] = rt; }
+                pullc[w[i + 2]] = 1; res->pull_chains++;
+                continue;
+            }
+            if (op == 61 && wc >= 4 && w[i + 3] < bound && (pullv[w[i + 3]] || pullc[w[i + 3]])) continue;   // (a load)
+            for (uint32_t k = 1; k < wc; k++) { const uint32_t x = w[i + k]; if (x < bound && (pullv[x] || pullc[x]) && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_PULL); goto out; } }
+        }
+        for (size_t i = 5; i < fn_at; i += w[i] >> 16) {   // (globals: its declaration, names, decorations, the entry point only)
+            const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+            if (op == 59 || op == 5 || op == 6 || is_anno(op) || op == 15) continue;
+            for (uint32_t k = 1; k < wc; k++) { const uint32_t x = w[i + k]; if (x < bound && pullv[x] && mentions(w + i, x)) { rc = refuse(res, ETR_MRG_W_PULL); goto out; } }
+        }
+    }
+    if (!res->pc_loads && !res->blk_loads && !p->fwd_n && !res->vid_loads && !res->tex_loads && !p->cond && !npull) { rc = 0; goto out; }   // nothing of the plan here
     if ((res->pc_loads && (p->pc_vec < p->in_first || p->pc_vec >= p->in_first + p->in_n))) { rc = refuse(res, ETR_MRG_W_PLAN); goto out; }
     if (!tf && res->blk_loads) { rc = refuse(res, ETR_MRG_W_TYPE); goto out; }
     // 3. the new ids
     uint32_t nb = bound;
-    const int new_u = !tu, new_uv4 = !tuv4, new_bool = (res->blk_loads || p->cond) && !tbool, new_samp = res->tex_loads && !tsamp;
+    const int new_u = !tu, new_uv4 = !tuv4, new_bool = (res->blk_loads || p->cond || npull) && !tbool, new_samp = res->tex_loads && !tsamp;
     if (new_u) tu = nb++;
     if (new_uv4) tuv4 = nb++;
     if (new_bool) tbool = nb++;
     if (new_samp) tsamp = nb++;
     // [5.15в] BDA: uvec2, a PhysicalStorageBuffer pointer to each distinct block struct and to float
-    const int bda = p->bda && res->blk_chains, new_uv2 = bda && !tuv2;
+    const int bda = p->bda && res->blk_chains, pl = npull > 0, psb = bda || pl, new_uv2 = psb && !tuv2;   // [5.15д] pl: pulling, psb: PhysicalStorageBuffer
     if (new_uv2) tuv2 = nb++;
     uint32_t psb_st[ETR_MRG_BLKS], psb_pt[ETR_MRG_BLKS], npsb = 0, psb_of[ETR_MRG_BLKS], psb_f = bda ? nb++ : 0;
     for (uint32_t k = 0; bda && k < p->nblk; k++) {
@@ -281,6 +336,21 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         }
         s_arr = nb++; s_parr = nb++; s_ps = nb++; s_var = nb++; c_tcap = nb++; c_scap = nb++; c_fffff = nb++; c_20 = nb++;
     }
+    // [5.15д] pulling: the import, vec2, the IAddCarry struct, the PhysicalStorageBuffer uint pointer, Private pointers, the VertexIndex input
+    // (when the module has none), pull()'s type and id, constants, the specialization constants of every pulled location
+    uint32_t glsl_id = glsl, tst = 0, psbu = 0, ppv4 = 0, pout[8], vipt = 0, vivar = 0, fty = 0, pullf = 0, cz4 = 0, f1 = 0, fm1 = 0, cu[9], cu16 = 0, cu31 = 0, cu32 = 0, cuff = 0, cufc = 0;
+    uint32_t spc[16][ETR_MRG_PULL_PER];
+    const int new_glsl = pl && !glsl, new_v2f = pl && !tv2f;
+    if (pl) {
+        if (new_glsl) glsl_id = nb++;
+        if (new_v2f) tv2f = nb++;
+        tst = nb++; psbu = nb++; ppv4 = nb++; for (uint32_t j = 0; j < npin; j++) pout[j] = nb++;
+        if (!vvi) { vipt = nb++; vivar = nb++; }
+        fty = nb++; pullf = nb++; cz4 = nb++; f1 = nb++; fm1 = nb++;
+        for (int k = 0; k < 9; k++) cu[k] = nb++;
+        cu16 = nb++; cu31 = nb++; cu32 = nb++; cuff = nb++; cufc = nb++;
+        for (uint32_t q = 0; q < npull; q++) for (int j = 0; j < ETR_MRG_PULL_PER; j++) spc[q][j] = nb++;
+    }
     const uint32_t p_in_uv4 = nb++, p_in_u = nb++, p_out_uv4 = p->fwd_n ? nb++ : 0;
     uint32_t c_comp[4]; for (int k = 0; k < 4; k++) c_comp[k] = nb++;
     const uint32_t c_ffff = nb++, c_16 = nb++, f_zero = tf ? nb++ : 0;
@@ -289,7 +359,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
     for (uint32_t k = 0; k < p->fwd_n; k++) out_id[k] = nb++;
     const size_t cap = n + 128 + (size_t)(p->in_n + p->fwd_n) * 16 + (size_t)res->pc_loads * 12 + (size_t)res->blk_chains * 32 + (size_t)res->blk_loads * 12 + (size_t)res->vid_loads * 16
                      + (p->cond ? 160 : 0) + (size_t)res->tex_loads * 40 + (size_t)ti_n * 24 + (res->tex_loads ? 48 : 0)
-                     + (bda ? 32 + (size_t)npsb * 4 + (size_t)res->blk_chains * 48 + (size_t)res->blk_loads * 4 : 0);   // [5.15в]
+                     + (bda ? 32 + (size_t)npsb * 4 + (size_t)res->blk_chains * 48 + (size_t)res->blk_loads * 4 : 0)   // [5.15в]
+                     + (pl ? 6144 + (size_t)npull * 160 + (size_t)npin * 8 : 0);   // [5.15д]
     uint32_t *o = malloc(cap * 4);
     if (!o) { rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     memcpy(o, w, 5 * 4);
@@ -297,11 +368,12 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
 #define E(x) (o[m++] = (x))
     for (size_t i = 5; i < n; i += w[i] >> 16) {
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
-        if (bda && i == caps_end) {   // [5.15в] PhysicalStorageBufferAddresses, SPV_KHR_physical_storage_buffer
+        if (psb && i == caps_end) {   // [5.15в] PhysicalStorageBufferAddresses, SPV_KHR_physical_storage_buffer ([5.15д] the pulling too)
             if (!has_psb_cap) { E(2u << 16 | 17); E(5347); }
             if (!has_psb_ext) { E(9u << 16 | 10); memcpy(o + m, "SPV_KHR_physical_storage_buffer", 32); m += 8; }
         }
-        if (bda && op == 14 && wc >= 3) { E(w[i]); E(5348); for (uint32_t k = 2; k < wc; k++) E(w[i + k]); continue; }   // PhysicalStorageBuffer64
+        if (new_glsl && op == 14) { E(6u << 16 | 11); E(glsl_id); memcpy(o + m, "GLSL.std.450\0\0\0", 16); m += 4; }   // [5.15д] (before the memory model)
+        if (psb && op == 14 && wc >= 3) { E(w[i]); E(5348); for (uint32_t k = 2; k < wc; k++) E(w[i + k]); continue; }   // PhysicalStorageBuffer64
         if (i == deco_at) {   // our decorations (the end of the annotations)
             for (uint32_t k = 0; k < p->in_n; k++) { E(4u << 16 | 71); E(in_id[k]); E(30); E(p->in_loc[k]); if (p->stage == 4) { E(3u << 16 | 71); E(in_id[k]); E(14); } }
             for (uint32_t k = 0; k < p->fwd_n; k++) { E(4u << 16 | 71); E(out_id[k]); E(30); E(p->fwd_loc[k]); E(3u << 16 | 71); E(out_id[k]); E(14); }
@@ -310,6 +382,8 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
                 E(3u << 16 | 71); E(c_st); E(3); E(4u << 16 | 71); E(c_var); E(34); E(p->cond_set); E(4u << 16 | 71); E(c_var); E(33); E(0);
             }
             for (uint32_t j = 0; j < ti_n; j++) { E(4u << 16 | 71); E(ti_var[j]); E(34); E(p->tex_set); E(4u << 16 | 71); E(ti_var[j]); E(33); E(0); }
+            for (uint32_t q = 0; q < npull; q++) for (int j = 0; j < ETR_MRG_PULL_PER; j++) { E(4u << 16 | 71); E(spc[q][j]); E(1); E(p->pull_spec + ETR_MRG_PULL_PER * pvloc[q] + (uint32_t)j); }   // [5.15д] SpecId
+            if (pl && !vvi) { E(4u << 16 | 71); E(vivar); E(11); E(42); }   // BuiltIn VertexIndex
             if (res->tex_loads) { E(4u << 16 | 71); E(s_var); E(34); E(p->samp_set); E(4u << 16 | 71); E(s_var); E(33); E(0); }
         }
         if (i == fn_at) {   // our types, constants and variables (the end of the globals)
@@ -319,6 +393,22 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             if (new_samp) { E(2u << 16 | 26); E(tsamp); }
             if (new_uv2) { E(4u << 16 | 23); E(tuv2); E(tu); E(2); }   // [5.15в]
             if (bda) { E(4u << 16 | 32); E(psb_f); E(5349); E(tf); for (uint32_t j = 0; j < npsb; j++) { E(4u << 16 | 32); E(psb_pt[j]); E(5349); E(psb_st[j]); } }
+            if (pl) {   // [5.15д]
+                if (new_v2f) { E(4u << 16 | 23); E(tv2f); E(tf); E(2); }
+                E(4u << 16 | 30); E(tst); E(tu); E(tu);
+                E(4u << 16 | 32); E(psbu); E(5349); E(tu);
+                E(4u << 16 | 32); E(ppv4); E(6); E(tv4);
+                for (uint32_t j = 0; j < npin; j++) { E(4u << 16 | 32); E(pout[j]); E(6); E(ptpe[pin[j]]); }
+                if (!vvi) { E(4u << 16 | 32); E(vipt); E(1); E(tu); E(4u << 16 | 59); E(vipt); E(vivar); E(1); }
+                E(15u << 16 | 33); E(fty); E(tv4); for (int k = 0; k < 12; k++) E(tu);
+                E(3u << 16 | 46); E(tv4); E(cz4);
+                E(4u << 16 | 43); E(tf); E(f1); E(0x3f800000u); E(4u << 16 | 43); E(tf); E(fm1); E(0xbf800000u);
+                for (int k = 0; k < 9; k++) { E(4u << 16 | 43); E(tu); E(cu[k]); E((uint32_t)k); }
+                E(4u << 16 | 43); E(tu); E(cu16); E(16); E(4u << 16 | 43); E(tu); E(cu31); E(31); E(4u << 16 | 43); E(tu); E(cu32); E(32);
+                E(4u << 16 | 43); E(tu); E(cuff); E(0xff); E(4u << 16 | 43); E(tu); E(cufc); E(0xfffffffcu);
+                for (uint32_t q = 0; q < npull; q++) for (int j = 0; j < ETR_MRG_PULL_PER; j++) { E(4u << 16 | 50); E(tu); E(spc[q][j]); E(0); }
+                for (uint32_t q = 0; q < npull; q++) { E(4u << 16 | 59); E(ppv4); E(pvar[q]); E(6); }   // (the inputs, now Private)
+            }
             E(4u << 16 | 32); E(p_in_uv4); E(1); E(tuv4);
             E(4u << 16 | 32); E(p_in_u); E(1); E(tu);
             if (p_out_uv4) { E(4u << 16 | 32); E(p_out_uv4); E(3); E(tuv4); }
@@ -346,14 +436,20 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
             for (uint32_t k = 0; k < p->in_n; k++) { E(4u << 16 | 59); E(p_in_uv4); E(in_id[k]); E(1); }
             for (uint32_t k = 0; k < p->fwd_n; k++) { E(4u << 16 | 59); E(p_out_uv4); E(out_id[k]); E(3); }
         }
-        if (i == ep_at) {   // the interface grows by our variables
-            E((wc + p->in_n + p->fwd_n) << 16 | 15); for (uint32_t k = 1; k < wc; k++) E(w[i + k]);
+        if (i == ep_at) {   // the interface grows by our variables ([5.15д] the pulled inputs leave it)
+            size_t s = i + 3; while (s < i + wc) { const uint32_t x = w[s++]; if (!(x & 0xff000000u) || !(x & 0xff0000u) || !(x & 0xff00u) || !(x & 0xffu)) break; }   // (past the name)
+            uint32_t drop = 0; for (size_t k = s; k < i + wc; k++) if (w[k] < bound && pullv[w[k]]) drop++;
+            E((wc - drop + p->in_n + p->fwd_n + (pl && !vvi ? 1u : 0u)) << 16 | 15);
+            for (size_t k = i + 1; k < i + wc; k++) if (k < s || !(w[k] < bound && pullv[w[k]])) E(w[k]);
             for (uint32_t k = 0; k < p->in_n; k++) E(in_id[k]);
             for (uint32_t k = 0; k < p->fwd_n; k++) E(out_id[k]);
+            if (pl && !vvi) E(vivar);
             continue;
         }
+        if (pl && op == 71 && wc >= 3 && w[i + 1] < bound && pullv[w[i + 1]] && w[i + 2] != 0) continue;   // [5.15д] (a pulled input's decorations but RelaxedPrecision)
+        if (pl && op == 59 && wc >= 4 && w[i + 2] < bound && pullv[w[i + 2]]) continue;                    // (declared again, Private, at the end of the globals)
         if (op == 54 && wc >= 5) in_entry = w[i + 2] == ep_fn;
-        if (in_entry && (p->fwd_n || p->cond) && !stored && labelled && op != 59 && op != 8 && op != 317) {   // the forwarded vectors, first thing of the entry point
+        if (in_entry && (p->fwd_n || p->cond || pl) && !stored && labelled && op != 59 && op != 8 && op != 317) {   // the forwarded vectors, first thing of the entry point
             if (p->cond) {   // [3.6б-2] the condition: a discarded draw writes a position outside the clip volume and returns
                 const uint32_t X = nb++, CW = nb++, HAS = nb++, S1 = nb++, S2 = nb++, S3 = nb++, PP = nb++, PV = nb++, NZ = nb++, IV = nb++, IB = nb++, DR = nb++, K0 = nb++, KL = nb++;
                 E(5u << 16 | 65); E(p_in_u); E(X); E(in_id[p->cond_vec - p->in_first]); E(c_comp[p->cond_comp]);
@@ -385,12 +481,45 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
                 E(3u << 16 | 62); E(out_id[k]); E(t);
                 res->fwd++;
             }
+            if (pl) {   // [5.15д] the pulled inputs: VertexIndex, the slots' addresses (the record), each location's vec4 = pull(...) of its own constants
+                uint32_t U;
+                if (vvi) { const uint32_t L = nb++; E(4u << 16 | 61); E(vit); E(L); E(vvi); if (vit == tu) U = L; else { U = nb++; E(4u << 16 | 124); E(tu); E(U); E(L); } }
+                else { U = nb++; E(4u << 16 | 61); E(tu); E(U); E(vivar); }
+                const uint32_t pn = p->pull_n, w0 = 4u * p->pull_vec + p->pull_comp;
+                uint32_t slo[ETR_MRG_PULL_SLOTS], shi[ETR_MRG_PULL_SLOTS];
+#define RW(wd) ({ const uint32_t _x = nb++, _r = nb++; E(5u << 16 | 65); E(p_in_u); E(_x); E(in_id[(wd) / 4 - p->in_first]); E(c_comp[(wd) % 4]); E(4u << 16 | 61); E(tu); E(_r); E(_x); _r; })
+#define OP3(op, t, a, b) ({ const uint32_t _r = nb++; E(5u << 16 | (op)); E(t); E(_r); E(a); E(b); _r; })
+#define CEX(t, c, k) ({ const uint32_t _r = nb++; E(5u << 16 | 81); E(t); E(_r); E(c); E(k); _r; })
+#define SEL(t, c, a, b) ({ const uint32_t _r = nb++; E(6u << 16 | 169); E(t); E(_r); E(c); E(a); E(b); _r; })
+                if (pn) {
+                    slo[0] = RW(w0); const uint32_t H = RW(w0 + 1); shi[0] = OP3(199, tu, H, c_ffff);
+                    for (uint32_t k = 1; k < pn; k++) {   // slot k = slot 0 + its signed offset (64-bit: the carry, the sign)
+                        const uint32_t D = RW(w0 + 1 + k), S = OP3(149, tst, slo[0], D);
+                        slo[k] = CEX(tu, S, 0); const uint32_t C = CEX(tu, S, 1), SG = OP3(195, tu, D, cu31), T = OP3(128, tu, shi[0], C);
+                        shi[k] = OP3(128, tu, T, SG);
+                    }
+                }
+                for (uint32_t q = 0; q < npull; q++) {
+                    const uint32_t *sp = spc[q];
+                    if (!pn) { E(3u << 16 | 62); E(pvar[q]); E(cz4); continue; }   // (no slot: the plan reads nothing - zeros)
+                    uint32_t blo = slo[0], bhi = shi[0];
+                    for (uint32_t k = 1; k < pn; k++) { const uint32_t e = OP3(170, tbool, sp[1], cu[k]); blo = SEL(tu, e, slo[k], blo); bhi = SEL(tu, e, shi[k], bhi); }
+                    const uint32_t R = nb++;
+                    E(16u << 16 | 57); E(tv4); E(R); E(pullf); E(U); E(blo); E(bhi); E(sp[0]); E(sp[2]); E(sp[3]); E(sp[4]); E(sp[5]); E(sp[6]); E(sp[7]); E(sp[8]); E(sp[9]);
+                    E(3u << 16 | 62); E(pvar[q]); E(R);
+                }
+            }
             stored = 1;
         }
         if (in_entry && op == 248 && !labelled && p->cond && wc >= 2) { c_l0 = w[i + 1]; E(2u << 16 | 248); E(c_lnew); labelled = 1; continue; }   // [3.6б-2] the new entry block
         if (in_entry && op == 248) labelled = 1;
         if (op == 56) in_entry = 0;
         if ((op == 65 || op == 66) && wc >= 6 && w[i + 2] < bound && ck[w[i + 2]] == CK_PC && w[i + 3] == vpc) continue;   // (made again at each load)
+        if (pl && (op == 65 || op == 66) && wc >= 4 && w[i + 3] < bound && (pullv[w[i + 3]] || pullc[w[i + 3]])) {   // [5.15д] a chain into a pulled input: a Private pointer
+            uint32_t j = 0; while (j < npin && pin[j] != w[i + 1]) j++;
+            E(w[i]); E(j < npin ? pout[j] : w[i + 1]); for (uint32_t k = 2; k < wc; k++) E(w[i + k]);
+            continue;
+        }
         if (bda && (op == 65 || op == 66) && wc == 7 && w[i + 2] < bound && ck[w[i + 2]] == CK_BLK) {   // [5.15в] the block through its address
             const uint32_t X = w[i + 2], k = cx[X], row = w[i + 5], hw = 4u * p->blk[k].vec + p->blk[k].comp + 1u;
             const uint32_t PL = nb++, L = nb++, PH = nb++, H = nb++, HA = nb++, Nr = nb++, B = nb++, V2 = nb++, PB = nb++;
@@ -458,8 +587,71 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
         }
         memcpy(o + m, w + i, wc * 4); m += wc;
     }
+    if (pl) {   // [5.15д] vec4 pull(U, LO, HI, kind, bytes, aligned, stride, offset, c0, c1, c2, c3) - every argument but U / LO / HI a specialization
+                // constant of the caller: the driver folds each select below to the location's own format
+#define OP2(op, t, a) ({ const uint32_t _r = nb++; E(4u << 16 | (op)); E(t); E(_r); E(a); _r; })
+#define EXT1(t, x, a) ({ const uint32_t _r = nb++; E(6u << 16 | 12); E(t); E(_r); E(glsl_id); E(x); E(a); _r; })
+#define EXT2(t, x, a, b) ({ const uint32_t _r = nb++; E(7u << 16 | 12); E(t); E(_r); E(glsl_id); E(x); E(a); E(b); _r; })
+        uint32_t pa[12]; for (int k = 0; k < 12; k++) pa[k] = nb++;
+        E(5u << 16 | 54); E(tv4); E(pullf); E(0); E(fty);
+        for (int k = 0; k < 12; k++) { E(3u << 16 | 55); E(tu); E(pa[k]); }
+        const uint32_t lb = nb++; E(2u << 16 | 248); E(lb);
+        const uint32_t U = pa[0], LO = pa[1], HI = pa[2], K = pa[3], SZ = pa[4], AL = pa[5], ST = pa[6], OF = pa[7];
+        // the attribute's address: slot + VertexIndex x stride + offset (64-bit through the carry)
+        const uint32_t T1 = OP3(132, tu, U, ST), T2 = OP3(128, tu, T1, OF), S = OP3(149, tst, LO, T2), A = CEX(tu, S, 0), CY = CEX(tu, S, 1), AH = OP3(128, tu, HI, CY);
+        // its byte in the first word (0 when aligned), the first word's address, the index of the word holding its last byte
+        const uint32_t A3 = OP3(199, tu, A, cu[3]), ALB = OP3(171, tbool, AL, cu[0]), SA = SEL(tu, ALB, cu[0], A3), SH = OP3(196, tu, SA, cu[3]), BW = OP3(199, tu, A, cufc);
+        const uint32_t X1 = OP3(128, tu, SA, SZ), X2 = OP3(130, tu, X1, cu[1]), KM = OP3(194, tu, X2, cu[2]);
+        // [5.15д 2.12] the words the format reads at most: (bytes + 3) / 4, + 1 unaligned, 0 for an absent location (kind 0) - a function of the
+        // specialization constants only: each word's load sits in a selection on "k < NW" the driver folds away (word k never loaded when the
+        // format does not need it: a load of global memory is not merged with another by the compiler - an unguarded clamped load costs)
+        const uint32_t NW3 = OP3(128, tu, SZ, cu[3]), NW4 = OP3(194, tu, NW3, cu[2]), NWA = SEL(tu, ALB, cu[0], cu[1]), NW5 = OP3(128, tu, NW4, NWA);
+        const uint32_t K0 = OP3(170, tbool, K, cu[0]), NW = SEL(tu, K0, cu[0], NW5);
+        uint32_t W[5], prev = lb;
+        for (int k = 0; k < 5; k++) {   // word k (never past the attribute's last word): a PhysicalStorageBuffer load, Aligned 4
+            const uint32_t CK = OP3(176, tbool, cu[k], NW), TB = nb++, MB = nb++;
+            E(3u << 16 | 247); E(MB); E(0); E(4u << 16 | 250); E(CK); E(TB); E(MB); E(2u << 16 | 248); E(TB);
+            const uint32_t KK = EXT2(tu, 38, cu[k], KM), OB = OP3(196, tu, KK, cu[2]), S2 = OP3(149, tst, BW, OB), WL = CEX(tu, S2, 0), WC = CEX(tu, S2, 1), WH = OP3(128, tu, AH, WC);
+            const uint32_t V2 = OP3(80, tuv2, WL, WH), PT = OP2(124, psbu, V2);
+            const uint32_t LD = nb++; E(6u << 16 | 61); E(tu); E(LD); E(PT); E(2); E(4);
+            E(2u << 16 | 249); E(MB); E(2u << 16 | 248); E(MB);
+            W[k] = nb++; E(7u << 16 | 245); E(tu); E(W[k]); E(LD); E(TB); E(cu[0]); E(prev);
+            prev = MB;
+        }
+        const uint32_t SZ0 = OP3(170, tbool, SH, cu[0]), RS = OP3(130, tu, cu32, SH);
+        uint32_t V[4];
+        for (int j = 0; j < 4; j++) { const uint32_t A1 = OP3(194, tu, W[j], SH), B1 = OP3(196, tu, W[j + 1], RS), BZ = SEL(tu, SZ0, cu[0], B1); V[j] = OP3(197, tu, A1, BZ); }   // (the bytes from the attribute's first)
+        uint32_t EK[8]; for (int k = 0; k < 8; k++) EK[k] = OP3(170, tbool, K, cu[k]);   // (kind == k)
+        const uint32_t ISI = OP3(166, tbool, EK[3], EK[4]), ONEB = OP2(124, tf, cu[1]), DF3 = SEL(tf, ISI, ONEB, f1);   // (a missing alpha: integer 1 / 1.0)
+        uint32_t CC[4];
+        for (int c = 0; c < 4; c++) {
+            const uint32_t Cw = pa[8 + c], BITS = OP3(199, tu, Cw, cuff), BOFF = OP3(194, tu, Cw, cu[8]);
+            const uint32_t WI = OP3(194, tu, BOFF, cu[5]), e1 = OP3(170, tbool, WI, cu[1]), e2 = OP3(170, tbool, WI, cu[2]), e3 = OP3(170, tbool, WI, cu[3]);
+            const uint32_t VA = SEL(tu, e1, V[1], V[0]), VB = SEL(tu, e2, V[2], VA), VV = SEL(tu, e3, V[3], VB);
+            const uint32_t BS = OP3(199, tu, BOFF, cu31), R0 = OP3(194, tu, VV, BS);
+            const uint32_t BM1 = OP3(130, tu, BITS, cu[1]), P1 = OP3(196, tu, cu[1], BM1), P2 = OP3(130, tu, P1, cu[1]), P3 = OP3(196, tu, P2, cu[1]), MASK = OP3(197, tu, P3, cu[1]);
+            const uint32_t RAW = OP3(199, tu, R0, MASK);
+            const uint32_t SB = OP3(130, tu, cu32, BITS), Q1 = OP3(196, tu, RAW, SB), SX = OP3(195, tu, Q1, SB);
+            const uint32_t FU = OP2(112, tf, RAW), FS = OP2(111, tf, SX), MU = OP2(112, tf, MASK), MSi = OP3(194, tu, MASK, cu[1]), MS = OP2(112, tf, MSi);
+            const uint32_t UN = OP3(136, tf, FU, MU), SN0 = OP3(136, tf, FS, MS), SN = EXT2(tf, 40, SN0, fm1);
+            const uint32_t HV = EXT1(tv2f, 62, RAW), HX = CEX(tf, HV, 0), FB = OP2(124, tf, RAW), I16 = OP3(170, tbool, BITS, cu16), FL = SEL(tf, I16, HX, FB);
+            const uint32_t SB2 = OP2(124, tf, SX);
+            const uint32_t s1 = SEL(tf, EK[2], SN, UN), s2 = SEL(tf, EK[3], FB, s1), s3 = SEL(tf, EK[4], SB2, s2), s4 = SEL(tf, EK[5], FL, s3), s5 = SEL(tf, EK[6], FU, s4), VAL = SEL(tf, EK[7], FS, s5);
+            const uint32_t MISS = OP3(170, tbool, BITS, cu[0]), C0 = SEL(tf, MISS, c == 3 ? DF3 : f_zero, VAL);
+            CC[c] = SEL(tf, EK[0], f_zero, C0);
+        }
+        const uint32_t VEC = nb++; E(7u << 16 | 80); E(tv4); E(VEC); E(CC[0]); E(CC[1]); E(CC[2]); E(CC[3]);
+        E(2u << 16 | 254); E(VEC); E(1u << 16 | 56);
+#undef OP2
+#undef EXT1
+#undef EXT2
+    }
+#undef RW
+#undef OP3
+#undef CEX
+#undef SEL
 #undef E
-    if (m > cap || ((p->fwd_n || p->cond) && !stored)) { free(o); rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
+    if (m > cap || ((p->fwd_n || p->cond || pl) && !stored)) { free(o); rc = refuse(res, ETR_MRG_W_MALFORMED); goto out; }
     o[3] = nb;
     free(w); *wp = o; *np = m;
     rc = 1;
@@ -467,6 +659,7 @@ int etr_vkn_mrg_rewrite(uint32_t **wp, size_t *np, const etr_mrg_plan *p, etr_mr
 out:
     free(istype); free(ck); free(varblk); free(dset); free(dbind); free(typeof_); free(cx); free(crow); free(cbool); free(cval); free(iscon);
     free(ptsc); free(ptpe); free(siimg); free(ldblk); free(vartex); free(ldtex);
+    free(vloc); free(vcmp); free(pullv); free(pullc);   // [5.15д]
     return rc;
 }
 

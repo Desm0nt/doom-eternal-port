@@ -126,6 +126,7 @@ static etr_vkn_rec *rec_of(void *c, int k) {
     return r;
 }
 static pthread_once_t g_dev_once = PTHREAD_ONCE_INIT;
+static int g_dev_done;   // [5.15з 2.12] (Fable review 15) set after dev_init ran: state_of asks pthread_once only until then
 static void dev_init(void) {
     const vkn_dev *d = vkn_device();
     PFN_vkCmdPipelineBarrier2KHR b2 = NULL;
@@ -135,6 +136,7 @@ static void dev_init(void) {
     }
     vkn_sync_init(b2, d && d->feat.geometryShader, d && d->feat.tessellationShader);
     LOG("[vkn] ops: barriers through %s (DM_VK_NATIVE_BARRIER=%d)", b2 ? "vkCmdPipelineBarrier2 (synchronization2 enabled)" : "vkCmdPipelineBarrier (Vulkan 1.0 form)", g_bar);
+    __atomic_store_n(&g_dev_done, 1, __ATOMIC_RELEASE);
 }
 // [С4/1 26.11] the recording's serial (package 2.1; weak: host tests with a stub recorder have none -> 0, the command buffer alone)
 uint64_t etr_vkn_rec_serial(etr_vkn_rec *r) __attribute__((weak));
@@ -143,7 +145,7 @@ uint64_t etr_vkn_ops_rec_serial(etr_vkn_rec *r) { return etr_vkn_rec_serial ? et
 int etr_vkn_ops_rec_keyed(void) { return etr_vkn_rec_serial_keyed ? etr_vkn_rec_serial_keyed() : 1; }
 static _Atomic uint64_t c_rec_reuse;   // [С4/1] a recording on the command buffer of the table's recording (the ring gave it back): reset by the serial
 static etr_vkn_ops_ctx *state_of(etr_vkn_rec *r, int *ci, VkCommandBuffer *cbp) {
-    pthread_once(&g_dev_once, dev_init);
+    if (!__atomic_load_n(&g_dev_done, __ATOMIC_ACQUIRE)) pthread_once(&g_dev_once, dev_init);
     const int i = etr_vkn_rec_ctx_index(r);
     if (i < 0 || i >= ETR_OPS_CTX) return NULL;
     const VkCommandBuffer cb = etr_vkn_rec_cb(r);

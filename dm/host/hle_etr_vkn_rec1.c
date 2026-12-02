@@ -13,6 +13,7 @@
 #pragma weak etr_ctx_name
 #pragma weak etr_vkn_merge_dev_ok
 #pragma weak etr_vkn_merge_rwhy
+#pragma weak etr_vkn_merge_check_pull   // [5.15д]
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 uint64_t etr_vkn_draw_stat(const char *name) __attribute__((weak));   // hle_etr_vkn_draw.c: every draw's program-set binds (the census)
 
@@ -136,7 +137,8 @@ int etr_vkn_rec1_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn
     if ((uint64_t)cmd[2] * isz(b->itype) != b->ibo) return 3;
     if (cmd[4] != j) return 4;
     const int32_t vo = (int32_t)cmd[3];
-    if (vbase) for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if ((bx->used >> s & 1) && bx->stride[s] && s < b->nvb && (int64_t)vbase[s] + (int64_t)vo * bx->stride[s] != (int64_t)b->vbo[s]) return 5;
+    if (mp->pull) { if (vo || !etr_vkn_merge_check_pull || etr_vkn_merge_check_pull(b, bx, rec)) return 5; }   // [5.15д] the slots' addresses = what the streams bind
+    else if (vbase) for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if ((bx->used >> s & 1) && bx->stride[s] && s < b->nvb && (int64_t)vbase[s] + (int64_t)vo * bx->stride[s] != (int64_t)b->vbo[s]) return 5;
     if (b->has_pc && memcmp(rec, b->pc, 16)) return 6;
     if (b->has_pc && !b->wpl && memcmp(rec + 4, b->pc + 16, 16)) return 7;
     if (b->wpl && rec[4] != bx->stamp) return 8;

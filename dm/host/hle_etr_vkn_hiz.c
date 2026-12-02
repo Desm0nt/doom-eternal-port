@@ -60,6 +60,13 @@ uint64_t etr_vkn_hiz_stat(const char *n) {
     if (!strcmp(n, "gpu_hidden")) return s.gpu[1];
     if (!strcmp(n, "gpu_bad")) return s.gpu[4];
     if (!strcmp(n, "boundaries")) return s.boundaries;
+    if (!strcmp(n, "a_recs")) return s.a_recs;   // [5.4д 2.12] the audit
+    if (!strcmp(n, "a_cmds")) return s.a_cmds;
+    if (!strcmp(n, "a_vis")) return s.a_vis;
+    if (!strcmp(n, "a_hid")) return s.a_hid;
+    if (!strcmp(n, "a_lost")) return s.a_lost;
+    if (!strcmp(n, "a_bad")) return s.a_cnt_bad + s.a_out_bad;
+    if (!strcmp(n, "cmds")) return s.cmds;
     return 0;
 }
 
@@ -231,6 +238,10 @@ void etr_vkn_hiz_loop_end(uint8_t *ctx) {
     memcpy(v.m, t->m, sizeof v.m);
     v.vp[0] = dv.vp.x; v.vp[1] = dv.vp.y; v.vp[2] = dv.vp.width; v.vp[3] = dv.vp.height; v.dr[0] = dv.vp.minDepth; v.dr[1] = dv.vp.maxDepth;
     v.flip = cls == ETR_SORT_C_MIN;   // (LESS: the farthest depth is the largest)
+    { static _Atomic int told; if (!atomic_exchange_explicit(&told, 1, RLX))   // [5.4д 2.12] once: what the test works with (HIDDEN 0 on fast63 - the conventions)
+        LOG("[vkn] pre2 hiz [5.4д]: the first boundary: view rows z (%g %g %g %g) w (%g %g %g %g); viewport %g %g %g %g, depth %g..%g; class %s (flip %d); depth %ux%u format %d",
+            v.m[8], v.m[9], v.m[10], v.m[11], v.m[12], v.m[13], v.m[14], v.m[15], v.vp[0], v.vp[1], v.vp[2], v.vp[3], v.dr[0], v.dr[1], cls == ETR_SORT_C_MIN ? "MIN (LESS)" : "MAX (GREATER)",
+            v.flip, dw, dh, (int)dep.img->d.format); }
     const int vi = atomic_load_explicit(&g_cur[i], RLX);
     v.verify = g_mode == VKN_HIZ_VERIFY || (g_spot > 0 && vi >= 0 && vi < VCTX_N && g_recn[vi] % (uint64_t)g_spot == (uint64_t)(g_spot - 1));
     if (v.verify && g_mode != VKN_HIZ_VERIFY) CN(C_SPOT, 1);
@@ -311,6 +322,7 @@ void etr_vkn_hiz_install(void) {
     g_mode = g_env >= 0 ? g_env : 0;   // [2.12] default 0: fast63 showed missing distant models / flicker (roadmap Р2)
     g_min = env_int("DM_VK_NATIVE_PRE2_HIZ_MIN", 32); if (g_min < 1) g_min = 1;
     g_spot = env_int("DM_VK_NATIVE_PRE2_HIZ_SPOT", 0); if (g_spot < 0) g_spot = 0;
+    { const int a = env_int("DM_VK_NATIVE_PRE2_HIZ_AUDIT", 8); vkn_hiz_audit_set(a > 0 ? (uint32_t)a : 0); }   // [5.4д 2.12] every n-th recording of a slot audited (0 = none)
     if (g_mode && etr_vkn_pre2_min_mode && !etr_vkn_pre2_min_mode()) { LOG("[vkn] pre2 hiz (5.4г): DM_VK_NATIVE_PRE2_MIN=0 - the two-phase pre-pass needs the held pre-pass: off"); g_mode = 0; }
     if (g_mode) { tables(); if (!g_ent || !g_hist) g_mode = 0; }
     g_inst = 1;
@@ -358,6 +370,25 @@ void etr_vkn_hiz_census(void) {
         (double)d[C_BND_NODEPTH] / fr, (double)d[C_BND_REFUSED] / fr, (double)d[C_RUNS] / fr, (double)d[C_VPDIFF] / fr, (double)g[0] / fr, (double)g[1] / fr,
         g[0] ? 100.0 * (double)g[1] / (double)g[0] : 0.0, (double)g[13] / fr, (double)g[14] / fr, g[2], g[3], g[4], (unsigned long long)atomic_load(&g_cn[C_SPOT]),
         (double)d[C_FB_READ] / fr, d[C_FB_READ] ? 100.0 * (double)d[C_FB_VIS] / (double)d[C_FB_READ] : 0.0);
+    // [5.4д 2.12] what became of phase 2: commands put into the region's runs (the CPU), gone through by the test (the GPU; behind by at most
+    // the frames in flight), visible / hidden; the audit of every DM_VK_NATIVE_PRE2_HIZ_AUDIT-th recording of a slot (exact: LOST must be 0);
+    // why nothing is hidden: the pyramid's far-plane tiles, the boxes' screen share, boxes touching a far tile
+    static uint64_t lc, la[7], lpt;
+    const uint64_t a[7] = {s.a_recs, s.a_cmds, s.a_vis, s.a_hid, s.a_lost, s.a_cnt_bad, s.a_out_bad}; uint64_t da[7];
+    for (int k = 0; k < 7; k++) { da[k] = a[k] - la[k]; la[k] = a[k]; }
+    const uint64_t dc = s.cmds - lc; lc = s.cmds;
+    const uint64_t dpt = s.pyr_tiles - lpt; lpt = s.pyr_tiles;
+    const uint32_t gt = g[19] + g[20] + g[21] + g[22];
+    const int red = da[4] || da[5] || da[6] || (dc > (uint64_t)g[16] + dc / 10 + 64);
+    LOG("%s[vkn] pre2 hiz phase 2/10s [5.4д]: commands in the test's runs %.1f a frame, gone through by the test %.1f (visible %.1f, hidden %.1f); [audit] %llu recordings, "
+        "commands %llu: drawn %llu, hidden by the test %llu, LOST %llu (must be 0), runs whose count / compacted commands differ %llu / %llu (must be 0); pyramid: far-plane "
+        "tiles %.1f %% of %.0f a frame; tested boxes by screen share <1 %% %.1f %%, <10 %% %.1f %%, <50 %% %.1f %%, more %.1f %%, touching a far tile %.1f %%; "
+        "depth convention (d' larger = nearer): tested boxes whose nearest d' > 0.5 %.1f %%, whose rectangle's farthest d' > 0.5 %.1f %% (far apart = the view's matrix and the depth buffer disagree)",
+        red ? RED : "", (double)dc / fr, (double)g[16] / fr, (double)g[17] / fr, (double)(g[16] >= g[17] ? g[16] - g[17] : 0) / fr, (unsigned long long)da[0],
+        (unsigned long long)da[1], (unsigned long long)da[2], (unsigned long long)da[3], (unsigned long long)da[4], (unsigned long long)da[5], (unsigned long long)da[6],
+        dpt ? 100.0 * (double)g[18] / (double)dpt : 0.0, (double)dpt / fr, gt ? 100.0 * g[19] / gt : 0.0, gt ? 100.0 * g[20] / gt : 0.0, gt ? 100.0 * g[21] / gt : 0.0,
+        gt ? 100.0 * g[22] / gt : 0.0, g[0] ? 100.0 * (double)g[23] / (double)g[0] : 0.0, g[0] ? 100.0 * (double)g[24] / (double)g[0] : 0.0,
+        g[0] ? 100.0 * (double)g[25] / (double)g[0] : 0.0);
 }
 void etr_vkn_hiz_test_set(int mode, int min, int spot) {
     g_mode = mode; g_min = min; g_spot = spot; g_inst = 1; g_env = mode; g_decided = 1; atomic_store(&g_off, 0); g_tview = 0;

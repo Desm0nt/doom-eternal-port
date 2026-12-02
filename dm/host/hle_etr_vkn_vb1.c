@@ -25,9 +25,9 @@ void etr_vkn_vb1_install(void) {
 
 static int fits(int64_t v, int64_t kmin, int64_t kmax) { return v >= 0 && v <= INT32_MAX && v + kmin >= 0 && v + kmax <= INT32_MAX; }
 // every folded stream keeps base = off - v x stride >= 0
+// [5.15з 2.12] (Fable review 11) the loops walk the set bits only (ctz), and a vertexOffset already counted is not counted again: the same plan
 static int bases_ok(uint32_t fmask, const uint64_t *off, const uint16_t *stride, int64_t v) {
-    for (uint32_t s = 0; s < ETR_VB1_NVB; s++)
-        if (fmask >> s & 1) { if ((uint64_t)v * stride[s] > off[s]) return 0; }
+    for (uint32_t m = fmask; m; m &= m - 1) { const uint32_t s = (uint32_t)__builtin_ctz(m); if ((uint64_t)v * stride[s] > off[s]) return 0; }
     return 1;
 }
 static int agrees(uint32_t s, uint32_t bmask, const VkBuffer *buf, const uint64_t *off, const uint16_t *stride, const VkBuffer *bbuf, const uint64_t *boff, int64_t v) {
@@ -40,29 +40,31 @@ int etr_vkn_vb1_plan(uint32_t fmask, const VkBuffer *buf, const uint64_t *off, c
     if (!fmask) return 0;
     if (kmin > 0) kmin = 0;
     if (kmax < 0) kmax = 0;
-    for (uint32_t s = 0; s < ETR_VB1_NVB; s++) if ((fmask >> s & 1) && !stride[s]) return -1;
+    for (uint32_t m = fmask; m; m &= m - 1) if (!stride[__builtin_ctz(m)]) return -1;
     // 1. the vertexOffsets the bound streams offer; the one most streams agree with
     int64_t best = -1; int nbest = 0;
-    for (uint32_t s = 0; s < ETR_VB1_NVB; s++) {
-        if (!(fmask >> s & 1) || !(bmask >> s & 1) || bbuf[s] != buf[s] || off[s] < boff[s] || (off[s] - boff[s]) % stride[s]) continue;
-        const uint64_t c = (off[s] - boff[s]) / stride[s];
+    for (uint32_t ms = fmask & bmask; ms; ms &= ms - 1) {
+        const uint32_t s = (uint32_t)__builtin_ctz(ms);
+        if (bbuf[s] != buf[s] || off[s] < boff[s]) continue;
+        const uint64_t dl = off[s] - boff[s], c = dl / stride[s];
+        if (dl != c * stride[s] || (int64_t)c == best) continue;   // ([5.15з] the best one again: its count again, not more)
         if (c > (uint64_t)INT32_MAX || !fits((int64_t)c, kmin, kmax) || !bases_ok(fmask, off, stride, (int64_t)c)) continue;
         int n = 0;
-        for (uint32_t t = 0; t < ETR_VB1_NVB; t++) if ((fmask >> t & 1) && agrees(t, bmask, buf, off, stride, bbuf, boff, (int64_t)c)) n++;
+        for (uint32_t mt = fmask & bmask; mt; mt &= mt - 1) if (agrees((uint32_t)__builtin_ctz(mt), bmask, buf, off, stride, bbuf, boff, (int64_t)c)) n++;
         if (n > nbest) { nbest = n; best = (int64_t)c; }
     }
     // 2. none: the smallest vertexOffset of the streams (the lowest bases), within what the run's k allow
     if (best < 0) {
         uint64_t m = UINT64_MAX;
-        for (uint32_t s = 0; s < ETR_VB1_NVB; s++) if (fmask >> s & 1) { const uint64_t f = off[s] / stride[s]; if (f < m) m = f; }
+        for (uint32_t mf = fmask; mf; mf &= mf - 1) { const uint32_t s = (uint32_t)__builtin_ctz(mf); const uint64_t f = off[s] / stride[s]; if (f < m) m = f; }
         int64_t c = m > (uint64_t)INT32_MAX ? INT32_MAX : (int64_t)m;
         if (c > INT32_MAX - kmax) c = INT32_MAX - kmax;
         if (!fits(c, kmin, kmax)) return -1;
         best = c;
     }
     uint32_t bind = 0;
-    for (uint32_t s = 0; s < ETR_VB1_NVB; s++) {
-        if (!(fmask >> s & 1)) continue;
+    for (uint32_t mf = fmask; mf; mf &= mf - 1) {
+        const uint32_t s = (uint32_t)__builtin_ctz(mf);
         base[s] = off[s] - (uint64_t)best * stride[s];
         if (!agrees(s, bmask, buf, off, stride, bbuf, boff, best)) bind |= 1u << s;
     }

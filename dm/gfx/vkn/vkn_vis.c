@@ -700,6 +700,7 @@ static void c_end(vkn_vis_rec *v) {
     if (!v->con) return;
     uint32_t *w = v->creg[v->slot].cpu;
     w[0] = (v->cn + 63) / 64; w[1] = 1; w[2] = 1; w[3] = v->cn;   // (the GPU reads them after the submit)
+    w[VKN_VIS_C_READ] = 0;   // [5.15з 2.12] (not read yet: the region's next reader takes these records)
     if (g.n_mode) w[5] = v->cn && (g.n_mode == 2 || v->cchk++ % VKN_VIS_C_CHK_EVERY == 0) ? 1 : 0;   // [5.4б] (checked at the slot's next begin; [5.15е] =1: 1 in 64)
     if (v->cn && ((g_c_host && g.c_mode == VKN_VIS_C_ON) || (g.n_mode && w[5])))   // [5.4 30.11] the apply's instanceCounts -> the host (read at the slot's next begin)
         mem_dep(v->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);

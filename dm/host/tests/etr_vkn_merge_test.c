@@ -16,6 +16,7 @@
 #include "../hle_etr_vkn.h"
 #include "../hle_etr_vkn_merge.h"
 #include "../hle_etr_vkn_rec1.h"   // [5.15 30.11]
+#include "../hle_etr_vkn_vtx.h"    // [5.15д 2.12]
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); fprintf(stdout, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -88,7 +89,7 @@ static void run_plan(void) {
     CHECK_EQ(etr_vkn_merge_plan_prog(many, 30, 3, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_WORDS);
     // [3.6б-2] textures and the condition: FS handles after the FS deltas (forwarded), the condition word after vertexOffset, VS deltas, VS handles
     const etr_vkn_mtex tx[3] = {{2, 20, 4, 7}, {2, 21, 0, 8}, {2, 22, 4, 9}};
-    const etr_vkn_mplan_in in = {tx, 3, 1, 3, 0, 1, 65536, 4096, 0};
+    const etr_vkn_mplan_in in = {tx, 3, 1, 3, 0, 1, 65536, 4096, 0, 0, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x0003, &vv, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
     CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[3], 9); CHECK_EQ(mp.tword[0], 10); CHECK_EQ(mp.tword[2], 11);   // FS: deltas 8 9, handles 10 11 (vector 2)
     CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.cond_word, 13); CHECK_EQ(mp.dword[0], 14); CHECK_EQ(mp.dword[4], 15); CHECK_EQ(mp.tword[1], 16);
@@ -97,9 +98,9 @@ static void run_plan(void) {
     CHECK_EQ(pf.ntex, 2); CHECK(pf.tex[0].vec == 2 && pf.tex[0].comp == 2 && pf.tex[1].comp == 3); CHECK(pf.tex_cap == 65536 && pf.samp_cap == 4096 && pf.tex_set == 0 && pf.samp_set == 1);
     CHECK_EQ(pf.in_n, 2); CHECK_EQ(pv.fwd_n, 2);
     etr_vkn_mtex many_t[17]; for (int k = 0; k < 17; k++) many_t[k] = (etr_vkn_mtex){2, 30u + (uint32_t)k, 4, (uint8_t)k};
-    const etr_vkn_mplan_in in2 = {many_t, 17, 0, 0, 0, 1, 1, 1, 0};
+    const etr_vkn_mplan_in in2 = {many_t, 17, 0, 0, 0, 1, 1, 1, 0, 0, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, &fs, 32, &in2, &mp, &pv, &pf), ETR_MRG_P_WORDS);
-    const etr_vkn_mplan_in in3 = {tx, 3, 0, 0, 0, 1, 1, 1, 0};
+    const etr_vkn_mplan_in in3 = {tx, 3, 0, 0, 0, 1, 1, 1, 0, 0, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 3, &vs, NULL, 32, &in3, &mp, &pv, &pf), ETR_MRG_P_STAGES);   // (an FS texture without a fragment stage)
     // footprints: the larger of the two stages, ANY wins; a non-delta block stays ANY
     CHECK_EQ(etr_vkn_merge_plan_prog(d, 5, 0x0003, &vs, &fs, 32, &mp, &pv, &pf), ETR_MRG_P_OK);
@@ -447,7 +448,7 @@ static void run_bda(void) {
     etr_mrg_scan_t vs = {.ok = 1, .out_end = 5, .builtins = ETR_MRG_B_VERTEX}, fs = {.ok = 1, .in_end = 7};
     const etr_vkn_mdyn d[5] = {{2, 0, 0, 1}, {2, 4, 4, 1}, {2, 6, 0, 0}, {2, 10, 4, 1}, {2, 48, 0, 1}};
     etr_vkn_mprog mp; etr_mrg_plan pv, pf;
-    const etr_vkn_mplan_in in = {NULL, 0, 1, 3, 0, 1, 1, 1, 1};
+    const etr_vkn_mplan_in in = {NULL, 0, 1, 3, 0, 1, 1, 1, 1, 0, 0};
     CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x0003, &vs, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
     CHECK_EQ(mp.bda, 1); CHECK(pv.bda && pf.bda);
     CHECK_EQ(mp.dword[1], 8); CHECK_EQ(mp.dword[3], 10); CHECK_EQ(mp.vid_word, 12); CHECK_EQ(mp.cond_word, 13); CHECK_EQ(mp.dword[0], 14); CHECK_EQ(mp.dword[4], 16);
@@ -471,9 +472,56 @@ static void run_bda(void) {
     b.dyn[2] = 0x800; CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_DYN); b.dyn[2] = a.dyn[2];   // (a block that is not a delta: still equal)
     bx.addr[1] = 0; CHECK_EQ(etr_vkn_merge_alone(&b, &bx), ETR_MRG_R_NOADDR);
 }
+// [5.15д 2.12] vertex pulling (hle_etr_vkn_vtx.h): the plan (no vertexOffset word, the stream slots after the VS words, the VS inputs'
+// locations free, up to 12 record vectors), two draws whose streams sit in other buffers / at other bases (pair OK, vertexOffset 0 - the
+// path before refused them: "vertex buffers" / "stream offsets"), the slot words decoded back, a wrong word caught, a draw that cannot pull alone
+static void run_pull(void) {
+    etr_mrg_scan_t vs = {.ok = 1, .out_end = 5, .builtins = ETR_MRG_B_VERTEX, .in_locs = 0x000f}, fs = {.ok = 1, .in_end = 7};
+    const etr_vkn_mdyn d[5] = {{2, 0, 0, 1}, {2, 4, 4, 1}, {2, 6, 0, 0}, {2, 10, 4, 1}, {2, 48, 0, 1}};
+    etr_vkn_mprog mp; etr_mrg_plan pv, pf;
+    const etr_vkn_mplan_in in = {NULL, 0, 1, 3, 0, 1, 1, 1, 1, 1, 3};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x000f, &vs, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
+    CHECK_EQ(mp.pull, 1); CHECK_EQ(mp.pull_n, 3); CHECK_EQ(mp.vlocs, 0x000f);
+    CHECK_EQ(mp.vid_word, -1); CHECK_EQ(mp.cond_word, 12); CHECK_EQ(mp.dword[0], 13); CHECK_EQ(mp.dword[4], 15); CHECK_EQ(mp.pull_word, 17);   // (FS deltas 8..11)
+    CHECK_EQ(mp.nvec, 6); for (int v = 0; v < 6; v++) CHECK_EQ(mp.loc[v], v);   // (the inputs' locations 0..3 free: Private in the pulled VS)
+    CHECK(pv.pull && !pv.vid && pv.pull_n == 3 && pv.pull_vec == 4 && pv.pull_comp == 1 && pv.pull_spec == ETR_MRG_PULL_SPEC && !pf.pull);
+    // 16 VS textures: 34 words without pulling (9 vectors > 8: refused as before), 38 with 4 slots (10 vectors <= 12: planned)
+    etr_vkn_mtex t16[16]; for (int k = 0; k < 16; k++) t16[k] = (etr_vkn_mtex){2, 30u + (uint32_t)k, 0, (uint8_t)k};
+    const etr_vkn_mplan_in in16 = {t16, 16, 1, 3, 0, 1, 1, 1, 1, 0, 0}, in16p = {t16, 16, 1, 3, 0, 1, 1, 1, 1, 1, 4};
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x000f, &vs, &fs, 32, &in16, &mp, &pv, &pf), ETR_MRG_P_WORDS);
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x000f, &vs, &fs, 32, &in16p, &mp, &pv, &pf), ETR_MRG_P_OK); CHECK_EQ(mp.nvec, 10); CHECK_EQ(mp.pull_word, 33);
+    CHECK_EQ(etr_vkn_merge_plan_prog2(d, 5, 0x000f, &vs, &fs, 32, &in, &mp, &pv, &pf), ETR_MRG_P_OK);
+    memset(&g_mp, 0, sizeof g_mp); g_mp = mp; g_mp.ok = 1;
+    etr_vkn_pkt a, b; etr_vkn_mx ax, bx; mk(&a, &ax); mk(&b, &bx);
+    for (etr_vkn_pkt *p = &a; p; p = p == &a ? &b : NULL) { p->nvb = 3; p->vb[2] = (VkBuffer)(uintptr_t)0x42; p->vbo[2] = 0x30; }
+    ax.addr[0] = 0x1234500001000ull; ax.addr[1] = 0x1234500008000ull; bx.addr[0] = 0x0ab0000300000ull; bx.addr[1] = 0x777000000040ull;
+    b.dyn[0] = 0x300000; b.dyn[1] = 0x40;
+    b.vb[0] = (VkBuffer)(uintptr_t)0x41; b.vbo[0] = 0x777; b.vbo[1] = 0x20000 + 6 * 12 + 2; b.vbo[2] = 0x2a;   // (another buffer; another base, not a whole stride)
+    const uint64_t dev[3] = {0x00006ffffffff000ull, 0x0000700040000000ull, 0x00006fffc0000000ull};   // (slot 1: a carry past 32 bits; slot 2 below slot 0)
+    for (etr_vkn_mx *x = &ax; x; x = x == &ax ? &bx : NULL) {
+        const etr_vkn_pkt *p = x == &ax ? &a : &b; x->vn = 3; x->cset = (VkDescriptorSet)(uintptr_t)0x77;   // (the condition's set)
+        for (int k = 0; k < 3; k++) { x->vstr[k] = (uint8_t)k; x->vdev[k] = dev[k]; x->vaddr[k] = dev[k] + p->vbo[k]; }
+    }
+    int32_t vo = -1;
+    CHECK_EQ(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo), ETR_MRG_R_OK); CHECK_EQ(vo, 0);
+    g_mp.pull = 0; CHECK(etr_vkn_merge_pair(&a, &ax, &b, &bx, &vo) == ETR_MRG_R_VB); g_mp.pull = 1;   // (the streams bound: another buffer ends it)
+    uint32_t rec[4 * ETR_MRG_VECS], cmd[5]; memset(rec, 0, sizeof rec);
+    etr_vkn_merge_record(&a, &b, &bx, vo, 3, rec, cmd);
+    CHECK_EQ(cmd[3], 0);
+    for (uint32_t k = 0; k < 3; k++) CHECK(etr_vkn_vtx_slot_addr(rec + 17, 3, k) == bx.vaddr[k]);
+    CHECK_EQ(rec[17], (uint32_t)bx.vaddr[0]); CHECK_EQ(rec[18], (uint32_t)(bx.vaddr[0] >> 32));
+    CHECK_EQ(etr_vkn_merge_check_pull(&b, &bx, rec), 0);
+    CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 0);
+    CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 3, NULL), 0);
+    rec[20] ^= 4; CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 5); CHECK_EQ(etr_vkn_rec1_check(&a, &ax, &b, &bx, rec, cmd, 3, NULL), 5); rec[20] ^= 4;
+    cmd[3] = 1; CHECK_EQ(etr_vkn_merge_check(&a, &ax, &b, &bx, rec, cmd, 3), 5); cmd[3] = 0;
+    bx.vbad = ETR_VTX_D_NOADDR; CHECK_EQ(etr_vkn_merge_alone(&b, &bx), ETR_MRG_R_VTX); bx.vbad = 0;
+    CHECK_EQ(etr_vkn_merge_alone(&b, &bx), ETR_MRG_R_OK);
+}
 int main(void) {
     run_plan();
     run_bda();   // [5.15c 30.11]
+    run_pull();   // [5.15д 2.12]
     run_pair();
     run_random();
     run_rec1();   // [5.15 30.11]
