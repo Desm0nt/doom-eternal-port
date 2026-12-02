@@ -3,7 +3,6 @@
 //   [os] nativeos/10s [6.1]: the DM_NATIVE_OS primitives a frame (hle_nativeos.c)
 //   [os] G/10s [6.1]: the scheduler lock (hle_thread.c dm_thread_g_census)
 // and, when DM_HLECOUNT is set, the HLE entries a frame by name (hle_count.c) with the TSV rewritten (a force-stop never reaches exit).
-#define DM_SC_STORAGE 1
 #include "dm.h"
 #include "hle_svc_census.h"
 #include <string.h>

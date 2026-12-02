@@ -9,7 +9,6 @@
 // NOS_BENCH=1: the job-queue pattern timed under both wake policies (medians of 7).
 // Linux only (futexes): make -C dm/host/tests nativeos  (or: cc -O2 -pthread -o t_nativeos t_nativeos.c && ./t_nativeos)
 #define DM_NATIVEOS_TEST 1
-#define DM_SC_STORAGE 1   // [6.1] the census counters (hle_svc_census.h) live here
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>

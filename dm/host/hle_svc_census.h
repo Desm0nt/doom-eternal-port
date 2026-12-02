@@ -3,7 +3,8 @@
 // that found nothing to take). hle_svc_census.c prints it every 10 s with the frame count of [vkn] frame/10s ("[os] gate/10s [6.1]",
 // "[os] nativeos/10s [6.1]"); hle_thread.c adds the scheduler lock G ("[os] G/10s [6.1]"). Off: one relaxed load and a branch per
 // counted event. On: relaxed adds into one of 16 shards picked by a hash of pthread_self (no TLS, no allocation, few shared lines).
-// The storage is defined where DM_SC_STORAGE is defined before this include (hle_svc_census.c; the t_nativeos test).
+// The storage is weak in every file that includes this header (one copy after the link): a test that links hle_svc.c or hle.c alone
+// (etr_alias_keep_test, t_loader_weak) needs nothing more.
 #ifndef DM_HLE_SVC_CENSUS_H
 #define DM_HLE_SVC_CENSUS_H
 #include <pthread.h>
@@ -23,12 +24,8 @@ enum {
     SC_N
 };
 typedef struct { _Alignas(64) _Atomic uint64_t svc_n[256], svc_ns[256], k[SC_N]; } dm_sc_shard;
-extern _Atomic int dm_sc_on;   // -1 not read yet, 0 off, 1 on (DM_SVC_CENSUS)
-extern dm_sc_shard dm_sc[16];
-#ifdef DM_SC_STORAGE
-_Atomic int dm_sc_on = -1;
-dm_sc_shard dm_sc[16];
-#endif
+__attribute__((weak)) _Atomic int dm_sc_on = -1;   // -1 not read yet, 0 off, 1 on (DM_SVC_CENSUS)
+__attribute__((weak)) dm_sc_shard dm_sc[16];
 static inline int dm_sc_enabled(void) {
     int v = atomic_load_explicit(&dm_sc_on, memory_order_relaxed);
     if (__builtin_expect(v >= 0, 1)) return v;
