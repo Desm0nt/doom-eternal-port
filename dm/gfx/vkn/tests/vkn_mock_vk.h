@@ -578,6 +578,9 @@ void vkDestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbac
 enum { MK_PC_MAX = 8 };
 static struct { uint64_t h; uint64_t *v; uint32_t n, cap; } mk_pc[MK_PC_MAX]; static uint32_t mk_npc;
 static int mk_pc_hits MK_U, mk_pc_misses MK_U, mk_pc_bad_data MK_U, mk_pc_loaded MK_U;
+// [ETERNAL Р6 2.12] mk_pc_shader = 1: the cache also keeps the compiled STAGES as Turnip does (their code hashes only: no fixed-function state,
+// no vertex input, no pass), as entries with bit 63; mk_pc_sh_hits / _misses: graphics builds whose stage set the cache had / lacked
+static int mk_pc_shader MK_U, mk_pc_sh_hits MK_U, mk_pc_sh_misses MK_U;
 static int mk_pc_of(uint64_t h) { for (uint32_t i = 0; i < mk_npc; i++) if (mk_pc[i].h == h) return (int)i; return -1; }   // under mk_mu
 static int mk_pc_add(int c, uint64_t v) {   // under mk_mu: 1 = it was there
     for (uint32_t i = 0; i < mk_pc[c].n; i++) if (mk_pc[c].v[i] == v) return 1;
@@ -636,10 +639,15 @@ VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n
         const mk_obj *rp = mk_find((uint64_t)(uintptr_t)ci->renderPass, MK_RP);
         if (rp) { MK_FOLD(&rp->rp.natt, 4); for (uint32_t i = 0; i < rp->rp.natt; i++) { MK_FOLD(&rp->rp.att[i].format, 4); MK_FOLD(&rp->rp.att[i].samples, 4); }
                   MK_FOLD(&rp->rp.ncolor, 4); for (uint32_t i = 0; i < rp->rp.ncolor; i++) { const int un = rp->rp.color[i].attachment == VK_ATTACHMENT_UNUSED; MK_FOLD(&un, 4); } MK_FOLD(&rp->rp.has_depth, 4); }
-#undef MK_FOLD
         g->pc_hash = x;
         const int c = cache ? mk_pc_of((uint64_t)(uintptr_t)cache) : -1;
         if (c >= 0) { if (mk_pc_add(c, x)) mk_pc_hits++; else mk_pc_misses++; }
+        if (c >= 0 && mk_pc_shader) {   // [ETERNAL Р6]
+            x = 1469598103934665603ull;
+            for (uint32_t i = 0; i < ci->stageCount; i++) { const mk_obj *m = mk_find((uint64_t)(uintptr_t)ci->pStages[i].module, MK_SMOD); const uint64_t cc = m ? m->code_hash : 0; MK_FOLD(&ci->pStages[i].stage, 4); MK_FOLD(&cc, 8); }
+            if (mk_pc_add(c, x | 1ull << 63)) mk_pc_sh_hits++; else mk_pc_sh_misses++;
+        }
+#undef MK_FOLD
     }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;

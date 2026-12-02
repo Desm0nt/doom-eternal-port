@@ -480,8 +480,10 @@ static void build_one(const breq *q) {
     if (p) SADD(S_BUILT, 1); else SADD(S_BFAIL, 1);
     if (!p && atomic_load(&g_s[S_BFAIL]) <= 2) LOG(RED "[vkn] merge (3.6б): a merged pipeline failed to build (its draws stay one by one; counted)");
 }
+void etr_vkn_warm_mark_bg(void) __attribute__((weak));   // [Р6 2.12] hle_etr_vkn_warm.c: this thread's builds are no frame's
 static void *worker(void *u) {
     (void)u;
+    if (etr_vkn_warm_mark_bg) etr_vkn_warm_mark_bg();
     for (;;) {
         pthread_mutex_lock(&g_mu);
         while (g_qh == g_qt) pthread_cond_wait(&g_cv, &g_mu);

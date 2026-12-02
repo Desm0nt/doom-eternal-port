@@ -408,6 +408,16 @@ VkPipeline vkn_pso_get_at(int slot, const vkn_pso_key *k, const vkn_pso_src *src
 }
 
 VkPipelineCache vkn_pso_cache(void) { const vkn_dev *d = vkn_device(); return d ? cache(d->dev) : VK_NULL_HANDLE; }   // [3.3 26.11]
+// [Р6 2.12] a build outside the table (the warm-up's program pre-build: the driver cache keeps what it compiled); destroyed at once
+int vkn_pso_build_once(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns) {
+    if (ns) *ns = 0;
+    const vkn_dev *d = vkn_device();
+    if (!d || !k || !src) return -1;
+    const VkPipeline p = build(k, src, ns);
+    if (!p) return -1;
+    vkDestroyPipeline(d->dev, p, NULL);
+    return 0;
+}
 int vkn_pso_ready(const vkn_pso_key *k) {   // [3.3 26.11]
     ent *t = tab(); if (!t) return 0;
     const ent *e = find(t, k, vkn_pso_key_hash(k));

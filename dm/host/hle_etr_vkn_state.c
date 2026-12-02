@@ -123,6 +123,8 @@ void nvn_hle_pipecheck_tag(void *nvn_cmdbuf, uint64_t tag) __attribute__((weak))
 extern void (*xbg_pipecheck_fn)(const xbg_pipecheck_old *o) __attribute__((weak));
 // ---- hle_etr_vkn_create.c ----
 int etr_vkn_create_program_info(const void *prog, uint64_t keys[6], VkShaderModule mods[5], uint16_t *vs_inputs) __attribute__((weak));
+// [Р6 2.12] hle_etr_vkn_warm.c DM_VK_NATIVE_ASYNC_PIPE: 1 = a cold key's draw is left out, its pipeline built off the frame
+int etr_vkn_warm_async(const vkn_pso_key *k, const vkn_pso_src *src, uint32_t w, uint32_t h, int dry) __attribute__((weak));
 
 // ---- cache access ----
 #define U8(o) (*(uint8_t *)(c + (o)))
@@ -709,6 +711,20 @@ void etr_vkn_state_new_recording(int i) {
     s->bound = VK_NULL_HANDLE; s->bound_cb = VK_NULL_HANDLE; s->dyn_cb = VK_NULL_HANDLE; s->cb = 0; s->bound_ok = 0; s->rt_ok = 0;
     atomic_fetch_add_explicit(&s->cb_gen, 1, RLX);
 }
+// [Р6 2.12] a miss about to be built in the frame: 1 = the warm-up's fallback builds it off the frame and this draw is left out
+static int st_async(const void *ctx, const vkn_pso_key *k, const vkn_pso_src *src, int dry) {
+    if (!etr_vkn_warm_async) return 0;
+    uint32_t w = 0, h = 0;
+#if ST_HAVE_RPASS
+    if (etr_vkn_rec_cur && etr_vkn_rec_pass) {   // (the open pass's size: a small target never waits for its draw)
+        etr_vkn_rec *rec = etr_vkn_rec_cur((void *)(uintptr_t)RU64(ctx, 0x6c8)); const vkn_rp_info *pi = rec ? etr_vkn_rec_pass(rec) : NULL;
+        if (pi) { w = pi->w; h = pi->h; }
+    }
+#else
+    (void)ctx;
+#endif
+    return etr_vkn_warm_async(k, src, w, h, dry);
+}
 VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int prim, const etr_vkn_state_bind *b) {
     if (i < 0 || i >= CTX_N || !ctx || !b) return VK_NULL_HANDLE;
     st_ctx *s = &g_ctx[i];
@@ -731,10 +747,12 @@ VkPipeline etr_vkn_state_draw(const void *ctx, int i, VkCommandBuffer cb, int pr
 #endif
     if (!p && b->mod) {   // [2.3] the draw's own modules (rewritten for its set layout)
         memcpy(src.mod, b->mod, sizeof src.mod); src.vs_inputs = b->vs_inputs;
+        if (src.pass && st_async(ctx, &s->key, &src, b->dry)) return VK_NULL_HANDLE;   // [Р6]
         int built = 0; uint64_t ns = 0;
         p = vkn_pso_get_at(i, &s->key, &src, &built, &ns);
         if (built) { atomic_fetch_add_explicit(&c_builds_draw, 1, RLX); atomic_fetch_add_explicit(&c_build_ns_draw, ns, RLX); }
     } else if (!p && etr_vkn_create_program_info && etr_vkn_create_program_info(s->prog, keys, src.mod, &src.vs_inputs) > 0) {
+        if (src.pass && st_async(ctx, &s->key, &src, b->dry)) return VK_NULL_HANDLE;   // [Р6]
         int built = 0; uint64_t ns = 0;
         p = vkn_pso_get_at(i, &s->key, &src, &built, &ns);
         if (built) { atomic_fetch_add_explicit(&c_builds_draw, 1, RLX); atomic_fetch_add_explicit(&c_build_ns_draw, ns, RLX); }
