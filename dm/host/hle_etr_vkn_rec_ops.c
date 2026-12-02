@@ -292,6 +292,8 @@ static void n_dispatch(NVNcommandBuffer *c, int x, int y, int z) {
 }
 static void n_dispatch_ind(NVNcommandBuffer *c, NVNbufferAddress a) { dispatch(c, E_DISPI, 0, 0, 0, a); }
 void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: game memory the GPU writes
+void etr_vkn_shc_gpu_wrote_k(uint64_t addr, uint64_t n, int kind) __attribute__((weak));   // [Р10 3.12] + who (2 = a fill, 3 = a copy)
+static void shc_wrote(uint64_t a, uint64_t n, int kind) { if (etr_vkn_shc_gpu_wrote_k) etr_vkn_shc_gpu_wrote_k(a, n, kind); else if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(a, n); }
 static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, uint32_t v) {
     etr_vkn_rec *r = rec_of(c, E_CLRBUF); if (!r) return;
     int ci; VkCommandBuffer cb; VkBuffer b; uint64_t off;
@@ -304,7 +306,7 @@ static void n_clear_buffer(NVNcommandBuffer *c, NVNbufferAddress a, size_t n, ui
     if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_CLEARBUF, ci, a, n);   // [fast33]
     for (int k = 0; k < np; k++) vkCmdFillBuffer(cb, pc[k].b, pc[k].off, pc[k].len, v);
     if (etr_vkn_tex_bufwrite) etr_vkn_tex_bufwrite(cb, ci, a, n, 0, v);   // [bufwr 28.11] the texture images over the cleared range (the old path's invalidate_cpu_range)
-    if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(a, n);   // [4.6]
+    shc_wrote(a, n, 2 /* ETR_SHC_W_FILL */);   // [4.6]
     if (np > 1) atomic_fetch_add_explicit(&c_split, 1, RLX);
 }
 static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddress dst, size_t n, int flags) {
@@ -315,7 +317,7 @@ static void n_copy_b2b(NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddre
     piece ps[16], pd[16]; int ns = 0, nd = 0;   // [2.13] both sides piece by piece (a virtual pool's range lies on several physical pools)
     if (pieces(src, n, ps, 16, &ns) || pieces(dst, n, pd, 16, &nd)) { atomic_fetch_add_explicit(&c_fail[E_COPY], 1, RLX); atomic_fetch_add_explicit(&c_copy_nobuf, 1, RLX); return; }
     etr_vkn_rec_outside_pass_why(r, VKN_RP_WHY_COPY);   // [4.2] (the census names the end)
-    if (etr_vkn_shc_gpu_wrote) etr_vkn_shc_gpu_wrote(dst, n);   // [4.6]
+    shc_wrote(dst, n, 3 /* ETR_SHC_W_COPY */);   // [4.6]
     if (etr_vkn_ghost_mem) etr_vkn_ghost_mem(ETR_GW_COPY, ci, dst, n);   // [fast33]
     if (etr_vkn_tex_bufwrite) etr_vkn_tex_bufwrite(VK_NULL_HANDLE, ci, dst, n, 1, 0);   // [bufwr 28.11] named and counted (a copy is not taken back yet)
     int i = 0, j = 0; uint64_t at = 0, regions = 0;

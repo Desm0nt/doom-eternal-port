@@ -53,7 +53,7 @@ static mount_t g_mnt[MAX_MOUNT];   // commit 非空 = 事务式存档挂载 | co
 static int g_nmnt;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
-static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
+static void path_unlock(pthread_mutex_t **m) { if (*m) pthread_mutex_unlock(*m); }   // [6.4] NULL: released early (OpenFile of a read-only mount)
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 // [5.5f.11 / review 12] one lock per mount: name resolution, creation, renames and listings of a mount, and its save Commit / Unmount, take
 // the lock of THAT mount (g_mlk[i]); g_path_lock now only guards the mount table (Mount*, the overlay setting). A save commit (clonefile +
@@ -107,7 +107,8 @@ __attribute__((weak)) void front_save_failed(int err) { LOG("front_save_failed(e
 // DM_FSLOG=<文件>：每次 ReadFile 记一行 TSV「启动后秒\t客体路径\t偏移\t长度\t客体缓冲地址」（启动读了哪些字节，离线对清单反查用）
 // DM_FSLOG=<file>: each ReadFile logs one TSV line "seconds since boot\tguest path\toffset\tlength\tguest buffer address" (which bytes boot read, for offline reverse lookup against the manifest)
 static FILE *g_fslog; static char *g_fdpath[65536]; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;   // [5.5f.3] g_fdpath: the whole fd range of g_fmode (was 4096)
-static void fslog_init(void) { static int done; if (done) return; done = 1; const char *e = getenv("DM_FSLOG"); if (e && !(g_fslog = fopen(e, "w"))) die("DM_FSLOG 打不开 %s", e); }
+static void fslog_init_once(void) { const char *e = getenv("DM_FSLOG"); if (e && !(g_fslog = fopen(e, "w"))) die("DM_FSLOG 打不开 %s", e); }
+static void fslog_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, fslog_init_once); }   // [6.4] (OpenFile of a read-only mount runs without the mount's lock now)
 
 static const char *envdir(const char *var, const char *rel, char *buf, size_t n) {
     const char *v = getenv(var);
@@ -815,27 +816,176 @@ static ssize_t data_pread_inner(int fd, void *buf, size_t n, off_t off) {   // �
     }
     return (ssize_t)done;
 }
+// ---------- [6.4] files of the read-only mounts: closes in the background, opens without the mount's lock, the file census ----------
+// On Horizon the RomFS is a read-only image whose tables fsp-srv keeps in memory: opening or closing a RomFS file is a table operation, no
+// storage request. Here the RomFS lives on shared storage (/sdcard/Download, a FUSE file system served by MediaProvider): every open() is a
+// LOOKUP + OPEN request to that process and every close() a FLUSH request whose answer the caller waits for (DOS2 23.11, KB HLE-42: 8 s of
+// loader-thread time in close() per level load). Three exact changes, as DOS2 / NieR (dos2-port 1c6582b9, the file-system part of KB HLE-35):
+//  - DM_FS_ROM_ASYNC_CLOSE (1 = default; 0 = every close at once, as before): CloseFile of a file opened for reading on a read-only mount
+//    (RomFS, its overlay layers, add-on content) hands the descriptor to one closer thread (dm-romclose) and returns at once. The descriptor
+//    number stays taken until the closer has closed it, so no open can get it before; a second CloseFile of the same handle meanwhile is
+//    ignored (it would close the number the closer is about to close: counted). Saves, temp and every file opened for writing are closed at
+//    once, as before. The queue holds RC_Q; when it is full the close is done at once (counted).
+//  - OpenFile of a read-only mount with the name index (5.5f.11) lets the mount's lock go once the name is resolved: the open() request to
+//    FUSE no longer holds the other loader threads' opens of that mount (the mount never changes; the index has its own lock). A file
+//    without "<name>.holes" next to it in the index skips the extent-table probe (an fopen of a missing file: one more FUSE request).
+//  - DM_FS_ROM_FADVISE (0 = default, as DOS2; 1 = POSIX_FADV_RANDOM, 2 = POSIX_FADV_SEQUENTIAL: the kernel's read-ahead off / doubled on
+//    those descriptors) - the read-ahead A/B of the roadmap row 6.4.
+// The census line "[fs] census (6.4) <from> -> <to>" at every console anchor (hle_eternal_ui.c: launch / "Map loaded" / LevelLoadCompleted,
+// printed by the first file call after it; without anchors every 30 s): opens, closes and reads of the game's threads in that window with
+// their wall time (a guest thread waiting on storage), the closer's time taken off the guest threads, the skipped probes.
+long long dm_anchor_get(int kind, int n) __attribute__((weak));   // hle_eternal_ui.c: kind 0 launch, 1 load, 2 map; n 0 = how many so far
+enum { RC_Q = 4096 };
+static int g_rc_q[RC_Q]; static unsigned g_rc_head, g_rc_tail; static int g_rc_on = -1, g_rc_busy;
+static pthread_mutex_t g_rc_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rc_cv = PTHREAD_COND_INITIALIZER, g_rc_idle = PTHREAD_COND_INITIALIZER;
+static uint8_t g_fro[65536];    // fd -> 1: opened for reading on a read-only mount (its close may go to the closer)
+static uint8_t g_fpend[65536];  // fd -> 1: handed to the closer (set before the hand-over; cleared by the OpenFile that gets the number again)
+// a close (the closer's or at once) bumps it before close(); OpenFile reads it after open(): the fd-indexed tables of a number written by the
+// thread that closed it come before the writes of the thread that gets the number again (the kernel orders close / open of one number; this
+// makes it visible to the memory model and to TSan, which does not model descriptor reuse)
+static _Atomic uint64_t g_fd_gen;
+static int g_fadv = -1;
+enum { FC_OPEN_N, FC_OPEN_NS, FC_OPEN_MAX, FC_XOPEN_N, FC_XOPEN_NS, FC_CLOSE_N, FC_CLOSE_NS, FC_CLOSE_MAX, FC_ASYNC_N, FC_FULL_N, FC_TWICE_N,
+       FC_CLOSER_NS, FC_CLOSER_MAX, FC_QMAX, FC_READ_N, FC_READ_B, FC_READ_NS, FC_READ_MAX, FC_HOLES_SKIP, FC_EARLY_N, FC_N };
+static _Atomic uint64_t g_fc[FC_N];
+static void fc_add(int i, uint64_t v) { atomic_fetch_add_explicit(&g_fc[i], v, memory_order_relaxed); }
+static void fc_max(int i, uint64_t v) { uint64_t m = atomic_load_explicit(&g_fc[i], memory_order_relaxed); while (v > m && !atomic_compare_exchange_weak(&g_fc[i], &m, v)) {} }
+static void *rc_main(void *a) {
+    (void)a;
+#if defined(__linux__) || defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "dm-romclose");
+#endif
+    for (;;) {
+        pthread_mutex_lock(&g_rc_mu);
+        while (g_rc_head == g_rc_tail) { g_rc_busy = 0; pthread_cond_broadcast(&g_rc_idle); pthread_cond_wait(&g_rc_cv, &g_rc_mu); }
+        const int fd = g_rc_q[g_rc_tail % RC_Q]; g_rc_tail++; g_rc_busy = 1;
+        pthread_mutex_unlock(&g_rc_mu);
+        atomic_fetch_add_explicit(&g_fd_gen, 1, memory_order_release);   // (before the close: the OpenFile that gets fd next sees the closer's view)
+        const uint64_t t0 = now_ns(); close(fd); const uint64_t d = now_ns() - t0;   // (g_fpend[fd] stays 1: the next OpenFile that gets fd clears it)
+        fc_add(FC_CLOSER_NS, d); fc_max(FC_CLOSER_MAX, d);
+    }
+    return NULL;
+}
+static int rc_decide(void) {   // once (under g_rc_mu)
+    if (g_rc_on >= 0) return g_rc_on;
+    const char *e = getenv("DM_FS_ROM_ASYNC_CLOSE"); int on = !(e && *e == '0');
+    if (on) {
+        pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &at, rc_main, NULL)) on = 0;
+        pthread_attr_destroy(&at);
+    }
+    LOG("[fs] rom file closes (6.4): %s", on ? "by a closer thread dm-romclose (a close of a shared-storage file waits for the FUSE daemon; the guest call returns at once; "
+                                             "DM_FS_ROM_ASYNC_CLOSE=0 = at once)" : "at once (DM_FS_ROM_ASYNC_CLOSE=0 or no thread)");
+    __atomic_store_n(&g_rc_on, on, __ATOMIC_RELAXED); return on;   // (read without the lock by the census line)
+}
+static int rc_push(int fd) {   // 1 = queued for the closer, 0 = close it now
+    pthread_mutex_lock(&g_rc_mu);
+    int ok = rc_decide() && g_rc_head - g_rc_tail < RC_Q;
+    if (ok) { __atomic_store_n(&g_fpend[fd], 1, __ATOMIC_RELEASE); g_rc_q[g_rc_head % RC_Q] = fd; g_rc_head++; fc_max(FC_QMAX, g_rc_head - g_rc_tail); pthread_cond_signal(&g_rc_cv); }
+    else if (g_rc_on) fc_add(FC_FULL_N, 1);
+    pthread_mutex_unlock(&g_rc_mu);
+    return ok;
+}
+// every close handed over so far is done (host tests; the save quiesce does not need it: no save file goes to the closer)
+void dm_fs_rc_drain(void) {
+    pthread_mutex_lock(&g_rc_mu);
+    while (g_rc_on > 0 && (g_rc_head != g_rc_tail || g_rc_busy)) pthread_cond_wait(&g_rc_idle, &g_rc_mu);
+    pthread_mutex_unlock(&g_rc_mu);
+}
+static void fs_census_line(const char *from, const char *to, double secs) {
+    static uint64_t prev[FC_N]; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t d[FC_N];
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < FC_N; i++) { const uint64_t v = atomic_load(&g_fc[i]); d[i] = v - prev[i]; prev[i] = v; }
+    d[FC_OPEN_MAX] = atomic_exchange(&g_fc[FC_OPEN_MAX], 0); d[FC_CLOSE_MAX] = atomic_exchange(&g_fc[FC_CLOSE_MAX], 0);   // (maxima: of the window)
+    d[FC_CLOSER_MAX] = atomic_exchange(&g_fc[FC_CLOSER_MAX], 0); d[FC_READ_MAX] = atomic_exchange(&g_fc[FC_READ_MAX], 0); d[FC_QMAX] = atomic_exchange(&g_fc[FC_QMAX], 0);
+    prev[FC_OPEN_MAX] = prev[FC_CLOSE_MAX] = prev[FC_CLOSER_MAX] = prev[FC_READ_MAX] = prev[FC_QMAX] = 0;
+    pthread_mutex_unlock(&mu);
+    LOG("[fs] census (6.4) %s -> %s (%.1f s): read-only mounts: opens %llu (%.0f ms on the game's threads, max %.1f ms; the mount's lock let go before open() %llu, "
+        ".holes probes skipped %llu); closes at once %llu (%.0f ms, max %.1f ms), by the closer %llu (%.0f ms taken off the game's threads, max %.1f ms; queue full %llu, "
+        "deepest %llu, a second close of a handed-over handle ignored %llu); other mounts: opens %llu (%.0f ms); reads %llu, %.1f MB (%.0f ms in pread on the game's threads, "
+        "max %.1f ms); DM_FS_ROM_ASYNC_CLOSE=%d DM_FS_ROM_FADVISE=%d",
+        from, to, secs, (unsigned long long)d[FC_OPEN_N], d[FC_OPEN_NS] / 1e6, d[FC_OPEN_MAX] / 1e6, (unsigned long long)d[FC_EARLY_N], (unsigned long long)d[FC_HOLES_SKIP],
+        (unsigned long long)d[FC_CLOSE_N], d[FC_CLOSE_NS] / 1e6, d[FC_CLOSE_MAX] / 1e6, (unsigned long long)d[FC_ASYNC_N], d[FC_CLOSER_NS] / 1e6, d[FC_CLOSER_MAX] / 1e6,
+        (unsigned long long)d[FC_FULL_N], (unsigned long long)d[FC_QMAX], (unsigned long long)d[FC_TWICE_N], (unsigned long long)d[FC_XOPEN_N], d[FC_XOPEN_NS] / 1e6,
+        (unsigned long long)d[FC_READ_N], d[FC_READ_B] / 1048576.0, d[FC_READ_NS] / 1e6, d[FC_READ_MAX] / 1e6, __atomic_load_n(&g_rc_on, __ATOMIC_RELAXED) > 0,
+        __atomic_load_n(&g_fadv, __ATOMIC_RELAXED) < 0 ? 0 : __atomic_load_n(&g_fadv, __ATOMIC_RELAXED));
+}
+// after a file call: a new console anchor closes the window since the previous one (one line; the first: from the start); a build without
+// the anchors (host tests) prints a line every 30 s
+static void fs_census_tick(void) {
+    static _Atomic uint64_t seen, last_ns; static char prev_name[32] = "start"; static uint64_t prev_t; static long long had[3];
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (dm_anchor_get) {
+        long long c[3]; for (int k = 0; k < 3; k++) { c[k] = dm_anchor_get(k, 0); if (c[k] < 0) c[k] = 0; }
+        const uint64_t key = (uint64_t)c[0] | (uint64_t)c[1] << 21 | (uint64_t)c[2] << 42;
+        if (key == atomic_load_explicit(&seen, memory_order_relaxed) || pthread_mutex_trylock(&mu)) return;
+        if (key != atomic_load(&seen)) {
+            int kind = -1; for (int k = 0; k < 3; k++) if (c[k] != had[k]) { kind = k; had[k] = c[k]; }
+            static const char *const nm[3] = {"launch", "load", "map"};
+            char to[32]; snprintf(to, sizeof to, "%s #%lld", kind >= 0 ? nm[kind] : "?", kind >= 0 ? c[kind] : 0);
+            const long long ta = kind >= 0 ? dm_anchor_get(kind, (int)c[kind]) : -1;
+            const uint64_t t = ta > 0 ? (uint64_t)ta : now_ns(), t0 = prev_t ? prev_t : g_t0_ns;
+            fs_census_line(prev_name, to, t > t0 ? (t - t0) / 1e9 : 0);
+            strlcpy(prev_name, to, sizeof prev_name); prev_t = t; atomic_store(&seen, key);
+        }
+        pthread_mutex_unlock(&mu); return;
+    }
+    const uint64_t now = now_ns(); uint64_t l = atomic_load_explicit(&last_ns, memory_order_relaxed);
+    if (!l) { atomic_compare_exchange_strong(&last_ns, &l, now); return; }
+    if (now - l < 30000000000ull || !atomic_compare_exchange_strong(&last_ns, &l, now)) return;
+    fs_census_line("30 s ago", "now", (now - l) / 1e9);
+}
+// the extent table "<archive>.holes" is not in the archive's directory (a read-only mount with the name index): no probe needed
+static int holes_absent(const char *hp) {
+    const char *sl = strrchr(hp, '/'); if (!sl || sl == hp) return 0;
+    char dir[1024], name[0x301];
+    if ((size_t)(sl - hp) >= sizeof dir || snprintf(name, sizeof name, "%s.holes", sl + 1) >= (int)sizeof name) return 0;
+    memcpy(dir, hp, (size_t)(sl - hp)); dir[sl - hp] = 0;
+    const char *ph = NULL; const int e = errno, r = ix_lookup(dir, name, &ph); errno = e;
+    return r == 0;
+}
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {
+    const uint64_t t_in = now_ns();
     HP(path);
     if (mode & (MODE_WRITE | MODE_APPEND)) RW();
+    const int rro = ro && !(mode & (MODE_WRITE | MODE_APPEND));   // [6.4] reading a read-only mount
+    int idx = 0;
+    if (rro) { const char *c = strchr(path, ':'); const int mi = c ? mount_index_n(path, (size_t)(c - path)) : -1; idx = mi >= 0 && g_mnt[mi].idx; }
+    if (idx) { pthread_mutex_unlock(path_guard); path_guard = NULL; fc_add(FC_EARLY_N, 1); }   // [6.4] the name is resolved; the mount never changes
     int fd = open(hp, (mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
     if (fd < 0) return err_res("open", hp);
+    (void)atomic_load_explicit(&g_fd_gen, memory_order_acquire);   // [6.4] (see g_fd_gen)
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
     if (fd >= (int)sizeof g_fmode) die("fd 超出表");
+    __atomic_store_n(&g_fpend[fd], 0, __ATOMIC_RELEASE); g_fro[fd] = (uint8_t)rro;   // [6.4] (the number is ours again: any earlier close of it is done)
     g_fmode[fd] = (uint8_t)mode; *out = (uint64_t)fd; g_fd2s[fd] = (mode & (MODE_WRITE | MODE_APPEND)) && is_d2s(path);
-    g_hm[fd] = NULL; if (!(mode & (MODE_WRITE | MODE_APPEND))) dm_data_note_fd(fd, hp);
+    g_hm[fd] = NULL;
+    if (!(mode & (MODE_WRITE | MODE_APPEND))) { if (idx && holes_absent(hp)) fc_add(FC_HOLES_SKIP, 1); else dm_data_note_fd(fd, hp); }
+#if defined(__linux__) || defined(__ANDROID__)
+    if (rro) {   // [6.4] DM_FS_ROM_FADVISE
+        int fa = __atomic_load_n(&g_fadv, __ATOMIC_RELAXED);
+        if (fa < 0) { const char *a = getenv("DM_FS_ROM_FADVISE"); const int v = a && *a ? atoi(a) : 0; fa = v == 1 || v == 2 ? v : 0; __atomic_store_n(&g_fadv, fa, __ATOMIC_RELAXED); }
+        if (fa) posix_fadvise(fd, 0, 0, fa == 1 ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
+    }
+#endif
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; g_fsave[fd] = 0;
       for (int i = 0; c && i < nmnt(); i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln)) g_fsave[fd] = g_mnt[i].commit[0] != 0; }
     if (g_fsave[fd] && (mode & (MODE_WRITE | MODE_APPEND))) { atomic_fetch_add(&g_save_wopen, 1); save_touch(); }
     fslog_init();
     if (g_fslog && fd < (int)(sizeof g_fdpath / sizeof *g_fdpath)) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[fd]); g_fdpath[fd] = strdup(path); pthread_mutex_unlock(&g_fslog_lock); }
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
+    {   // [6.4] the census
+        const uint64_t d = now_ns() - t_in;
+        if (rro) { fc_add(FC_OPEN_N, 1); fc_add(FC_OPEN_NS, d); fc_max(FC_OPEN_MAX, d); } else { fc_add(FC_XOPEN_N, 1); fc_add(FC_XOPEN_NS, d); }
+        fs_census_tick();
+    }
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) {
     if (!h) { *out = 0; return RES_FAIL; }   // 文件句柄就是 fd，0 是标准输入、不会是游戏打开的文件：打开失败后照用的空句柄 | A file handle is an fd; 0 is standard input and never a file the game opened: it is the null handle the game keeps using after a failed open
-    size_t got = 0; uint64_t t0 = g_flag.bootprof ? now_ns() : 0;
+    size_t got = 0; const uint64_t t0 = now_ns();   // [6.4] (the census: always)
     dm_guest_write_prepare(buf, sz);   // 目标可能是图形层写保护的贴图池页：内核写只读页返回 EFAULT 而不缺页，先解保护并标脏 | The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
 #ifdef DM_GAME_DOOM
     int reprep = 0;
@@ -856,7 +1006,8 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         got += r;
     }
     *out = got;
-    if (g_flag.bootprof) dm_prof_add(PROF_FS_READ, now_ns() - t0, got);
+    { const uint64_t d = now_ns() - t0; fc_add(FC_READ_N, 1); fc_add(FC_READ_B, got); fc_add(FC_READ_NS, d); fc_max(FC_READ_MAX, d);   // [6.4] the census
+      if (g_flag.bootprof) dm_prof_add(PROF_FS_READ, d, got); }
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1：末尾加一列读到内容的 FNV-1a 64（对比两份资源包读到的字节是否一致） | DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
@@ -869,6 +1020,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         if (bytes >= next_b || n % 1000 == 0) { LOG("fs 读 累计 %llu 次 %.1f MiB（本次 fd %d 偏移 %#llx 长 %#zx）", (unsigned long long)n, bytes / 1048576.0, (int)h, (unsigned long long)off, got); if (bytes >= next_b) next_b += 64 << 20; }
         pthread_mutex_unlock(&m);
     }
+    fs_census_tick();   // [6.4]
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) {
@@ -918,11 +1070,20 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
 HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv；宿主 write 已进页缓存，刷新为空操作", Result, h_fs_FlushFile, uint64_t h) { (void)h; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) {
     if (!h) return;
+    const int in = (int)h >= 0 && (int)h < (int)sizeof g_fpend;
+    if (in && __atomic_load_n(&g_fpend[(int)h], __ATOMIC_ACQUIRE)) { fc_add(FC_TWICE_N, 1); return; }   // [6.4] already handed to the closer: a second close
     if (g_fsave[(int)h & 0xffff] && (g_fmode[(int)h & 0xffff] & (MODE_WRITE | MODE_APPEND))) { atomic_fetch_sub(&g_save_wopen, 1); atomic_store(&g_save_last_ns, now_ns()); }
+    const int rro = in && g_fro[(int)h] && !(g_fmode[(int)h] & (MODE_WRITE | MODE_APPEND)) && !g_fsave[(int)h] && !g_fd2s[(int)h];   // [6.4] read-only mount, read only
+    if (in) g_fro[(int)h] = 0;
     g_fmode[(int)h & 0xffff] = 0; g_fsave[(int)h & 0xffff] = 0;
     int d2s = g_fd2s[(int)h & 0xffff]; g_fd2s[(int)h & 0xffff] = 0;
     if ((int)h >= 0 && (int)h < (int)(sizeof g_hm / sizeof *g_hm) && g_hm[(int)h]) { holemap *m = g_hm[(int)h]; g_hm[(int)h] = NULL; free(m->log); free(m->len); free(m->phys); free(m); }
-    close((int)h); if (d2s) atomic_store(&g_d2s_wseq, dm_seq_next()); }   // 先关再取号：取号时内容已落到文件 | Close first, then take the number: by then the content is in the file
+    if (rro && rc_push((int)h)) { fc_add(FC_ASYNC_N, 1); fs_census_tick(); return; }   // [6.4] the closer thread closes it (rc_main)
+    const uint64_t t0 = now_ns();
+    atomic_fetch_add_explicit(&g_fd_gen, 1, memory_order_release);   // [6.4] (see g_fd_gen)
+    close((int)h); if (d2s) atomic_store(&g_d2s_wseq, dm_seq_next());   // 先关再取号：取号时内容已落到文件 | Close first, then take the number: by then the content is in the file
+    if (rro) { const uint64_t d = now_ns() - t0; fc_add(FC_CLOSE_N, 1); fc_add(FC_CLOSE_NS, d); fc_max(FC_CLOSE_MAX, d); fs_census_tick(); }
+}
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv；打开方式由宿主记录", int, h_fs_GetFileOpenMode, uint64_t h) { return g_fmode[(int)h & 0xffff]; }
 
 // ---------- 路径操作 ----------
