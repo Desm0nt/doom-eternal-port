@@ -32,7 +32,7 @@ static int one_file(const char *gpath, int want_fd, int holes) {   // open at wa
     if (h_fs_ReadFile(&n, h, 0, got, N + 16) != RES_OK || n != N || memcmp(got, orig, N)) { printf("    %s fd %d: read %zu bytes, %s\n", gpath, (int)h, n, n == N ? "content differs" : "wrong length"); bad++; }
     if (holes) { size_t k = 0; if (h_fs_ReadFile(&k, h, 30000, got, 100) != RES_OK || k != 100 || memcmp(got, orig + 30000, 100)) { printf("    %s fd %d: read inside the zero range wrong\n", gpath, (int)h); bad++; } }
     int64_t sz = -1; if (h_fs_GetFileSize(&sz, h) != RES_OK || sz != N) { printf("    %s fd %d: size %lld, wanted %d\n", gpath, (int)h, (long long)sz, N); bad++; }
-    h_fs_CloseFile(h);
+    h_fs_CloseFile(h); dm_fs_rc_drain();   // [6.4] (a RomFS close goes to the closer thread: the number is free once it has closed it)
     return bad;
 }
 
@@ -63,7 +63,7 @@ int main(void) {
             const char *a = round ? "rom:/plain.bin" : "rom:/arch.bin", *b = round ? "rom:/arch.bin" : "rom:/plain.bin";
             if (h_fs_OpenFile(&h1, a, MODE_READ) != RES_OK || (int)h1 != 4095) { printf("    %s not at 4095\n", a); bad++; }
             bad += one_file(b, 4096, round == 1);
-            h_fs_CloseFile(h1);
+            h_fs_CloseFile(h1); dm_fs_rc_drain();
             bad += one_file(a, 4095, round == 0);
         }
         CHECK(!bad, "fd 4095 / 4096: open, every byte, the zero range, the original size, close - archive and plain file (%d wrong)", bad);
