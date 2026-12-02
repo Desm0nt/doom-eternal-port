@@ -535,6 +535,23 @@ void dm_nativeos_dump(const uint64_t *objs, const uint32_t *tids, int n) {
     for (uint64_t k = rn; k > lo && k + 32 > rn; k--) { const nos_ev_t *e = &g_ring[(k - 1) & (NOS_RING - 1)];
         fprintf(stderr, "[dm]   -%.3f ms %#x %s %#llx v=%d lr=%#llx\n", (double)(last - e->tick) * 1000.0 / (double)frq, e->tid, g_opname[e->op < 17 ? e->op : 0], (unsigned long long)e->obj, e->v, (unsigned long long)e->lr); }
 }
+// [Р1 2.12] the hang watch's report (hle_thread.c dm_thread_hang_report): the last n ring ops of one guest thread (tid = its handle),
+// newest first, on one line. The ring holds ~256K ops: a thread asleep for long may have none left
+void dm_nativeos_thread_ops(FILE *f, uint32_t tid, int n) {
+    if (g_init < 0 || !g_fam || !g_log_on || n <= 0) return;
+    uint64_t rn = atomic_load(&g_ring_n), lo = rn > NOS_RING ? rn - NOS_RING : 0, last = rn ? g_ring[(rn - 1) & (NOS_RING - 1)].tick : 0, frq = 1000000000;
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
+#endif
+    int c = 0;
+    for (uint64_t k = rn; k > lo && c < n; k--) {
+        const nos_ev_t *e = &g_ring[(k - 1) & (NOS_RING - 1)];
+        if (e->tid != tid) continue;
+        if (!c++) fprintf(f, "  own DM_NATIVE_OS ops (newest first, ms before the ring's last op):");
+        fprintf(f, " [-%.1f ms %s %#llx v=%d lr=%#llx]", (double)(last - e->tick) * 1000.0 / (double)frq, g_opname[e->op < 17 ? e->op : 0], (unsigned long long)e->obj, e->v, (unsigned long long)e->lr);
+    }
+    if (c) fputc('\n', f);
+}
 #else   // no futexes on this host: never bound
 void *dm_nativeos_lookup(const char *name) { (void)name; return NULL; }
 void dm_nativeos_report(void) {}

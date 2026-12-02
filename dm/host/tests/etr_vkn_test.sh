@@ -723,5 +723,8 @@ else echo "t_condvar (hle_thread.c): BUILD FAILED"; grep -E "error" $B/build_t_c
 # verdicts, the chain with DM_VK_NATIVE_MEDIUMP=1, the allow list current, spirv-val (several minutes with the pack)
 if B=$B/mp WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_mp_test.sh") > $B/out_etr_vkn_mp.txt 2>&1; then echo "etr_vkn_mp_test: $(grep -E '^etr_vkn_mp_test rc' $B/out_etr_vkn_mp.txt)"
 else echo "etr_vkn_mp_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $B/out_etr_vkn_mp.txt | head -20; rc=1; fi
+# [Р1 2.12] etr_hangwatch_test.sh: the hang watch (hle_hangwatch.c) and its report body (hle_thread.c dm_thread_hang_report); plain, ASan, TSan
+if B=$B/hangwatch WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_hangwatch_test.sh") > $B/out_etr_hangwatch.txt 2>&1; then grep -E "^etr_hangwatch_test" $B/out_etr_hangwatch.txt
+else echo "etr_hangwatch_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_hangwatch.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc

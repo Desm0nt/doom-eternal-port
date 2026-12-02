@@ -521,6 +521,7 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     if (tl) { vkn_mtf_set_tl(etr_tl_mtf); LOG("[vkn] frame: DM_VK_NATIVE_TIMELINE=1: \"[vkn] timeline/10s\" (threads, contexts, submits with GPU stamps, waits, present; ms from MAIN's begin)"); }
     etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
     etr_vkn_tick_install(main_base, main_size);   // [owner 26.11] the game speed census (refused on another build: the frame goes on)
+    { void dm_hangwatch_start(void) __attribute__((weak)); if (dm_hangwatch_start) dm_hangwatch_start(); }   // [Р1 2.12] DM_HANG_WATCH (hle_hangwatch.c)
     for (int i = 0; i < ETR_CTX_REC; i++) { g_rec[i].ctx = i; g_rec[i].rp = vkn_rp_rec_new((uint32_t)i); if (!g_rec[i].rp) { LOG(RED "[vkn] frame: out of memory"); return -1; } }
     static const struct { const char *n; void *f; } k_nat[] = {
         {"nvnCommandBufferBeginRecording", (void *)n_begin}, {"nvnCommandBufferEndRecording", (void *)n_end}, {"nvnQueueSubmitCommands", (void *)n_submit},

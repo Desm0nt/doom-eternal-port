@@ -370,6 +370,16 @@ static void receipt(const NpadState *s, uint32_t id, uint32_t style, uint64_t km
 }
 
 void (*dm_pad_hook)(uint64_t, uint64_t *, int32_t *, int32_t *, int32_t *, int32_t *);
+#ifdef DM_GAME_ETERNAL
+// [Р1 2.12] the hang watch (hle_hangwatch.c): press edges of the buttons the game was handed (fill), and how often it read the npad
+static _Atomic uint64_t g_hw_btn, g_hw_edge_btn, g_hw_edge_ns, g_hw_edges;
+static uint64_t now_mono_hw(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+void dm_hid_edges(uint64_t *edges, uint64_t *edge_ns, uint64_t *edge_btn, uint64_t *cur_btn, uint64_t *reads) {
+    *edges = atomic_load_explicit(&g_hw_edges, memory_order_acquire); *edge_ns = atomic_load_explicit(&g_hw_edge_ns, memory_order_relaxed);
+    *edge_btn = atomic_load_explicit(&g_hw_edge_btn, memory_order_relaxed); *cur_btn = atomic_load_explicit(&g_hw_btn, memory_order_relaxed);
+    *reads = (uint64_t)atomic_load(&g_sampling);
+}
+#endif
 static void fill(NpadState *s, uint32_t id, uint32_t style) {
     pthread_once(&g_receipt_once, receipt_init);
     DM_PROF(0, "taps", ui_taps_step());
@@ -443,6 +453,12 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     s->attributes = ATTR_CONNECTED;
 #endif
     atomic_store_explicit(&g_sampled_right,(uint32_t)s->rx|((uint64_t)(uint32_t)s->ry<<32),memory_order_release);
+#ifdef DM_GAME_ETERNAL
+    {   // [Р1 2.12] the hang watch (hle_hangwatch.c): button press edges as the game received them (count, CLOCK_MONOTONIC time, which)
+        const uint64_t prev = atomic_exchange_explicit(&g_hw_btn, s->buttons, memory_order_relaxed), up = s->buttons & ~prev;
+        if (up) { atomic_store_explicit(&g_hw_edge_btn, up, memory_order_relaxed); atomic_store_explicit(&g_hw_edge_ns, now_mono_hw(), memory_order_relaxed); atomic_fetch_add_explicit(&g_hw_edges, 1, memory_order_release); }
+    }
+#endif
     receipt(s, id, style, km, read_start_ns);
 }
 

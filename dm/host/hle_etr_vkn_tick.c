@@ -165,6 +165,15 @@ void etr_vkn_tick_present(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+// [Р1 2.12] the hang watch (hle_hangwatch.c): presents and game frames (adaptive + held + fixed) counted so far; 0 = the census is off
+int etr_vkn_tick_counts(uint64_t *presents, uint64_t *game_frames) {
+    if (!g_on) { *presents = *game_frames = 0; return 0; }
+    pthread_mutex_lock(&g_mu);
+    *presents = g_est.presents; *game_frames = g_est.adaptive + g_est.held + g_est.fixed;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
 void etr_vkn_tick_census(void) {
     if (!g_on) return;
     static etr_vkn_tick_est p;

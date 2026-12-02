@@ -36,12 +36,14 @@
 #include <sys/prctl.h>
 #endif
 #if defined(DM_GAME_ETERNAL) && defined(__linux__)
-#define DM_CS2 1   // [ETERNAL] preemptive core scheduling (DM_CORE_SCHED=2) needs futexes and tgkill
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#if defined(__aarch64__)   // [Р1 2.12] its signal context is aarch64's: an x86-64 host test (etr_hangwatch_test) builds without it
+#define DM_CS2 1   // [ETERNAL] preemptive core scheduling (DM_CORE_SCHED=2) needs futexes and tgkill
 #include "dm_uctx.h"
+#endif
 #endif
 #include "hle_thread_name.h"   // [0.5 27.11] the host name of a guest thread
 
@@ -103,6 +105,12 @@ typedef struct thr {
     uint64_t nyield, nbackoff, yrun_svc, yrun_t0, yrun_sig, yrun_sig2;   // yields, back-off sleeps, current run of yields (thr_yield)
     uint64_t nspin, srun_svc, srun_t0, spin_ret;   // spin-wait passes and the current spin wait (dm_spin_wait)
     char comm[16];             // [0.5 27.11] the host name it got (thr_self_name; the owning thread alone writes it)
+#ifdef DM_GAME_ETERNAL
+    // [Р1 2.12] the hang watch (hle_hangwatch.c, dm_thread_hang_report): when the current G wait began and its timeout (ns, < 0 none),
+    // and the thread's own last sync operations (sync_log, under G): a long-blocked thread's ops leave the global ring in ~1 s
+    uint64_t wsince_ns; int64_t wto_ns;
+    struct { uint64_t ns, a, b; uint32_t v; int32_t r; char op; } hops[16]; uint32_t nhops;
+#endif
 } thr_t;
 static thr_t *g_all;
 
@@ -794,6 +802,9 @@ static int spin_phase_on(void) {
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+#ifdef DM_GAME_ETERNAL
+    t->wsince_ns = now_ns(); t->wto_ns = ns;   // [Р1 2.12] the hang watch's "since / timeout"
+#endif
 #ifdef DM_GAME_DOOM
     hand_leave(t);   // blocking gives the core back
 #endif
@@ -839,6 +850,9 @@ static void sync_log(char op, uint64_t a, uint64_t b, uint32_t v, int32_t r) {  
     thr_t *self = pthread_getspecific(g_keythr);
     sync_ev_t *e = &g_sync[g_sync_n++ & (SYNC_RING - 1)];
     e->ns = now_ns(); e->a = a; e->b = b; e->v = v; e->r = r; e->op = op; e->tid = self ? self->handle : 0;
+#ifdef DM_GAME_ETERNAL
+    if (self) { __typeof__(self->hops[0]) *h = &self->hops[self->nhops++ & 15]; h->ns = e->ns; h->a = a; h->b = b; h->v = v; h->r = r; h->op = op; }   // [Р1 2.12]
+#endif
 }
 static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic_compare_exchange_n((uint32_t *)a, exp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
 
@@ -1028,10 +1042,12 @@ void dm_guest_clock_advanced(void) {
 
 // 处理线程 / 同步类 SVC；返回 1 = 已处理
 // Handle thread / synchronization SVCs; returns 1 = handled
-static const char *thr_name(thr_t *t, char *nb, size_t n) {   // SDK ThreadType+0x1a0 = 名字指针 | SDK ThreadType+0x1a0 = name pointer
-    if (!t->arg) return t->handle == 0x1001 ? "主线程" : "?";
+static const char *thr_name_at(uint64_t arg, uint32_t handle, char *nb, size_t n);   // [Р1 2.12] by the copied fields (the hang watch's rows)
+static const char *thr_name(thr_t *t, char *nb, size_t n) { return thr_name_at(t->arg, t->handle, nb, n); }
+static const char *thr_name_at(uint64_t arg, uint32_t handle, char *nb, size_t n) {   // SDK ThreadType+0x1a0 = 名字指针 | SDK ThreadType+0x1a0 = name pointer
+    if (!arg) return handle == 0x1001 ? "主线程" : "?";
     uint64_t np = 0; vm_size_t got = 0;
-    if (vm_read_overwrite(mach_task_self(), t->arg + THR_NAME_OFF, 8, (vm_address_t)&np, &got) || !np) return "?";
+    if (vm_read_overwrite(mach_task_self(), arg + THR_NAME_OFF, 8, (vm_address_t)&np, &got) || !np) return "?";
     // [0.5 27.11] page by page: a name near the end of its mapping used to fail whole (the read wanted all n - 1 bytes)
     size_t have = 0;
     while (have < n - 1) {
@@ -1339,6 +1355,277 @@ void svc_thread_dump(void) {
         vm_deallocate(mach_task_self(), (vm_address_t)ths, nth * sizeof *ths);
     }
 }
+
+#ifdef DM_GAME_ETERNAL
+// ---------- [Р1 2.12] the hang watch's report (hle_hangwatch.c) ----------
+// A live process, not a crash: nothing here may stop the game for long or deadlock it. G is taken only to copy fields (trylock for
+// up to 300 ms: a G that stays held is itself the finding, the copy is then racy and says so); file output, guest-memory and /proc
+// reads come after it is released. A sampled thread is parked (compat thread_suspend = a signal whose handler waits) only for a
+// register copy and process_vm_readv reads of its frame chain: no stdio, malloc, dladdr or lock while it is parked (it may hold any).
+enum { HR_MAX = 160, HR_FR = 20, HR_WH = 8 };
+typedef struct {
+    uint32_t handle, wtag, nhops; int prio, core, vcore, started, exited, host_owned, wkind, native, nw_kind, last_svc, whn;
+    uint64_t id, arg, mask, waddr, wkey, wsince, nw_obj, nw_lr, nw_ns, last_lr, nsvc; int64_t wto;
+    uint32_t whs[HR_WH]; int wh_type[HR_WH], wh_sig[HR_WH];
+    mach_port_t mport; char comm[16];
+    __typeof__(((thr_t *)0)->hops[0]) hops[16];
+} hr_row;
+typedef struct { char st; char wchan[40]; long sys; uint64_t sysarg; unsigned long ticks; } hr_proc;
+static void hr_copy(hr_row *rows, int *n, uint64_t *want, int *nw, int *locked) {   // *locked = G was taken (else a racy copy)
+    int got = 0;
+    for (int i = 0; i < 300 && !got; i++) { if (!pthread_mutex_trylock(&G)) got = 1; else usleep(1000); }
+    if (got) G_took(__LINE__);
+    *locked = got; int k = 0, w = 0;
+    for (thr_t *t = g_all; t && k < HR_MAX; t = t->all) {
+        hr_row *r = &rows[k++]; memset(r, 0, sizeof *r);
+        r->handle = t->handle; r->id = t->id; r->arg = t->arg; r->prio = t->prio; r->core = t->core; r->mask = t->mask; r->vcore = t->vcore;
+        r->started = t->started; r->exited = t->exited; r->host_owned = t->host_owned; r->wkind = t->wkind; r->native = t->native_wait;
+        r->nw_kind = t->nw_kind; r->last_svc = t->last_svc; r->last_lr = t->last_lr; r->nsvc = t->nsvc; r->mport = t->mport;
+        memcpy(r->comm, t->comm, sizeof r->comm); r->comm[15] = 0;
+        if (r->wkind) {
+            r->waddr = t->waddr; r->wkey = t->wkey; r->wtag = t->wtag; r->wsince = t->wsince_ns; r->wto = t->wto_ns;
+            if (r->wkind == 4 && t->whs) {
+                r->whn = t->whn;
+                for (int i = 0; i < t->whn && i < HR_WH; i++) {
+                    const uint32_t h = t->whs[i]; const unsigned x = h - 0x1000; r->whs[i] = h;
+                    if (got && h != H_CUR_THREAD && x > 0 && x < MAX_H) {
+                        r->wh_type[i] = g_h[x].type;
+                        r->wh_sig[i] = g_h[x].type == O_THREAD ? ((thr_t *)g_h[x].obj)->exited : g_h[x].type == O_EVENT_R ? ((event_t *)g_h[x].obj)->signaled : 0;
+                    }
+                }
+            }
+            if (want && w < 62) { if (r->wkind == 2) want[w++] = r->wkey; if (r->wkind == 1 || r->wkind == 2) want[w++] = r->waddr; }
+        }
+        if (r->nw_kind) { r->nw_obj = t->nw_obj; r->nw_lr = t->nw_lr; r->nw_ns = t->nw_ns; }
+        r->nhops = t->nhops; memcpy(r->hops, t->hops, sizeof r->hops);
+    }
+    if (got) G_UNLOCK();
+    *n = k; if (nw) *nw = w;
+}
+static void hr_procread(mach_port_t tid, hr_proc *p) {
+    memset(p, 0, sizeof *p); p->st = '?'; p->sys = -2;
+#if defined(__linux__)
+    char path[80], buf[1024]; FILE *f;
+    snprintf(path, sizeof path, "/proc/self/task/%u/stat", (unsigned)tid);
+    if ((f = fopen(path, "r"))) {
+        size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0; char *q = strrchr(buf, ')'); unsigned long ut = 0, st = 0;
+        if (q && sscanf(q + 2, "%c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &p->st, &ut, &st) == 3) p->ticks = ut + st;
+    }
+    snprintf(path, sizeof path, "/proc/self/task/%u/wchan", (unsigned)tid);
+    if ((f = fopen(path, "r"))) { size_t n = fread(p->wchan, 1, sizeof p->wchan - 1, f); fclose(f); p->wchan[n] = 0; }
+    snprintf(path, sizeof path, "/proc/self/task/%u/syscall", (unsigned)tid);
+    if ((f = fopen(path, "r"))) {
+        if (fgets(buf, sizeof buf, f)) {
+            if (!strncmp(buf, "running", 7)) p->sys = -1;
+            else { unsigned long long a0 = 0; if (sscanf(buf, "%ld %llx", &p->sys, &a0) >= 1) p->sysarg = a0; }
+        }
+        fclose(f);
+    }
+#else
+    (void)tid;
+#endif
+}
+static void hr_sym(uint64_t a, char *b, size_t n) {   // never while a thread is parked (dladdr takes the linker's lock)
+    a &= 0x0000FFFFFFFFFFFFull;   // pointer-authentication bits
+    module_t *m = module_of((void *)(uintptr_t)a); Dl_info di;
+    if (m) snprintf(b, n, "%s+%#llx", m->name, (unsigned long long)(a - (uint64_t)(uintptr_t)m->base));
+    else if (a && dladdr((void *)(uintptr_t)a, &di) && di.dli_sname) snprintf(b, n, "%s+%#lx", di.dli_sname, (unsigned long)(a - (uint64_t)(uintptr_t)di.dli_saddr));
+    else if (a && dladdr((void *)(uintptr_t)a, &di) && di.dli_fname) { const char *s = strrchr(di.dli_fname, '/'); snprintf(b, n, "%s+%#lx", s ? s + 1 : di.dli_fname, (unsigned long)(a - (uint64_t)(uintptr_t)di.dli_fbase)); }
+    else snprintf(b, n, "%#llx", (unsigned long long)a);
+}
+static const hr_row *hr_find(const hr_row *rows, int n, uint32_t h) { for (int i = 0; i < n; i++) if (rows[i].handle == h) return &rows[i]; return NULL; }
+static int hr_rd32(uint64_t a, uint32_t *v) { vm_size_t g = 0; return a > 0x10000 && !vm_read_overwrite(mach_task_self(), a, 4, (vm_address_t)v, &g) && g == 4; }
+static void hr_owner(FILE *f, const hr_row *rows, int n, uint32_t word) {
+    const uint32_t h = word & ~WAITERS_BIT; const hr_row *o = hr_find(rows, n, h); char nb[48];
+    if (o) fprintf(f, " owner %#x \"%s\" guest \"%s\" (%s)", h, o->comm, thr_name_at(o->arg, o->handle, nb, sizeof nb), o->exited ? "EXITED" : o->wkind || o->nw_kind ? "itself waiting" : "not waiting");
+    else if (h) fprintf(f, " owner %#x (not a guest thread)", h);
+    else fprintf(f, " owner none (word %#x)", word);
+}
+void dm_nativeos_thread_ops(FILE *f, uint32_t tid, int n) __attribute__((weak));   // hle_nativeos.c (DM_NATIVE_OS)
+static const char *const hr_wk[] = {"none", "lock (ArbitrateLock)", "condition (WaitProcessWideKeyAtomic)", "address (WaitForAddress)", "sync objects (WaitSynchronization)"};
+static const char *const hr_nk[] = {"?", "mutex", "condition variable", "semaphore", "event", "rw lock (read)", "rw lock (write)", "stream completion"};
+// The report body: what every guest thread does and waits on, `rounds` register samples `gap_ms` apart (who runs, where), the progress
+// over the sampling window (CPU, SVCs, sync ops), then the sync history of the blocked addresses, the DM_NATIVE_OS objects and the job
+// trace (their printers write stderr: fd 2 points at f meanwhile). anchor_tid: the kernel thread that printed the newest anchor
+// (marked). summary: a one-line digest for logcat.
+void dm_thread_hang_report(FILE *f, int rounds, int gap_ms, int anchor_tid, char *summary, size_t sumn) {
+    if (rounds < 1) rounds = 1;
+    if (rounds > 10) rounds = 10;
+    if (gap_ms < 10) gap_ms = 10;
+    if (summary && sumn) summary[0] = 0;
+    hr_row *a = calloc(HR_MAX, sizeof *a), *b = calloc(HR_MAX, sizeof *b); hr_proc *pa = calloc(HR_MAX, sizeof *pa), *pb = calloc(HR_MAX, sizeof *pb);
+    uint64_t (*smp)[HR_FR + 2] = calloc((size_t)rounds * HR_MAX, sizeof *smp); int *bad = calloc(HR_MAX, sizeof *bad);
+    if (!a || !b || !pa || !pb || !smp || !bad) { fprintf(f, "hang report: out of memory\n"); free(a); free(b); free(pa); free(pb); free(smp); free(bad); return; }
+    uint64_t want[64]; int na = 0, nb = 0, nw = 0, la = 0, lb = 0;
+    const int gt = atomic_load(&g_G_tid), gl = atomic_load(&g_G_line); const uint64_t gs = atomic_load(&g_G_since);
+    hr_copy(a, &na, want, &nw, &la);
+    const uint64_t t0 = now_ns();
+    for (int i = 0; i < na; i++) if (!a[i].exited && a[i].mport) hr_procread(a[i].mport, &pa[i]);
+    if (!la) fprintf(f, "G (the HLE scheduler lock): NOT FREED within 300 ms, held by tid %d since hle_thread.c:%d for %.1f ms: the rows below are a racy copy\n", gt, gl, gs && t0 > gs ? (t0 - gs) / 1e6 : -1.0);
+    else if (gt) fprintf(f, "G (the HLE scheduler lock): busy (tid %d, hle_thread.c:%d) but taken within 300 ms\n", gt, gl);
+    else fprintf(f, "G (the HLE scheduler lock): free\n");
+    fprintf(f, "\n== guest threads (%d): wait = the HLE wait (G) or a DM_NATIVE_OS futex wait; proc = /proc state, wchan, syscall nr + arg0 (-1 running) ==\n", na);
+    for (int i = 0; i < na; i++) {
+        const hr_row *r = &a[i]; const hr_proc *p = &pa[i]; char nb_[48], s1[96];
+        hr_sym(r->last_lr, s1, sizeof s1);
+        fprintf(f, "thread %#x \"%s\" guest \"%s\" prio %d core %d mask %#llx vcore %d%s%s%s%s | proc %c %s sys %ld %#llx | cpu %.2f s, svc %llu, last svc %#x lr %s\n",
+                r->handle, r->comm, thr_name_at(r->arg, r->handle, nb_, sizeof nb_), r->prio, r->core, (unsigned long long)r->mask, r->vcore,
+                r->exited ? " EXITED" : "", r->started || r->handle == 0x1001 ? "" : " not started", r->host_owned ? " host-made" : "",
+                anchor_tid && (int)r->mport == anchor_tid ? " [printed the newest anchor]" : "",
+                p->st, p->wchan[0] ? p->wchan : "-", p->sys, (unsigned long long)p->sysarg, p->ticks / 100.0, (unsigned long long)r->nsvc, r->last_svc, s1);
+        if (r->wkind) {
+            const double since = r->wsince && t0 > r->wsince ? (t0 - r->wsince) / 1e6 : -1;
+            fprintf(f, "  wait: %s addr %#llx", hr_wk[r->wkind & 7], (unsigned long long)r->waddr);
+            if (r->wkind == 1) { uint32_t w = 0; fprintf(f, " tag %#x", r->wtag); if (hr_rd32(r->waddr, &w)) hr_owner(f, a, na, w); }
+            if (r->wkind == 2) {
+                uint32_t w = 0, k = 0; fprintf(f, " key %#llx", (unsigned long long)r->wkey);
+                if (hr_rd32(r->wkey, &k)) fprintf(f, "=%#x", k);
+                if (hr_rd32(r->waddr, &w)) { fprintf(f, " lock word %#x", w); if (w) hr_owner(f, a, na, w); }
+            }
+            if (r->wkind == 3) { uint32_t w = 0; if (hr_rd32(r->waddr, &w)) fprintf(f, " value %#x", w); }
+            if (r->wkind == 4) {
+                fprintf(f, " %d handle(s):", r->whn);
+                for (int k = 0; k < r->whn && k < HR_WH; k++) {
+                    const hr_row *o = r->wh_type[k] == O_THREAD ? hr_find(a, na, r->whs[k]) : NULL;
+                    fprintf(f, " %#x(%s%s%s)", r->whs[k], r->wh_type[k] == O_THREAD ? "thread" : r->wh_type[k] == O_EVENT_R ? "event" : r->wh_type[k] ? "other" : "?",
+                            r->wh_sig[k] ? ", signaled" : "", o ? o->exited ? ", exited" : ", alive" : "");
+                }
+            }
+            if (since >= 0) fprintf(f, "; since %.1f ms", since);
+            if (r->wto < 0) fprintf(f, ", no timeout\n"); else fprintf(f, ", timeout %.1f ms\n", r->wto / 1e6);
+        }
+        if (r->nw_kind) {
+            char s2[96]; hr_sym(r->nw_lr, s2, sizeof s2);
+            fprintf(f, "  wait: native %s %#llx since %.1f ms, called from %s", hr_nk[r->nw_kind < 8 ? r->nw_kind : 0], (unsigned long long)r->nw_obj,
+                    r->nw_ns && t0 > r->nw_ns ? (t0 - r->nw_ns) / 1e6 : -1.0, s2);
+            if (r->nw_kind == 1) { uint32_t w = 0; if (hr_rd32(r->nw_obj + 0x18, &w)) { fprintf(f, "; critical section word %#x", w); hr_owner(f, a, na, w); } }   // MutexType +0x18
+            uint32_t raw[4]; int ok = 1;
+            for (int k = 0; k < 4 && ok; k++) ok = hr_rd32(r->nw_obj + 4 * (uint64_t)k, &raw[k]);
+            if (ok) fprintf(f, "; object %08x %08x %08x %08x", raw[0], raw[1], raw[2], raw[3]);
+            fputc('\n', f);
+        } else if (r->native) fprintf(f, "  wait: native host wait (dm_host_lock / a blocking HLE wait), depth %d\n", r->native);
+        if (r->nhops) {
+            fprintf(f, "  own sync ops (G ring, newest first; L/l lock enter/exit, U unlock, W/w cv wait enter/exit, S signal, K wake):");
+            for (uint32_t k = 0; k < 16 && k < r->nhops; k++) {
+                const __typeof__(r->hops[0]) *h = &r->hops[(r->nhops - 1 - k) & 15];
+                fprintf(f, " [-%.1f ms %c a=%#llx v=%#x r=%d]", t0 > h->ns ? (t0 - h->ns) / 1e6 : 0.0, h->op, (unsigned long long)h->a, h->v, h->r);
+            }
+            fputc('\n', f);
+        }
+        if (dm_nativeos_thread_ops) dm_nativeos_thread_ops(f, r->handle, 8);
+    }
+    fflush(f);
+    // ---- register samples (each thread parked only for the copy) ----
+    const mach_port_t self = mach_thread_self();
+    for (int k = 0; k < rounds; k++) {
+        if (k) usleep((useconds_t)gap_ms * 1000);
+        for (int i = 0; i < na; i++) {
+            uint64_t *s = smp[(size_t)k * HR_MAX + i];
+            if (a[i].exited || !a[i].mport || bad[i] || a[i].mport == self) continue;
+            if (thread_suspend(a[i].mport) != KERN_SUCCESS) { bad[i] = 1; continue; }
+            arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(a[i].mport, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+                uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
+                s[0] = __darwin_arm_thread_state64_get_pc(st); s[1] = __darwin_arm_thread_state64_get_lr(st);
+                for (int nf = 0; nf < HR_FR && fp && !(fp & 7); nf++) {
+                    uint64_t fr[2]; vm_size_t g2 = 0;
+                    if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &g2) || g2 != 16) break;
+                    s[2 + nf] = fr[1];
+                    if (fr[0] <= fp) break;
+                    fp = fr[0];
+                }
+                if (!s[0]) s[0] = 1;   // sampled
+            }
+            thread_resume(a[i].mport);
+        }
+    }
+    fprintf(f, "\n== register samples: %d round(s) %d ms apart (pc, lr | the x29 frame chain; '=' = the same as the round before) ==\n", rounds, gap_ms);
+    for (int i = 0; i < na; i++) {
+        if (a[i].exited || !a[i].mport) continue;
+        if (bad[i]) { fprintf(f, "thread %#x \"%s\": not sampled (no answer to the park signal in 200 ms)\n", a[i].handle, a[i].comm); continue; }
+        for (int k = 0; k < rounds; k++) {
+            const uint64_t *s = smp[(size_t)k * HR_MAX + i];
+            if (!s[0]) continue;
+            if (k && !memcmp(s, smp[(size_t)(k - 1) * HR_MAX + i], sizeof *smp)) { fprintf(f, "thread %#x #%d: =\n", a[i].handle, k); continue; }
+            char ln[2600], sb[96]; int p = snprintf(ln, sizeof ln, "thread %#x #%d:", a[i].handle, k);
+            hr_sym(s[0], sb, sizeof sb); p += snprintf(ln + p, sizeof ln - p, " pc %s", sb);
+            hr_sym(s[1], sb, sizeof sb); p += snprintf(ln + p, sizeof ln - p, " lr %s |", sb);
+            for (int q = 2; q < HR_FR + 2 && s[q] && p < (int)sizeof ln - 100; q++) { hr_sym(s[q], sb, sizeof sb); p += snprintf(ln + p, sizeof ln - p, " %s", sb); }
+            fprintf(f, "%s\n", ln);
+        }
+    }
+    // ---- progress over the window ----
+    hr_copy(b, &nb, NULL, NULL, &lb);
+    for (int i = 0; i < nb; i++) if (!b[i].exited && b[i].mport) hr_procread(b[i].mport, &pb[i]);
+    const double win = (now_ns() - t0) / 1e9;
+    fprintf(f, "\n== progress over %.2f s (CPU from /proc, SVCs, own G sync ops; 'same wait' = still in the wait it was in)%s ==\n", win, lb ? "" : " (racy copy: G held)");
+    int sp = 0, run = 0, blk = 0, live = 0;
+    for (int i = 0; i < nb; i++) {
+        const hr_row *r = &b[i], *o = hr_find(a, na, r->handle);
+        if (!o || r->exited) continue;
+        live++;
+        const int j = (int)(o - a); const double cpu = pb[i].ticks >= pa[j].ticks ? (pb[i].ticks - pa[j].ticks) / 100.0 : 0;
+        const int same = (r->wkind && r->wkind == o->wkind && r->waddr == o->waddr && r->wsince == o->wsince) ||
+                         (r->nw_kind && r->nw_kind == o->nw_kind && r->nw_obj == o->nw_obj && r->nw_ns == o->nw_ns);
+        fprintf(f, "thread %#x \"%s\": cpu %.0f %%, svc +%llu, sync ops +%u%s\n", r->handle, r->comm, win > 0 ? cpu / win * 100 : 0, (unsigned long long)(r->nsvc - o->nsvc),
+                r->nhops - o->nhops, same ? ", same wait" : r->wkind || r->nw_kind ? ", in another wait at the end" : ", not in a wait at the end");
+        if (cpu > 0.005 || r->nsvc != o->nsvc) {
+            run++;
+            if (summary && sp < (int)sumn - 48) sp += snprintf(summary + sp, sumn - sp, "%s%#x %.0f%%", run > 1 ? ", " : "progress in: ", r->handle, win > 0 ? cpu / win * 100 : 0);
+        } else if (same) blk++;
+    }
+    if (summary && sp < (int)sumn - 80) snprintf(summary + sp, sumn - sp, "%sin the same wait the whole window: %d of %d live; G %s", run ? "; " : "no guest thread progressed; ", blk, live, la ? "free" : "HELD");
+    // ---- the sync history of the blocked addresses: copied under G (the ring is written under it), printed after ----
+    fprintf(f, "\n== sync history of the blocked addresses (G ring, copied under G) ==\n");
+    {
+        enum { PER = 24, LAST = 40 };
+        sync_ev_t *ev = calloc((size_t)nw * PER + LAST, sizeof *ev); int *cnt = calloc((size_t)nw + 1, sizeof *cnt);
+        int got = 0; uint64_t n = 0, t_end = 0;
+        for (int i = 0; i < 300 && !got; i++) { if (!pthread_mutex_trylock(&G)) got = 1; else usleep(1000); }
+        if (got) G_took(__LINE__);
+        if (got && ev && cnt && g_sync_n) {
+            n = g_sync_n; const uint64_t lo = n > SYNC_RING ? n - SYNC_RING : 0; t_end = g_sync[(n - 1) & (SYNC_RING - 1)].ns;
+            for (int i = 0; i < nw; i++) {
+                int dup = !want[i]; for (int j = 0; j < i; j++) dup |= want[j] == want[i];
+                if (dup) { cnt[i] = -1; continue; }
+                for (uint64_t k = n; k > lo && cnt[i] < PER; k--) { const sync_ev_t *e = &g_sync[(k - 1) & (SYNC_RING - 1)]; if (e->a == want[i] || e->b == want[i]) ev[(size_t)i * PER + cnt[i]++] = *e; }
+            }
+            for (uint64_t k = n; k > lo && cnt[nw] < LAST; k--) ev[(size_t)nw * PER + cnt[nw]++] = g_sync[(k - 1) & (SYNC_RING - 1)];
+        }
+        if (got) G_UNLOCK();
+        if (!got) fprintf(f, "(G was not freed within 300 ms: not read)\n");
+        if (ev && cnt && n) {
+            fprintf(f, "%llu ops so far (ring %d); per blocked address the newest %d (L/l lock enter/exit, U unlock, W/w cv wait enter/exit, S signal (r = woken | left<<16), K wake (v = woken thread)); ms before the newest op\n",
+                    (unsigned long long)n, SYNC_RING, PER);
+            for (int i = 0; i <= nw; i++) {
+                if (cnt[i] < 0) continue;
+                if (i < nw) fprintf(f, "sync @%#llx:\n", (unsigned long long)want[i]); else fprintf(f, "the newest %d ops:\n", cnt[i]);
+                for (int k = 0; k < cnt[i]; k++) {
+                    const sync_ev_t *e = &ev[(size_t)i * PER + k];
+                    fprintf(f, "  -%.3f ms %#x %c a=%#llx b=%#llx v=%#x r=%d\n", (t_end - e->ns) / 1e6, e->tid, e->op, (unsigned long long)e->a, (unsigned long long)e->b, e->v, e->r);
+                }
+            }
+        }
+        free(ev); free(cnt);
+    }
+    // ---- the older printers (stderr) into f ----
+    fflush(f); fflush(stderr);
+    const int sv = dup(2);
+    if (sv >= 0 && dup2(fileno(f), 2) >= 0) {
+        uint64_t jw[64][2]; int nj = 0; uint64_t no[64]; uint32_t nt[64]; int nn = 0;
+        for (int i = 0; i < na && nj < 64; i++) if (a[i].wkind == 2) { jw[nj][0] = a[i].wkey - 0x20; jw[nj][1] = a[i].handle; nj++; }
+        for (int i = 0; i < na && nj < 64; i++) if (a[i].nw_kind == 3) { jw[nj][0] = a[i].nw_obj; jw[nj][1] = a[i].handle; nj++; }
+        for (int i = 0; i < na && nn < 64; i++) if (a[i].nw_kind > 0 && a[i].nw_kind < 7 && !a[i].exited) { no[nn] = a[i].nw_obj; nt[nn] = a[i].handle; nn++; }
+        fprintf(stderr, "\n== job trace (nn::os semaphore calls of the job system; empty without DM_JOBTRACE) ==\n");
+        dm_jobtrace_dump(jw, nj);
+        void dm_nativeos_dump(const uint64_t *, const uint32_t *, int) __attribute__((weak));
+        if (dm_nativeos_dump) { fprintf(stderr, "\n== DM_NATIVE_OS: the objects native waiters sleep on, the op ring ==\n"); dm_nativeos_dump(no, nt, nn); }
+        fflush(stderr); dup2(sv, 2);
+    }
+    if (sv >= 0) close(sv);
+    free(a); free(b); free(pa); free(pb); free(smp); free(bad);
+}
+#endif
 
 // ---------- [DOOM] yields, sleeps and spin waits (nxnative hle_thread.c) ----------
 // Yield back-off: a run of yields with no other SVC between them (and no progress, thr_yield) is plain sched_yield for its first

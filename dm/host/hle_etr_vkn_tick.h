@@ -15,6 +15,7 @@ int etr_vkn_tick_range(const char *env_native, const char *env_pace, const char 
 int  etr_vkn_tick_install(const void *main_base, uint64_t main_size);
 void etr_vkn_tick_present(void);
 void etr_vkn_tick_census(void);
+int  etr_vkn_tick_counts(uint64_t *presents, uint64_t *game_frames);   // [Р1 2.12] the hang watch: counts so far (returns 0 when the census is off)
 void etr_vkn_tick_test_clock(uint64_t (*now_us)(void));   // host tests: the census's wall clock (NULL = CLOCK_MONOTONIC)
 
 // The estimate itself (pure; host tests). One step per present with what the game holds right then:
