@@ -198,8 +198,15 @@ final class FrontMenu implements PauseMenu.Listener {
     }
 
     // ---- import: pick an export, confirm, ask for it at the next start (SaveTransfer.applyPending / nx2android dm_saves_request_import) and close the app
+    // [5.5f.5 / review 21] the exports are listed (every file of every export counted) and the request checked on a worker thread: a slow Download
+    // folder or a long history of exports no longer holds the UI thread (input, drawing); a second tap while it reads does nothing
+    private boolean listing;
     private void importSave() {
-        Saves s = host.saves(); String[] saves = s.list();
+        if (listing) return;
+        Saves s = host.saves(); listing = true; menu.setNote(t("Читаю экспорты…", "Reading the exports…"));
+        new Thread(() -> { String[] saves = s.list(); act.runOnUiThread(() -> { listing = false; if (open && !act.isFinishing()) { menu.setNote(null); pickImport(s, saves); } }); }, "front-saves-list").start();
+    }
+    private void pickImport(Saves s, String[] saves) {
         if (saves.length == 0) { menu.setNote(t("Нет экспортов в ", "No exports in ") + s.where()); return; }
         String[] labels = new String[saves.length];
         for (int i = 0; i < saves.length; i++) { String[] f = saves[i].split("\t"); labels[i] = f[0] + (f.length > 2 ? String.format(Locale.ROOT, "  (%s %s, %.1f MB)", f[1], t("файл.", "files"), Long.parseLong(f[2]) / 1048576.0) : ""); }
@@ -207,11 +214,10 @@ final class FrontMenu implements PauseMenu.Listener {
             String name = saves[w].split("\t")[0];
             dialog(new AlertDialog.Builder(act).setMessage(t("Импортировать " + name + "?\nТекущее сохранение сначала экспортируется (…-before-import), игра закроется — запустите её снова.",
                 "Import " + name + "?\nThe current save is exported first (…-before-import), then the game closes: start it again."))
-                .setPositiveButton(t("Импорт", "Import"), (d2, w2) -> {
-                    String err = s.requestImport(name);
+                .setPositiveButton(t("Импорт", "Import"), (d2, w2) -> new Thread(() -> { String err = s.requestImport(name); act.runOnUiThread(() -> {
                     if (err != null) { menu.setNote(t("Не вышло: ", "Failed: ") + err); return; }
                     Toast.makeText(act, t("Игра закрывается для импорта — запустите её снова", "Closing for the import: start the game again"), Toast.LENGTH_LONG).show();
-                    menu.postDelayed(host::quit, 1500); })
+                    menu.postDelayed(host::quit, 1500); }); }, "front-saves-request").start())
                 .setNegativeButton(t("Отмена", "Cancel"), null).create());
         }).setNegativeButton(t("Отмена", "Cancel"), null).create());
     }

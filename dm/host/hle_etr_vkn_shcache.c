@@ -12,6 +12,7 @@
 #include "../gfx/vkn/vkn_rpass.h"
 #include "hle_etr_vkn_shcache.h"
 #include "hle_etr_vkn_policy.h"   // [4.1] the family table (VKN_RB_SHCACHE: 1 on every class)
+#include "hle_etr_vkn_rsort.h"    // [Р8 2.12] the registry's sort
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -30,6 +31,9 @@ void vkn_rp_area_hint(vkn_rp_rec *r, const VkRect2D *u) __attribute__((weak));  
 const vkn_dev *vkn_device(void) __attribute__((weak));
 int vkn_block_alloc(int cls, uint64_t size, uint32_t align, vkn_block *out) __attribute__((weak));
 void vkn_retire_block(const vkn_block *b) __attribute__((weak));
+VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) __attribute__((weak));   // [Р10 2.12] held clears
+VkRect2D vkn_rp_clear_area(const vkn_rp_rec *r, int *full) __attribute__((weak));
+void vkn_rp_clear_ds_rect(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *rect) __attribute__((weak));
 
 enum { MAXD = 256, NSEQ = 8, NGRP = 64, NEV = 64, EVR = 16, LATE_R = 512, LATE_T = 64 };
 enum { RB_N = 8, RB_CAP = 16384, MG_CAP = 3 * RB_CAP };
@@ -38,12 +42,13 @@ enum { RB_N = 8, RB_CAP = 16384, MG_CAP = 3 * RB_CAP };
 static int g_mode = -1;   // -1 = not installed (the draw path never asks then)
 static uint64_t g_budget = 4096ull << 10;
 static uint32_t g_vn = 32;
+static int g_clr = 1;   // [Р10 2.12] DM_VK_NATIVE_SHCACHE_CLEAR: page clears held as items
 int etr_vkn_shc_mode(void) { return g_mode > 0 ? g_mode : 0; }
 
 // ---------------------------------------------------------------- the census
 enum { S_HELD, S_SEQ, S_PAGES, S_KEPT_PAGES, S_KEPT_DRAWS, S_REDRAWN_PAGES, S_NEW_PAGES, S_DIFF_PAGES, S_NOPASS, S_SAVED_KB, S_UNCHECKED_PAGES,
        S_REF_NONE, S_REF_WSEQ, S_REF_OURS, S_REF_DIRTY, S_REF_OLD, S_OVERLAP, S_GROUPS_MANY, S_BARRIER_HELD, S_FULL, S_LOST, S_LATE, S_LATE_UNCHECKED,
-       S_HASH_B, S_HASH_NS, S_V_CHECK, S_V_BAD, S_V_SKIP, S_EMIT_FAIL, S_DIRTY, S_REG_FULL, S_EV0, S_B0 = S_EV0 + ETR_SHC_EV_N, S_N = S_B0 + ETR_SHC_B_N };
+       S_HASH_B, S_HASH_NS, S_V_CHECK, S_V_BAD, S_V_SKIP, S_EMIT_FAIL, S_DIRTY, S_REG_FULL, S_CLR_HELD, S_CLR_KEPT, S_CLR_OUT, S_EV0, S_B0 = S_EV0 + ETR_SHC_EV_N, S_N = S_B0 + ETR_SHC_B_N };
 static _Atomic uint64_t g_s[S_N], g_s_last[S_N];
 #define SADD(k, v) atomic_fetch_add_explicit(&g_s[k], (uint64_t)(v), RLX)
 static const char *const k_ev_name[ETR_SHC_EV_N] = {"draw", "outside", "barrier", "targets", "clear", "close", "vis"};
@@ -84,7 +89,7 @@ typedef struct { _Atomic uint32_t n; rent r[RB_CAP]; } rbucket;
 static rbucket g_rb[RB_N];
 static _Atomic uint64_t g_frame;
 typedef struct { uint64_t lo, hi; } rng;
-static rng g_mg[MG_CAP]; static uint32_t g_mgn; static pthread_mutex_t g_mg_mu = PTHREAD_MUTEX_INITIALIZER;
+static rng g_mgb[2][MG_CAP], *g_mg = g_mgb[0]; static uint32_t g_mgn; static pthread_mutex_t g_mg_mu = PTHREAD_MUTEX_INITIALIZER;   // [Р8] two buffers (the sort)
 void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) {
     if (g_mode <= 0 || !addr || !n) return;
     rbucket *b = &g_rb[atomic_load_explicit(&g_frame, RLX) % RB_N];
@@ -93,7 +98,6 @@ void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) {
     atomic_store_explicit(&b->r[k].lo, addr, RLX);
     atomic_store_explicit(&b->r[k].hi, addr + n, memory_order_release);
 }
-static int rng_cmp(const void *a, const void *b) { const rng *x = a, *y = b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
 // a bucket's entries [from, n): 1 = one overlaps [lo, hi), 2 = one is being written (unknown), 3 = the bucket overflowed
 static int bucket_hit(const rbucket *b, uint32_t from, uint64_t lo, uint64_t hi) {
     uint32_t n = atomic_load_explicit(&b->n, memory_order_acquire); int out = 0;
@@ -131,7 +135,11 @@ void etr_vkn_shc_frame_end(uint64_t frame) {
             if (h) { g_mg[n].lo = atomic_load_explicit(&b->r[k].lo, RLX); g_mg[n].hi = h; n++; }
         }
     }
-    qsort(g_mg, n, sizeof *g_mg, rng_cmp);
+    {   // [Р8 2.12] radix (hle_etr_vkn_rsort.h): the frame's registry is thousands of ranges; qsort took a share of Р8's local_qsort
+        static uint32_t cnt[8][256];   // (under g_mg_mu)
+        rng *const other = g_mg == g_mgb[0] ? g_mgb[1] : g_mgb[0];
+        g_mg = etr_rsort_u64(g_mg, other, n, sizeof *g_mg, cnt);
+    }
     uint32_t w = 0;
     for (uint32_t k = 0; k < n; k++) { if (w && g_mg[k].lo <= g_mg[w - 1].hi) { if (g_mg[k].hi > g_mg[w - 1].hi) g_mg[w - 1].hi = g_mg[k].hi; } else g_mg[w++] = g_mg[k]; }
     g_mgn = w;
@@ -145,7 +153,7 @@ void etr_vkn_shc_frame_end(uint64_t frame) {
 }
 
 // ---------------------------------------------------------------- the context's state
-typedef struct { uint64_t a, b; VkRect2D rc; uint8_t ok; } item;
+typedef struct { uint64_t a, b; VkRect2D rc; uint8_t ok, clr; float depth; } item;   // [Р10] clr: a held depth clear of rc (to depth)
 typedef struct { item it[MAXD]; uint32_t n; uint64_t recno, epoch; const vkn_img *atlas; uint32_t wseq; uint8_t valid; } sref;
 typedef struct { uint64_t lo[ETR_SHC_NR], hi[ETR_SHC_NR]; vkn_img *tex[ETR_SHC_NT]; uint32_t tseq[ETR_SHC_NT]; uint32_t nr, nt; } lin;
 typedef struct { uint8_t full, dirty; uint32_t nr; VkRect2D rc[EVR]; } emev;   // a write of ours (or a dirty mark: full) since the refs
@@ -193,7 +201,9 @@ void etr_vkn_shc_h_mem(etr_vkn_shc_h *h, const void *p, uint64_t n) {
     const int rh = reg_hit(lo, hi);
     if (rh) { etr_vkn_shc_h_bad(h, rh == 1 ? ETR_SHC_B_GPUW : ETR_SHC_B_BUSY); return; }
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    etr_vkn_shc_h_u64(h, lo); etr_vkn_shc_h_u64(h, n); etr_vkn_shc_h_u64(h, etr_vkn_shc_xxh64(p, n, 0));
+    // [Р10 2.12] the bytes and their length, not where they lie: the game's per-frame rings put the same constants at another address
+    // every frame (the GPU reads the bytes: equal bytes = an equal draw); the late check keeps the ranges themselves
+    etr_vkn_shc_h_u64(h, n); etr_vkn_shc_h_u64(h, etr_vkn_shc_xxh64(p, n, 0));
     clock_gettime(CLOCK_MONOTONIC, &t1);
     x->hashed += n; h->bytes += n; SADD(S_HASH_B, n); SADD(S_HASH_NS, (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
     if (h->nr < ETR_SHC_NR) { h->lo[h->nr] = lo; h->hi[h->nr] = hi; h->nr++; } else etr_vkn_shc_h_bad(h, ETR_SHC_B_BUDGET);   // (the late check needs every range)
@@ -375,15 +385,24 @@ static void decide(shx *x, int why) {
     }
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t g = gof[i];
-        if (keep[g] && !verify) { SADD(S_KEPT_DRAWS, 1); continue; }
+        if (keep[g] && !verify) { SADD(x->it[i].clr ? S_CLR_KEPT : S_KEPT_DRAWS, 1); continue; }
         if (!x->it[i].rc.extent.width || !x->it[i].rc.extent.height) { SADD(S_KEPT_DRAWS, 1); continue; }   // (an empty scissor draws nothing: exact to leave out)
+        if (x->it[i].clr) {   // [Р10] a held page clear, in its place; the draws before it end their emission (a clear may make the driver forget binds)
+            if (!first && etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ETR_SHC_CTX);
+            if (!vkn_rp_clear_ds_rect || !etr_vkn_rec_rp) { SADD(S_EMIT_FAIL, 1); continue; }
+            vkn_rp_clear_ds_rect(etr_vkn_rec_rp(x->r), 1, x->it[i].depth, 0, 0, &x->it[i].rc);
+            first = 1; emitted++;
+            int seen = 0; for (uint32_t k = 0; k < ner; k++) if (rect_eq(&erc[k], &x->it[i].rc)) seen = 1;
+            if (!seen) { if (ner < EVR) erc[ner++] = x->it[i].rc; else efull = 1; }
+            continue;
+        }
         if (!etr_vkn_rec_inside_pass_rect || etr_vkn_rec_inside_pass_rect(x->r, &x->it[i].rc)) { SADD(S_EMIT_FAIL, 1); continue; }
         if (etr_vkn_draw_emit) etr_vkn_draw_emit(ETR_SHC_CTX, x->cb, &x->pk[i], first, 0);
         first = 0; emitted++;
         int seen = 0; for (uint32_t k = 0; k < ner; k++) if (rect_eq(&erc[k], &x->it[i].rc)) seen = 1;
         if (!seen) { if (ner < EVR) erc[ner++] = x->it[i].rc; else efull = 1; }
     }
-    if (emitted && etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ETR_SHC_CTX);
+    if (emitted && !first && etr_vkn_draw_emit_end) etr_vkn_draw_emit_end(ETR_SHC_CTX);   // [Р10] (first: nothing drawn since the last clear)
     if (hrp) vkn_rp_area_hint(hrp, NULL);   // [4.1]
     if (vg >= 0) verify_end(x);
     if (emitted) ev_push(x, efull ? NULL : erc, efull ? EVR + 1 : ner, 0);
@@ -420,7 +439,7 @@ int etr_vkn_shc_hold(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, vkn_img *atlas
     }
     const uint32_t i = x->n++;
     x->pk[i] = *p;
-    x->it[i].a = h->a; x->it[i].b = h->b; x->it[i].rc = *rect; x->it[i].ok = h->bad == ETR_SHC_B_OK;
+    x->it[i].a = h->a; x->it[i].b = h->b; x->it[i].rc = *rect; x->it[i].ok = h->bad == ETR_SHC_B_OK; x->it[i].clr = 0; x->it[i].depth = 0.0f;
     lin *l = &x->li[i]; l->nr = h->nr; l->nt = h->nt;
     memcpy(l->lo, h->lo, sizeof *l->lo * h->nr); memcpy(l->hi, h->hi, sizeof *l->hi * h->nr);
     memcpy(l->tex, h->tex, sizeof *l->tex * h->nt); memcpy(l->tseq, h->tseq, sizeof *l->tseq * h->nt);
@@ -449,6 +468,29 @@ void etr_vkn_shc_clear(int ctx, etr_vkn_rec *r, int depth) {
     const vkn_img *t = etr_vkn_rec_rp && vkn_rp_target0 && r ? vkn_rp_target0(etr_vkn_rec_rp(r)) : NULL;
     if (depth && (!t || t == x->last_atlas || etr_vkn_shc_atlas(ctx, r))) mark_dirty(x);   // (a colour clear never reaches the depth atlas)
 }
+static int fmt_stencil(VkFormat f) { return f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_S8_UINT; }
+int etr_vkn_shc_clear_ds(int ctx, etr_vkn_rec *r, int depth_on, float depth, int stencil_on) {   // [Р10 2.12] hle_etr_vkn_shcache.h
+    if (g_mode <= 0 || ctx != ETR_SHC_CTX || t_in) return 0;
+    shx *x = &g_x;
+    vkn_img *const atlas = g_clr && depth_on && r && vkn_rp_clear_area && vkn_rp_clear_ds_rect && etr_vkn_rec_cb && etr_vkn_rec_rp ? etr_vkn_shc_atlas(ctx, r) : NULL;
+    VkCommandBuffer cb = VK_NULL_HANDLE; VkRect2D rc = {{0, 0}, {0, 0}}; int full = 1;
+    if (atlas) { cb = etr_vkn_rec_cb(r); rc = vkn_rp_clear_area(etr_vkn_rec_rp(r), &full); }
+    const int ok = atlas && cb && !full && rc.extent.width && rc.extent.height && !(stencil_on && fmt_stencil(atlas->d.format)) &&
+                   (!x->n || (x->cb == cb && x->r == r && x->atlas == atlas)) && x->n < MAXD;
+    if (!ok) { if (atlas) SADD(S_CLR_OUT, 1); etr_vkn_shc_clear(ctx, r, 1); return 0; }   // (as the clear always went)
+    if (!x->n) {
+        x->r = r; x->cb = cb; x->atlas = atlas; x->last_atlas = atlas;
+        if (__atomic_load_n(&atlas->wkeep1, __ATOMIC_RELAXED) != ETR_SHC_CTX + 1) __atomic_store_n(&atlas->wkeep1, (uint8_t)(ETR_SHC_CTX + 1), __ATOMIC_RELAXED);
+    }
+    const uint32_t i = x->n++;
+    memset(&x->pk[i], 0, sizeof x->pk[i]);
+    uint32_t db; memcpy(&db, &depth, 4);
+    x->it[i].a = round1(0xc1ea4ull, db) ^ P5; x->it[i].b = rotl(round1(P3, db), 17) ^ 0xc1ea4ull;   // (the value; the page is its rectangle)
+    x->it[i].rc = rc; x->it[i].ok = 1; x->it[i].clr = 1; x->it[i].depth = depth;
+    x->li[i].nr = x->li[i].nt = 0;
+    SADD(S_CLR_HELD, 1);
+    return 1;
+}
 void etr_vkn_shc_targets(int ctx, uint32_t ncolor_bound, const vkn_img *depth) {
     if (g_mode <= 0 || ctx != ETR_SHC_CTX || t_in || !g_x.n) return;
     if (ncolor_bound || depth != g_x.atlas) decide(&g_x, ETR_SHC_EV_TARGETS);
@@ -468,9 +510,10 @@ void etr_vkn_shc_install(void) {
     g_mode = etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", ETR_SHC_ON); if (g_mode < 0 || g_mode > 2) g_mode = ETR_SHC_ON;   // [4.1] the table's default
     const int kb = env_int("DM_VK_NATIVE_SHCACHE_KB", 4096); g_budget = (uint64_t)(kb > 0 ? kb : 0) << 10;
     const int vn = env_int("DM_VK_NATIVE_SHCACHE_VN", 32); g_vn = vn > 0 ? (uint32_t)vn : 1;
-    LOG("[vkn] shadow cache [4.6]: DM_VK_NATIVE_SHCACHE=%d (%s), _KB=%d, _VN=%u; CLUSTER_SETUP_SHADOWS draws into a depth-only atlas held while only atlas draws / "
+    g_clr = env_int("DM_VK_NATIVE_SHCACHE_CLEAR", 1) != 0;   // [Р10 2.12]
+    LOG("[vkn] shadow cache [4.6]: DM_VK_NATIVE_SHCACHE=%d (%s), _KB=%d, _VN=%u, [Р10] _CLEAR=%d (page clears held as items); CLUSTER_SETUP_SHADOWS draws into a depth-only atlas held while only atlas draws / "
         "barriers follow, a page kept when its draws hash the same as last frame and nothing else wrote it (exact: depth ops are idempotent); far cascade halving not done (NX far slices have no dynamic models)",
-        g_mode, g_mode == 0 ? "off" : g_mode == 1 ? "keep" : "verify: drawn, compared", kb, g_vn);
+        g_mode, g_mode == 0 ? "off" : g_mode == 1 ? "keep" : "verify: drawn, compared", kb, g_vn, g_clr);
 }
 #define D(k) (atomic_load_explicit(&g_s[k], RLX) - atomic_load_explicit(&g_s_last[k], RLX))
 void etr_vkn_shc_census(void) {
@@ -484,7 +527,8 @@ void etr_vkn_shc_census(void) {
     LOG("%s[vkn] shadow cache/10s [4.6] (DM_VK_NATIVE_SHCACHE=%d): draws held %llu in %llu sequences (decided by: %s); pages %llu: kept %llu (draws skipped %llu, "
         "~%.1f MB load+store saved, sequences with no pass %llu), drawn %llu (new %llu, changed %llu, with an unchecked draw %llu); references lost: none %llu, old %llu, "
         "atlas written elsewhere %llu, by our other pages %llu, dirty %llu, overlapping pages %llu; unchecked draws: %s; draws written outside the cache %llu; "
-        "barriers held over %llu; hashed %.1f MB in %.2f ms; late writers %llu%s; verify: checked %llu, MISMATCH %llu, skipped %llu; full %llu, lost %llu, emit fails %llu, registry full %llu",
+        "barriers held over %llu; hashed %.1f MB in %.2f ms; late writers %llu%s; verify: checked %llu, MISMATCH %llu, skipped %llu; full %llu, lost %llu, emit fails %llu, registry full %llu; "
+        "[Р10] page clears held %llu (kept %llu), atlas clears not held %llu; heaps = programs reading the bindless heaps by index",
         D(S_LATE) || D(S_V_BAD) || D(S_LOST) ? RED : "", g_mode, (unsigned long long)D(S_HELD), (unsigned long long)D(S_SEQ), oe ? evs : "-",
         (unsigned long long)D(S_PAGES), (unsigned long long)D(S_KEPT_PAGES), (unsigned long long)D(S_KEPT_DRAWS), (double)D(S_SAVED_KB) / 1024.0, (unsigned long long)D(S_NOPASS),
         (unsigned long long)D(S_REDRAWN_PAGES), (unsigned long long)D(S_NEW_PAGES), (unsigned long long)D(S_DIFF_PAGES), (unsigned long long)D(S_UNCHECKED_PAGES),
@@ -492,7 +536,7 @@ void etr_vkn_shc_census(void) {
         (unsigned long long)D(S_OVERLAP), o ? bad : "none", (unsigned long long)D(S_DIRTY), (unsigned long long)D(S_BARRIER_HELD),
         (double)D(S_HASH_B) / (1024.0 * 1024.0), hms, (unsigned long long)D(S_LATE), D(S_LATE_UNCHECKED) ? " (+ unchecked)" : "",
         (unsigned long long)D(S_V_CHECK), (unsigned long long)D(S_V_BAD), (unsigned long long)D(S_V_SKIP), (unsigned long long)D(S_FULL), (unsigned long long)D(S_LOST),
-        (unsigned long long)D(S_EMIT_FAIL), (unsigned long long)D(S_REG_FULL));
+        (unsigned long long)D(S_EMIT_FAIL), (unsigned long long)D(S_REG_FULL), (unsigned long long)D(S_CLR_HELD), (unsigned long long)D(S_CLR_KEPT), (unsigned long long)D(S_CLR_OUT));
     for (int k = 0; k < S_N; k++) atomic_store_explicit(&g_s_last[k], atomic_load_explicit(&g_s[k], RLX), RLX);
 }
 uint64_t etr_vkn_shc_stat(const char *name) {
@@ -501,12 +545,13 @@ uint64_t etr_vkn_shc_stat(const char *name) {
         {"new", S_NEW_PAGES}, {"diff", S_DIFF_PAGES}, {"nopass", S_NOPASS}, {"unchecked", S_UNCHECKED_PAGES}, {"ref_none", S_REF_NONE}, {"ref_wseq", S_REF_WSEQ},
         {"ref_ours", S_REF_OURS}, {"ref_dirty", S_REF_DIRTY}, {"ref_old", S_REF_OLD}, {"overlap", S_OVERLAP}, {"barrier", S_BARRIER_HELD}, {"full", S_FULL},
         {"lost", S_LOST}, {"late", S_LATE}, {"v_check", S_V_CHECK}, {"v_bad", S_V_BAD}, {"v_skip", S_V_SKIP}, {"emit_fail", S_EMIT_FAIL}, {"dirty", S_DIRTY},
+        {"clr_held", S_CLR_HELD}, {"clr_kept", S_CLR_KEPT}, {"clr_out", S_CLR_OUT}, {"b_heap", S_B0 + ETR_SHC_B_HEAP},
         {"b_gpuw", S_B0 + ETR_SHC_B_GPUW}, {"b_budget", S_B0 + ETR_SHC_B_BUDGET}, {"b_indirect", S_B0 + ETR_SHC_B_INDIRECT}, {"hash_b", S_HASH_B}};
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, name)) return atomic_load_explicit(&g_s[t[i].k], RLX);
     return ~0ull;
 }
 void etr_vkn_shc_test_reset(int mode, uint32_t budget_kb) {
-    g_mode = mode; g_budget = (uint64_t)budget_kb << 10; g_vn = 1;
+    g_mode = mode; g_budget = (uint64_t)budget_kb << 10; g_vn = 1; g_clr = 1;
     memset(&g_x, 0, sizeof g_x);
     for (int k = 0; k < S_N; k++) { atomic_store(&g_s[k], 0); atomic_store(&g_s_last[k], 0); }
     for (int b = 0; b < RB_N; b++) atomic_store(&g_rb[b].n, 0);

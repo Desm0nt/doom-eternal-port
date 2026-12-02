@@ -528,7 +528,7 @@ typedef struct gprog {
     uint8_t ifmt[NBG];   // [С4/1 fast28] the SPIR-V ImageFormat a storage image binding declares (0 Unknown), in binding order
     VkShaderModule mod[5]; uint16_t vs_inputs; uint32_t applied;
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
-    uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d, fitted;   // [2.13] fitted: a pool array got the heap's length   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
+    uint64_t skey[5]; VkDescriptorSetLayout hl[2]; uint8_t pool3d, fitted, pools;   // [Р10 2.12] pools: a stage reads the bindless heaps by index (heaps = only that the layout has them)   // [2.13] fitted: a pool array got the heap's length   // [хвосты 26.11] the bundle key of each stage; the heap layouts of pl; a 3D pool
     _Atomic uintptr_t pl_w;                                          // [хвосты 26.11] the "в" writer variant's layout (made at its first draw)
     uint8_t pc_st, pc_left, pc_would, ring16;                        // [3.7] stages (bit = translator stage) whose block 8 is push constants / whose
     uint8_t pcb[NBG], pc_why[5]; uint32_t pc_moved, pc_sel;          //  block stays for dynamic rows / that would be (=2); a ring reader of block 8 left;
@@ -928,6 +928,7 @@ static int gbuild(gprog *g) {
     if (!rc && !(g->stages & 1)) rc = gfail(g, GW_BADHDR);   // a graphics program has a vertex stage
     vkn_heap *th = etr_vkn_tex_heap_any ? etr_vkn_tex_heap_any() : NULL, *sh = etr_vkn_samp_heap_any ? etr_vkn_samp_heap_any() : NULL;
     g->heaps = th && sh;
+    g->pools = 0; for (int st = 0; st < 5; st++) if (npool[st]) g->pools = 1;   // [Р10 2.12]
     for (int st = 0; st < 5 && !rc; st++) {
         if (!words[st]) continue;
         if (npool[st] && !g->heaps) { rc = gfail(g, GW_NOHEAP); break; }   // [2.13] (one heap made, the other not yet: parked as well)
@@ -1098,7 +1099,7 @@ static void greset(gprog *g) {
     for (int st = 0; st < 5; st++) { if (g->c1[st].cpu) vkn_block_free(&g->c1[st]); memset(&g->c1[st], 0, sizeof g->c1[st]); if (g->mod[st]) { vkn_module_destroy(g->mod[st]); g->mod[st] = VK_NULL_HANDLE; } }
     if (g->gs_mod) { vkn_module_destroy(g->gs_mod); g->gs_mod = VK_NULL_HANDLE; }   // [3.15]
     g->vsl = 0;   // [5.4б]
-    g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
+    g->nb = 0; g->heaps = g->ndyn = g->stages = g->pool3d = g->fitted = g->pools = 0; g->vs_inputs = 0; g->applied = 0; g->why = 0; g->bad_source = 0; g->bad_key = 0;
     g->pc_st = g->pc_left = g->pc_would = g->ring16 = 0; memset(g->pc_why, 0, sizeof g->pc_why); g->pc_moved = g->pc_sel = 0;   // [3.7]
     memset(g->dyn, 0, sizeof g->dyn); memset(g->skey, 0, sizeof g->skey);
     g->spv_words = 0;   // [3.3]
@@ -3116,7 +3117,9 @@ static void shc_sig(dctx *c, const gprog *g, const resolved *rs, vkn_img *const 
     etr_vkn_shc_h_u64(h, (uint64_t)(uint32_t)prim << 32 | (uint32_t)itype); etr_vkn_shc_h_u64(h, (uint64_t)(uint32_t)count);
     etr_vkn_shc_h_bytes(h, &q->dv, sizeof q->dv);
     if (q->has_pc) etr_vkn_shc_h_bytes(h, q->pc, sizeof q->pc);
-    if (g->heaps) etr_vkn_shc_h_bad(h, ETR_SHC_B_HEAP);   // (a texture by heap index: which image and its content are not in the signature)
+    // [Р10 2.12] a program that READS the heaps by index (a pool array in a stage): which image and its content are not in the signature.
+    // Was g->heaps - true for every program once the heaps exist (the layout has them) - so every shadow draw was "heaps", kept 0.
+    if (g->pools) etr_vkn_shc_h_bad(h, ETR_SHC_B_HEAP);
     for (uint32_t k = 0; k < rs->nd && (int)k < g->nb; k++) {
         const xbind *b = &g->b[k]; const rdesc *d = &rs->d[k];
         etr_vkn_shc_h_u64(h, (uint64_t)b->source << 32 | (uint32_t)d->t);

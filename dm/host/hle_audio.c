@@ -44,6 +44,7 @@ static void sem_free(dm_sem s) { sem_destroy(s); free(s); }
 #endif
 #include <stdatomic.h>
 #include <errno.h>
+#include <sched.h>
 #include <unistd.h>
 #include <time.h>
 // Timed wait on the release semaphore (dm_pcmout_wait); a timeout or a spurious return is fine, the caller checks again
@@ -80,6 +81,14 @@ typedef struct {
     int dry;                           // 这次声卡回调里待播队列空了（在播放态）= 一次欠载（断音） | The pending playback queue was empty in this audio callback (while playing) = one underrun (audio dropout)
     dm_audio_fill_fn src; void *src_ctx;
     dm_sem rel_sem;                    // host PCM outputs only (dm_pcmout_open): posted for each released block, so a producer blocks instead of polling   // 宿主音源（DOOM AudioRenderer 混音器）：非空时样本由它现算，不走客体缓冲队列 | Host source (DOOM AudioRenderer mixer): when set, samples come from it instead of the guest buffer queue
+    // [5.5f.4 / review 05, 19, 20] one consumer of the queue at a time. The sound card callback consumes only while cb_own is set; a switch to the silent
+    // sink (backgrounding, a device that will not start) first clears cb_own and waits until no callback is inside render (cb_in), then starts the sink -
+    // AAudioStream_requestStop is asynchronous, and a callback still running after it used to pull from the same queue as the silent sink (a->pos, the
+    // released ring: one block released twice). The callback never waits: it only reads the flag. dev_on / null_on / au change only under g_aos_lock.
+    _Atomic int cb_own, cb_in;
+    int dev_on, null_on;               // the started sound card owns the queue / the silent sink thread runs
+    int want_au;                       // real sound asked for (DM_AUDIO): a resume may open a sound card that could not be opened before
+    uint64_t id;                       // registry id: a device-recovery job finds its output by it under g_aos_lock, never by a pointer it kept (review 05)
 } aout;
 
 // 打开中的输出登记表：前端生命周期（切后台）一次性暂停 / 恢复
@@ -88,7 +97,9 @@ typedef struct {
 static aout *g_aos[AOMAX];
 static pthread_mutex_t g_aos_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_suspended;
+static uint64_t g_ao_ids;              // under g_aos_lock
 static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p 不是宿主建的", g); return a; }
+static aout *ao_by_id(uint64_t id) { for (int i = 0; i < AOMAX; i++) if (g_aos[i] && g_aos[i]->id == id) return g_aos[i]; return NULL; }   // under g_aos_lock
 
 // 通知线程 QoS 对照（公开 iPhone 15 Pro Max 移动时断音，提议把这条线程提到交互级、与混音线程一致）。
 // 缺省交互级（真机 iPhone18,2 野外移动 240 秒同进程交替：叫醒延迟平均约减半、超过 2 ms 的 16 → 0，7 段配对 7/7；欠载两相都是 0，没有可测的退步）。
@@ -98,10 +109,13 @@ static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut 
 // Default is interactive (device iPhone18,2, 240 s of wilderness movement with in-process alternation: wake-up latency roughly halved on average, cases over 2 ms 16 → 0, 7/7 paired segments; underruns 0 in both phases, no measurable regression).
 // DM_AUDIO_NQOS: unset / 1 = interactive; 0 = old behavior (inherits the QoS of the thread's creator); alt:<seconds> = alternate every <seconds> within the same process, logging at the end of each segment its underrun count and notification latency;
 // compare by in-process alternation while moving on the device, not across two launches (thermal state and scene both differ)
-static int g_nq_mode = -1, g_nq_alt; static qos_class_t g_nq_base = QOS_CLASS_UNSPECIFIED;
+static _Atomic int g_nq_mode = -1, g_nq_alt; static qos_class_t g_nq_base = QOS_CLASS_UNSPECIFIED;   // [5.5f.4] atomic: the callback and the notification thread both read the lazy setting (TSan)
 static _Atomic uint64_t g_nq_dry[2], g_nq_calls[2], g_nq_wake[2], g_nq_lat_sum[2], g_nq_lat_max[2], g_nq_lat_2ms[2];
-static int nq_phase(void) { if (g_nq_mode < 0) { const char *e = getenv("DM_AUDIO_NQOS"); g_nq_mode = e && !strcmp(e, "0") ? 0 : e && !strncmp(e, "alt:", 4) ? 2 : 1; if (g_nq_mode == 2) { g_nq_alt = atoi(e + 4); if (g_nq_alt < 1) g_nq_alt = 30; } }
-    return g_nq_mode < 2 ? g_nq_mode : (int)((now_ns() / 1000000000ull / (uint64_t)g_nq_alt) & 1); }
+static int nq_phase(void) { int m = atomic_load_explicit(&g_nq_mode, memory_order_acquire);
+    if (m < 0) { const char *e = getenv("DM_AUDIO_NQOS"); m = e && !strcmp(e, "0") ? 0 : e && !strncmp(e, "alt:", 4) ? 2 : 1;
+        if (m == 2) { int alt = atoi(e + 4); atomic_store_explicit(&g_nq_alt, alt < 1 ? 30 : alt, memory_order_relaxed); }   // the period before the mode: a reader of mode 2 sees it
+        atomic_store_explicit(&g_nq_mode, m, memory_order_release); }
+    return m < 2 ? m : (int)((now_ns() / 1000000000ull / (uint64_t)atomic_load_explicit(&g_nq_alt, memory_order_relaxed)) & 1); }
 static void nq_report(int ph) {
     uint64_t c = atomic_exchange(&g_nq_calls[ph], 0), d = atomic_exchange(&g_nq_dry[ph], 0), w = atomic_exchange(&g_nq_wake[ph], 0), ls = atomic_exchange(&g_nq_lat_sum[ph], 0), lm = atomic_exchange(&g_nq_lat_max[ph], 0), l2 = atomic_exchange(&g_nq_lat_2ms[ph], 0);
     if (!c) return;
@@ -205,10 +219,31 @@ static void render(aout *a, void *data, uint32_t bytes) {
       if (df) fwrite(data, 1, bytes, df); }
     { int q = nq_phase(); atomic_fetch_add_explicit(&g_nq_calls[q], 1, memory_order_relaxed); if (a->dry) atomic_fetch_add_explicit(&g_nq_dry[q], 1, memory_order_relaxed); }   // 通知线程 QoS 对照：按当前相记 | Notification thread QoS comparison: recorded per current phase
 }
+// [5.5f.4] The sound card callback of every platform: consumes the queue only while it owns it (cb_own), else silence. cb_in and cb_own are sequentially
+// consistent (a Dekker pair with cb_release): either the switch sees this callback inside, or the callback sees cb_own already cleared
+static void render_gated(aout *a, void *data, uint32_t bytes) {
+    atomic_fetch_add(&a->cb_in, 1);
+    if (atomic_load(&a->cb_own)) render(a, data, bytes);
+    else memset(data, 0, bytes);
+    atomic_fetch_sub(&a->cb_in, 1);
+}
+static void cb_release(aout *a) {   // take the queue away from the callback: returns when no callback is still inside render (one callback, a few ms at most)
+    atomic_store(&a->cb_own, 0);
+    uint64_t t0 = 0; int said = 0;
+    for (int i = 0; atomic_load(&a->cb_in); i++) {
+        if (i < 64) { sched_yield(); continue; }
+        if (!t0) t0 = now_ns();
+        if (!said && now_ns() - t0 > 200000000ull) { said = 1; LOG("【红】audio: the sound card callback is still inside render 200 ms after the queue was taken from it; waiting"); }
+        usleep(200);
+    }
+}
+#ifndef __APPLE__
+static void recov_spawn(uint64_t id, dm_audev st);   // [5.5f.4] device recovery on an ordinary thread (Android / HarmonyOS error callbacks)
+#endif
 #ifdef __APPLE__
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
     (void)f; (void)ts; (void)bus; (void)frames;
-    render(ctx, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
+    render_gated(ctx, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
     return noErr;
 }
 #if !TARGET_OS_IPHONE
@@ -258,31 +293,15 @@ static void dev_close(aout *a) { AudioUnitUninitialize(a->au); AudioComponentIns
 // On a system error (e.g. the audio service restarting) an ordinary thread closes and reopens it, as on Android, resuming if it
 // was playing; route changes (headphones, Bluetooth) are followed by OHAudio itself.
 static int32_t oh_write(OH_AudioRenderer *r, void *ctx, void *data, int32_t length) {
-    (void)r; render(ctx, data, (uint32_t)length); return 0;
+    (void)r; render_gated(ctx, data, (uint32_t)length); return 0;
 }
 static int32_t oh_event(OH_AudioRenderer *r, void *ctx, OH_AudioStream_Event e) { (void)r; (void)ctx; LOG("audio：OHAudio 流事件 %d", (int)e); return 0; }
 static int32_t oh_interrupt(OH_AudioRenderer *r, void *ctx, OH_AudioInterrupt_ForceType t, OH_AudioInterrupt_Hint h) {
     (void)r; (void)ctx; LOG("audio：音频焦点中断 type=%d hint=%d", (int)t, (int)h); return 0;
 }
-static void *null_sink(void *p);
-static int au_open(aout *a);
-static void *oh_reopen(void *p) {
-    aout *a = p;
-    pthread_mutex_lock(&g_aos_lock);
-    if (a->au) {
-        int playing = !g_suspended && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
-        OH_AudioRenderer_Release(a->au); a->au = NULL;
-        if (au_open(a)) { LOG("【红】音频流出错后重开失败：这一路改用静音接收端（不出声）");
-                          if (playing) { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); } }
-        else if (playing && OH_AudioRenderer_Start(a->au) != AUDIOSTREAM_SUCCESS) LOG("【红】音频流重开后启动失败");
-        else LOG("audio：音频流出错，已重开");
-    }
-    pthread_mutex_unlock(&g_aos_lock);
-    return NULL;
-}
-static int32_t oh_error(OH_AudioRenderer *r, void *ctx, OH_AudioStream_Result err) {
-    (void)r; LOG("【红】OHAudio 流错误 %d，交给线程重开", (int)err);
-    pthread_t th; if (!pthread_create(&th, NULL, oh_reopen, ctx)) pthread_detach(th);
+static int32_t oh_error(OH_AudioRenderer *r, void *ctx, OH_AudioStream_Result err) {   // [5.5f.4] the shared recovery (recover_main): by id, owns the stream it reopens
+    LOG("【红】OHAudio 流错误 %d，交给线程重开", (int)err);
+    recov_spawn(((aout *)ctx)->id, r);
     return 0;
 }
 static int au_open(aout *a) {   // 0 = 声卡开好了；-1 = 开不了（a->au 置空，调用方走静音接收端） | 0 = the sound card is open; -1 = it cannot be opened (a->au set to null, the caller uses the silent sink)
@@ -317,29 +336,14 @@ static void dev_close(aout *a) { OH_AudioRenderer_Release(a->au); a->au = NULL; 
 // Android: AAudio low-latency output stream (16-bit, 48 kHz, game usage), the callback calls render directly.
 // When the stream is disconnected (headphones plugged / unplugged, Bluetooth switch, system audio service restart) AAudio notifies in the error callback: the stream must not be closed inside the callback, so an ordinary thread closes and reopens it, and resumes playback if it was playing.
 static aaudio_data_callback_result_t aa_render(AAudioStream *st, void *ctx, void *data, int32_t frames) {
-    render(ctx, data, (uint32_t)frames * (uint32_t)AAudioStream_getChannelCount(st) * 2u);
+    render_gated(ctx, data, (uint32_t)frames * (uint32_t)AAudioStream_getChannelCount(st) * 2u);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
-static void *null_sink(void *p);
-static int au_open(aout *a);
-static void *aa_reopen(void *p) {
-    aout *a = p;
-    pthread_mutex_lock(&g_aos_lock);
-    if (a->au) {
-        int playing = !g_suspended && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
-        AAudioStream_close(a->au); a->au = NULL;
-        if (au_open(a)) { LOG("【红】音频流断开后重开失败：这一路改用静音接收端（不出声）");
-                          if (playing) { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); } }
-        else if (playing && AAudioStream_requestStart(a->au) != AAUDIO_OK) LOG("【红】音频流重开后启动失败");
-        else LOG("audio：音频流断开（输出设备变化），已重开");
-    }
-    pthread_mutex_unlock(&g_aos_lock);
-    return NULL;
-}
+// [5.5f.4 / review 05] the error callback's context is the output's registry id, not the aout pointer: the recovery job looks the output up by id under
+// g_aos_lock (a closed output is simply not found) and acts only while the stream that reported the error is still the output's stream
 static void aa_error(AAudioStream *st, void *ctx, aaudio_result_t err) {
-    (void)st;
     if (err != AAUDIO_ERROR_DISCONNECTED) { LOG("【红】音频流错误 %d（%s）", (int)err, AAudio_convertResultToText(err)); return; }
-    pthread_t th; if (!pthread_create(&th, NULL, aa_reopen, ctx)) pthread_detach(th);
+    recov_spawn((uint64_t)(uintptr_t)ctx, st);
 }
 static int au_open(aout *a) {   // 0 = 声卡开好了；-1 = 开不了（a->au 置空，调用方走静音接收端） | 0 = the sound card is open; -1 = it cannot be opened (a->au set to null, the caller uses the silent sink)
     a->mix = a->ch == 6; if (a->mix && !a->mixbuf) a->mixbuf = malloc(MIXMAX * 12);   // 5.1：我们自己下混，声卡只收双声道 | 5.1: we downmix ourselves, the sound card only takes stereo
@@ -355,7 +359,7 @@ static int au_open(aout *a) {   // 0 = 声卡开好了；-1 = 开不了（a->au 
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
     AAudioStreamBuilder_setDataCallback(b, aa_render, a);
-    AAudioStreamBuilder_setErrorCallback(b, aa_error, a);
+    AAudioStreamBuilder_setErrorCallback(b, aa_error, (void *)(uintptr_t)a->id);
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &a->au);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) { a->au = NULL; LOG("【红】AAudio 打开失败 %d（%s）：这一路改用静音接收端（不出声）", (int)r, AAudio_convertResultToText(r)); return -1; }
@@ -379,6 +383,72 @@ static void *null_sink(void *p) {
     }
     return NULL;
 }
+// [5.5f.4] Who consumes the queue - all of these under g_aos_lock. At most one consumer: the started sound card (dev_on, its callback owns the queue)
+// or the silent sink thread (null_on). A switch takes the queue from the old consumer completely (cb_release / join) before the new one starts.
+static void null_on_(aout *a) {
+    if (a->null_on) return;
+    atomic_store_explicit(&a->null_run, 1, memory_order_release);
+    if (pthread_create(&a->null_th, NULL, null_sink, a)) { atomic_store_explicit(&a->null_run, 0, memory_order_release); LOG("【红】audio: no silent sink thread"); return; }
+    a->null_on = 1;
+}
+static void null_off_(aout *a) {
+    if (!a->null_on) return;
+    atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); a->null_on = 0;
+}
+static void dev_off_(aout *a) {   // the callback stops consuming at once (cb_release), then the stream is asked to stop (asynchronous: a late callback outputs silence)
+    if (!a->dev_on) return;
+    cb_release(a); dev_stop(a); a->dev_on = 0;
+}
+static int dev_on_(aout *a) {     // 0 = the started sound card owns the queue; -1 = it did not start (nobody consumes: the caller decides)
+    if (!a->au) return -1;
+    if (a->dev_on) return 0;
+    null_off_(a);
+    atomic_store(&a->cb_own, 1);
+    if (dev_start(a)) { cb_release(a); return -1; }
+    a->dev_on = 1; return 0;
+}
+#ifndef __APPLE__
+// [5.5f.4 / review 05, 19] Device recovery after a stream error (Android: disconnected - headphones, Bluetooth, audio server restart; HarmonyOS: a stream
+// error). The error callback must not close the stream, so a detached job does it. The job holds only the output's id and the stream that reported the
+// error: under g_aos_lock it finds the output by id (closed = gone: the job ends without touching it) and acts only while that stream is still the
+// output's (another job already reopened it = not ours). A stream that reopens but will not start, or will not reopen at all, hands the queue to the
+// silent sink (before, a failed start only logged: the four output blocks were never released again and the FMOD output thread waited forever) and
+// the job tries again a few times (0.5 s .. 4 s apart); the next error, start or resume tries again as well.
+enum { RECOV_TRIES = 8 };
+static void (*g_recov_test_hook)(uint64_t id);   // tests only: holds a job before it looks for its output (t_aaudio.c)
+static unsigned g_recov_test_us;                 // tests only: the pause between tries (0 = 0.5 s .. 4 s)
+typedef struct { uint64_t id; dm_audev st; } recov_job;
+static void *recover_main(void *p) {
+    recov_job j = *(recov_job *)p; free(p);
+    if (g_recov_test_hook) g_recov_test_hook(j.id);
+    for (int tries = 0;; tries++) {
+        pthread_mutex_lock(&g_aos_lock);
+        aout *a = ao_by_id(j.id);
+        if (!a || a->au != j.st) { pthread_mutex_unlock(&g_aos_lock); break; }   // closed, or already reopened by another job
+        int playing = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED;
+        dev_off_(a);
+        if (a->au) dev_close(a);
+        int opened = !au_open(a), live = playing && !g_suspended;
+        if (live && opened && !dev_on_(a)) LOG("audio：音频流断开（输出设备变化），已重开");
+        else if (playing) { null_on_(a);   // nobody else consumes now: the silent sink keeps the blocks coming back (suspended: it already runs)
+            if (live) LOG("【红】音频流断开后%s：这一路暂由静音接收端消耗（不出声），第 %d 次", opened ? "重开了但启动失败" : "重开失败", tries + 1);
+            else LOG("audio：音频流断开，%s（在后台：静音接收端照常消耗，回前台时启动）", opened ? "已重开" : "重开失败"); }
+        else LOG("audio：音频流断开，已%s（未在播放）", opened ? "重开" : "关闭，重开失败");
+        int again = live && !a->dev_on && tries + 1 < RECOV_TRIES;
+        j.st = a->au;                     // the stream this job owns now (NULL: none could be opened)
+        pthread_mutex_unlock(&g_aos_lock);
+        if (!again) break;
+        usleep(g_recov_test_us ? g_recov_test_us : 500000u << (tries < 3 ? tries : 3));
+    }
+    return NULL;
+}
+static void recov_spawn(uint64_t id, dm_audev st) {
+    recov_job *j = malloc(sizeof *j); if (!j) { LOG("【红】audio: no memory for the device recovery"); return; }
+    j->id = id; j->st = st;
+    pthread_t th; if (pthread_create(&th, NULL, recover_main, j)) { free(j); LOG("【红】audio: no device recovery thread"); return; }
+    pthread_detach(th);
+}
+#endif
 static int real_audio(void) { const char *e = getenv("DM_AUDIO"); return e ? atoi(e) != 0 : DM_PHONE; }
 
 // AudioOutParameter = { int32 sampleRate; uint16 channelCount; uint16 _r; ... }，0 = 系统默认（48 kHz / 2 声道）
@@ -405,30 +475,34 @@ HLE_FORCE("_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventEPKcRKN
     pthread_create(&a->notify_th, NULL, event_notify, a);
     if (ev) hle_bind_system_event(ev, 1);   // 缓冲释放事件：客体线程上绑内核事件（自动清除），之后由音频线程触发 | Buffer release event: bind a kernel event on the guest thread (auto-clear), afterwards signaled by the audio thread
     objmap_put(g, a);
+    a->want_au = real_audio();
     pthread_mutex_lock(&g_aos_lock);
     int slot = -1; for (int i = 0; i < AOMAX; i++) if (!g_aos[i]) { slot = i; break; }
     if (slot < 0) die("AudioOut 同时打开超过 %d 个", AOMAX);
-    g_aos[slot] = a;
+    a->id = ++g_ao_ids;
+    LOG("audio::OpenAudioOut %s 声道 %d %s", name ? name : "(默认)", ch, a->want_au ? "真出声" : "静音接收端");
+    if (a->want_au) au_open(a);   // 开不了就 a->au 为空，开始播放时走静音接收端 | if it cannot be opened, a->au is null, and playback goes to the silent sink when it starts
+    g_aos[slot] = a;              // [5.5f.4] registered together with its stream: a recovery job finds both
     pthread_mutex_unlock(&g_aos_lock);
-    LOG("audio::OpenAudioOut %s 声道 %d %s", name ? name : "(默认)", ch, real_audio() ? "真出声" : "静音接收端");
-    if (real_audio()) au_open(a);   // 开不了就 a->au 为空，开始播放时走静音接收端 | if it cannot be opened, a->au is null, and playback goes to the silent sink when it starts
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE", "开始播放", Result, h_au_Start, void *g) {
     aout *a = ao(g);
     pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STARTED, memory_order_release); pthread_mutex_unlock(&a->m);
     if (was == STATE_STARTED) return RES_OK;
-    if (a->au && !g_suspended && dev_start(a)) { LOG("【红】声卡启动失败：这一路改用静音接收端（不出声）"); dev_close(a); }
-    if (!a->au || g_suspended) { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); }
+    pthread_mutex_lock(&g_aos_lock);   // [5.5f.4] consumer switches only under g_aos_lock (a device recovery may run at the same time)
+    if (a->au && !g_suspended && dev_on_(a)) { LOG("【红】声卡启动失败：这一路改用静音接收端（不出声）"); dev_close(a); }
+    if (!a->dev_on) null_on_(a);
+    pthread_mutex_unlock(&g_aos_lock);
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "停止播放", void, h_au_Stop, void *g) {
     aout *a = ao(g);
     pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STOPPED, memory_order_release); pthread_mutex_unlock(&a->m);
     if (was != STATE_STARTED) return;
-    pthread_mutex_lock(&g_aos_lock); int susp = g_suspended; pthread_mutex_unlock(&g_aos_lock);
-    if (a->au && !susp) dev_stop(a);
-    else { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); }   // 静音接收端（含暂停期间接手的） | Silent sink (including one that took over during suspension)
+    pthread_mutex_lock(&g_aos_lock);   // [5.5f.4] whichever consumer runs stops: the sound card, or the silent sink (incl. one that took over while suspended)
+    dev_off_(a); null_off_(a);
+    pthread_mutex_unlock(&g_aos_lock);
 }
 HLE_FORCE("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", "关闭音频输出", void, h_au_Close, void *g) {
     h_au_Stop(g);
@@ -436,10 +510,11 @@ HLE_FORCE("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", "关闭音频输出", v
     atomic_store_explicit(&a->notify_run, 0, memory_order_release);
     sem_up(a->notify_sem);
     pthread_join(a->notify_th, NULL);
-    pthread_mutex_lock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock);   // [5.5f.4 / review 05] out of the registry and the stream closed in one step: a recovery job either finished before or finds nothing
     for (int i = 0; i < AOMAX; i++) if (g_aos[i] == a) g_aos[i] = NULL;
-    pthread_mutex_unlock(&g_aos_lock);
+    dev_off_(a); null_off_(a);
     if (a->au) dev_close(a);
+    pthread_mutex_unlock(&g_aos_lock);
     sem_free(a->notify_sem);
     if (a->rel_sem) sem_free(a->rel_sem);
     free(a->mixbuf); pthread_mutex_destroy(&a->m); free(a);
@@ -490,15 +565,17 @@ void dm_audio_suspend(int on) {
         g_suspended = on; int failed = 0;
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i];
-            if (!a || !a->au || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) continue;
+            if (!a || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) continue;
             // 暂停期间改由静音接收端按实时消耗：否则缓冲不再释放，FMOD 输出线程永久等待、游戏音频节奏卡死（来电打断同理）
             // While suspended the silent sink consumes in real time instead: otherwise buffers are no longer released, the FMOD output thread waits forever and the game's audio pacing stalls (same for an incoming call interruption)
-            if (on) { dev_stop(a); atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); }
-            else { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL);
-                   int st = dev_start(a);
-                   if (st) {   // 会话还被别人占着（通话没挂就切回游戏、打断结束时人还在别的 App）：不致命，继续由静音接收端顶着，等下一次恢复再试 | The session is still held by someone else (switched back to the game with a call not yet hung up, or the user is still in another app when the interruption ends): not fatal, the silent sink keeps covering, and we retry at the next resume
-                       LOG("【红】声卡恢复失败（状态 %d）：保持静音接收端，等下次恢复重试", st);
-                       atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); failed = 1; } }
+            // [5.5f.4 / review 20] the callback gives the queue up (cb_release) before the silent sink starts: never two consumers
+            if (on) { dev_off_(a); null_on_(a); }
+            else {
+                if (!a->au && a->want_au) au_open(a);   // [5.5f.4] a sound card that could not be opened (or reopened) before: try again on the way back
+                if (!a->au) continue;                   // no sound card: the silent sink goes on
+                if (dev_on_(a)) {   // 会话还被别人占着（通话没挂就切回游戏、打断结束时人还在别的 App）：不致命，继续由静音接收端顶着，等下一次恢复再试 | The session is still held by someone else (switched back to the game with a call not yet hung up, or the user is still in another app when the interruption ends): not fatal, the silent sink keeps covering, and we retry at the next resume
+                    LOG("【红】声卡恢复失败：保持静音接收端，等下次恢复重试");
+                    null_on_(a); failed = 1; } }
         }
         if (failed) g_suspended = 1;   // 没恢复成：状态留在「暂停」，下次调 0 会再试 | Resume did not succeed: the state stays "suspended", and the next call with 0 will retry
         LOG("audio %s", on ? "暂停（切后台 / 被打断）" : failed ? "恢复未成" : "恢复（回前台 / 打断结束）");

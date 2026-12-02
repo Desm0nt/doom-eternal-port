@@ -156,9 +156,21 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     }
     @Override public void immersive() { immersiveBars(); }
     // a save import asked for in the pause menu: done at the start, before the library loads and the game runs (SaveTransfer.applyPending)
-    private void applyPendingImport() {
-        String imp = ((SaveTransfer) saves()).applyPending();
-        if (imp != null) android.widget.Toast.makeText(this, imp.startsWith("!") ? imp.substring(1) : imp, android.widget.Toast.LENGTH_LONG).show();
+    // [5.5f.5 / review 21] on the saves' worker thread (it copies the old and the chosen save): the UI thread stays free, startHost waits for it
+    // (savesBusy) and runs again when it is done; an Activity recreated meanwhile queues behind the same worker and finds nothing left to do
+    private boolean savesChecked, savesBusy;
+    private boolean pendingImportBusy() {   // true = the import runs now, startHost comes back when it is done
+        if (savesChecked) return false;
+        SaveTransfer st = (SaveTransfer) saves();
+        if (!st.needsWork()) { savesChecked = true; return false; }
+        savesBusy = true;
+        android.util.Log.i("dm", "[saves] a pending save import: done on the worker thread before the game starts");
+        st.applyPendingAsync(this, imp -> {
+            savesBusy = false; savesChecked = true;
+            if (isFinishing() || isDestroyed()) return;
+            if (imp != null) android.widget.Toast.makeText(this, imp.startsWith("!") ? imp.substring(1) : imp, android.widget.Toast.LENGTH_LONG).show();
+            startHost(); });
+        return true;
     }
     @Override public String gameName() { return "DOOM Eternal"; }
     // [front] the mode row: the Switch operation mode, live (nativeSetOpmode -> hle_oe.c dm_set_opmode: the game gets notifications 30 / 31, as a
@@ -328,7 +340,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
 
     private void startHost() {
         if (bootFailure != 0) { showBootFailure(); return; }
-        if (started || importing || !resumed || !ensureFileAccess()) return;
+        if (started || importing || savesBusy || !resumed || !ensureFileAccess()) return;
         File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (!DOOM && !libraryLoaded && !ensureImported(new File(downloads, "S2X/D2R Mobile/android"))) return;
         if (gameFrame.getParent() == null) setContentView(gameFrame);
@@ -338,7 +350,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             File ext = getExternalFilesDir(null), internal = new File(getFilesDir(), "dm");
             File runtime = new File(internal, "out/main.patched.bin").canRead() || ext == null ? internal : new File(ext, "dm");
             try { Os.setenv("DM_DERIVED", new File(runtime, "derived.tsv").getAbsolutePath(), true); } catch (ErrnoException e) { showStartError(getString(R.string.dmAndroidStorage)); return; }
-            if (DOOM) { applyPendingImport(); GearSettings.applyEnv(this); }   // [front] a requested save import first; then every gear section's environment (EternalGear)
+            if (DOOM) { if (pendingImportBusy()) return; GearSettings.applyEnv(this); }   // [front] a requested save import first (off the UI thread, startHost comes back); then every gear section's environment (EternalGear)
             try { System.loadLibrary("dm"); libraryLoaded = true; }
             catch (UnsatisfiedLinkError error) { showStartError(getString(R.string.dmAndroidLibrary)); return; }
             nativeContext(getApplicationContext());

@@ -66,6 +66,10 @@ void vkn_rp_scissor_reset(vkn_rp_rec *r);              // no scissor (whole targ
 // another mask is counted and executed as a full clear). Depth / stencil: which aspects.
 void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v, uint32_t mask);
 void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil);
+// [Р10 2.12] the rectangle a clear would cover now (the scissor inside the current set; *full = the whole set) and a depth / stencil clear
+// of a given rectangle (the shadow cache records a clear it held at its decision: the scissor then may be another one)
+VkRect2D vkn_rp_clear_area(const vkn_rp_rec *r, int *full);
+void vkn_rp_clear_ds_rect(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *rect);
 // The pass of the current targets is open (begun now if needed). 0 = open (*info filled when info != NULL); -1 = no targets / no
 // memory / failure (the draw must be dropped; counted).
 int vkn_rp_inside(vkn_rp_rec *r, vkn_rp_info *info);
