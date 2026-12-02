@@ -38,7 +38,7 @@ static void *rec_thread(void *a) {
     }
     return NULL;
 }
-static uint64_t g_serial;
+static uint64_t g_serial; static int g_gapw;
 static void run_frame(void) {
     const uint64_t t0 = g_t0;
     t_now = t0;
@@ -61,6 +61,11 @@ static void run_frame(void) {
     const uint64_t gb = t0 + (uint64_t)(g_m.gpu_start * MS) - GPU_BEHIND, ge1 = gb + (uint64_t)((g_m.gpu_ms - 0.3) * MS);
     const vkn_mtf_stamp s1 = {ser[11], tf, gb, ge1, 12, 0}, s2 = {ser[12], tf + 100000, ge1, ge1 + 300000, 1, 1};
     etr_tl_feed_stamp(&s1); etr_tl_feed_stamp(&s2);
+    if (g_gapw) {   // [Р7] the frame thread after its flush: an nn::os event 12..15, a SyncWait 15..16, a sleep 16..16.5 (ms from the frame start)
+        etr_tl_guest_wait(ETR_TL_W_OS, 4, 1ull << 56 | 0x1234, t0 + 12 * MS, t0 + 15 * MS);
+        etr_tl_wait_at(ETR_TL_W_SYNC, t0 + 15 * MS, t0 + 16 * MS);
+        etr_tl_guest_wait(ETR_TL_W_SLEEP, 1, 2ull << 56 | 0x88, t0 + 16 * MS, t0 + 16 * MS + MS / 2);
+    }
     g_t0 += (uint64_t)(g_m.period * MS);
 }
 static void run(const model *m, int frames) { g_m = *m; for (int f = 0; f < frames; f++) run_frame(); }
@@ -100,7 +105,18 @@ int main(void) {
            (unsigned long long)s.frames, s.period.avg, s.rec_end.avg, s.gpu_busy.avg, s.overlap_next.avg, s.pres_block.avg, s.verdict);
     NEAR(s.period.avg, 40.0, 0.01); NEAR(s.rec_end.avg, 35.0, 0.05); NEAR(s.overlap_next.avg, 35.4 + 27.0 - 40.0, 0.05); CHECK(s.verdict == 1);
     NEAR(s.gpu_idle_before.avg, 40.0 - 27.0, 0.02);
-    etr_tl_census();   // (prints the three lines)
+    // [Р7 2.12] the gap of the frame thread: flush 10.4, next frame 20: 9.6 ms, of it nn::os 3, SyncWait 1, sleep 0.5, the present 0.08
+    const model gp = {10.0, 10.4, 8.0, 10.6, 20.0, 10.4};
+    g_gapw = 1; run(&gp, 4); etr_tl_window(&s, 1);
+    run(&gp, 20);
+    etr_tl_window(&s, 0);
+    printf("gap: frames %llu gap %.2f os %.2f sync %.2f sleep %.2f present %.2f run %.2f thread %s\n", (unsigned long long)s.frames, s.gap.avg, s.gapw[ETR_TL_W_OS].avg,
+           s.gapw[ETR_TL_W_SYNC].avg, s.gapw[ETR_TL_W_SLEEP].avg, s.gapw[ETR_TL_W_PRESENT].avg, s.gap_run.avg, s.mth);
+    CHECK(s.gap.n >= 16); NEAR(s.gap.avg, 9.6, 0.01); NEAR(s.gapw[ETR_TL_W_OS].avg, 3.0, 0.01); NEAR(s.gapw[ETR_TL_W_SYNC].avg, 1.0, 0.01);
+    NEAR(s.gapw[ETR_TL_W_SLEEP].avg, 0.5, 0.01); NEAR(s.gapw[ETR_TL_W_PRESENT].avg, 10.6 - 10.52, 0.01); NEAR(s.gap_run.avg, 9.6 - 4.58, 0.02);
+    CHECK(s.mth[0] != 0);
+    g_gapw = 0;
+    etr_tl_census();   // (prints the lines: the gap, the guest waits by site, the threads)
     atomic_store(&g_stop, 1); pthread_barrier_wait(&g_bar);
     for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
     if (g_fails) { printf("etr_vkn_tline_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

@@ -79,6 +79,7 @@ void etr_vkn_ghost_census(void) __attribute__((weak));
 #include "hle_etr_vkn_rtalias.h"   // [3.1 29.11] render targets over shared memory (DM_VK_NATIVE_RTALIAS)
 #include "hle_etr_vkn_texmem.h"    // [0.7 27.11] DM_VK_NATIVE_TEXMEM: the texture memory census
 #include "../gfx/vkn/vkn_tcnt.h"      // [3.14] per-thread counters (the id-view cache)
+#include "hle_etr_vkn_rsort.h"        // [Р8 2.12] the address index sort
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -1055,16 +1056,36 @@ static uint8_t w_mapv(void *pool, int n, const void *rqv) {
 static void w_evsig(void *e, int mode, uint32_t v) { if (o_evsig) o_evsig(e, mode, v); sig_count(SIG_EVENT, 1); }
 
 // ---------------------------------------------------------------- the tex thread: range signals, TEXSIG
-static tspan *g_ix; static uint32_t g_nix, g_capix; static uint64_t g_ix_gen = ~0ull;
+static tspan *g_ix, *g_ix2; static uint32_t g_nix, g_capix; static uint64_t g_ix_gen = ~0ull;
 static int span_cmp(const void *a, const void *b) { const tspan *x = a, *y = b; return x->lo < y->lo ? -1 : x->lo > y->lo; }
+// [Р8 2.12] DM_VK_NATIVE_TEXIX (1 default): the index is sorted by hle_etr_vkn_rsort.h (radix, O(n)); 0 = libc qsort as before. The
+// rebuild runs after every texture Initialize / Finalize, at the next lookup (a CopyBufferToBuffer / ClearBuffer on a recording thread,
+// the tex thread's signals): ~25 000 spans in combat, qsort's ~0.9 ms a frame was the "local_qsort" of the engine threads (Р8).
+static int g_ixsort = -1;
+static _Atomic uint64_t c_ix_builds, c_ix_spans, c_ix_ns, c_ix_max_ns;
 static void ix_build(void) {   // under g_tmu
     const uint64_t gen = atomic_load(&g_tr_gen);
     if (gen == g_ix_gen) return;
-    if (g_capix < g_nlive + 1) { tspan *n = realloc(g_ix, sizeof *n * (g_nlive + 1024)); if (!n) return; g_ix = n; g_capix = g_nlive + 1024; }
+    if (g_ixsort < 0) { const char *e = getenv("DM_VK_NATIVE_TEXIX"); g_ixsort = e && *e ? atoi(e) != 0 : 1; }
+    const uint64_t t0 = vkn_now_ns();
+    if (g_capix < g_nlive + 1) {
+        const uint32_t cap = g_nlive + 1024;
+        tspan *n = realloc(g_ix, sizeof *n * cap); if (!n) return; g_ix = n;
+        tspan *n2 = realloc(g_ix2, sizeof *n2 * cap); if (!n2) return; g_ix2 = n2;
+        g_capix = cap;
+    }
     g_nix = 0;
     for (uint32_t i = 0; i < g_nlive; i++) if (g_live[i].lo && g_live[i].hi > g_live[i].lo) g_ix[g_nix++] = g_live[i];
-    qsort(g_ix, g_nix, sizeof *g_ix, span_cmp);
+    if (g_ixsort) {
+        static uint32_t cnt[8][256];   // (under g_tmu)
+        tspan *const out = etr_rsort_u64(g_ix, g_ix2, g_nix, sizeof *g_ix, cnt);
+        if (out != g_ix) { g_ix2 = g_ix; g_ix = out; }
+    } else qsort(g_ix, g_nix, sizeof *g_ix, span_cmp);
     g_ix_gen = gen;
+    const uint64_t dt = vkn_now_ns() - t0;
+    atomic_fetch_add_explicit(&c_ix_builds, 1, memory_order_relaxed); atomic_fetch_add_explicit(&c_ix_spans, g_nix, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c_ix_ns, dt, memory_order_relaxed);
+    if (dt > atomic_load_explicit(&c_ix_max_ns, memory_order_relaxed)) atomic_store_explicit(&c_ix_max_ns, dt, memory_order_relaxed);
 }
 // every texture whose storage overlaps [lo, lo+n): the predecessor of lo (storage does not overlap other storage, aliases aside) and
 // every one starting inside; fn(record, overlap start); returns how many
@@ -1075,7 +1096,7 @@ static int ix_each(uintptr_t lo, uint64_t n, void (*fn)(trec *, uintptr_t, void 
     for (uint32_t i = a ? a - 1 : 0; i < g_nix && g_ix[i].lo < hi; i++) {
         if (g_ix[i].hi <= lo) continue;
         const int r = tr_find(g_ix[i].obj);
-        if (r < 0) continue;
+        if (r < 0 || (uintptr_t)g_tr[r].lo != g_ix[i].lo) continue;   // [Р8] (a span of an older index: the texture is gone / moved)
         fn(&g_tr[r], lo > g_ix[i].lo ? lo : g_ix[i].lo, ctx); hits++;
     }
     return hits;
@@ -1106,7 +1127,9 @@ int etr_vkn_tex_bufwrite(VkCommandBuffer cb, int ctx, uint64_t a, uint64_t n, in
     if (!g_tr || !n) return 0;
     atomic_fetch_add_explicit(&c_bw_calls, 1, RLX);
     bwctx c; memset(&c, 0, sizeof c); c.a = a; c.n = n; c.kind = is_copy; c.v = value;
-    pthread_mutex_lock(&g_tmu); ix_build(); ix_each((uintptr_t)a, n, on_bw, &c); pthread_mutex_unlock(&g_tmu);
+    // [Р8 2.12] a copy is only named and counted (nothing is done to its images): it looks up the index as it stands (rebuilt by the next
+    // ClearBuffer / the tex thread) instead of sorting it again on the recording thread - textures made since are not counted there
+    pthread_mutex_lock(&g_tmu); if (!is_copy || !g_ix || !g_ixsort) ix_build(); ix_each((uintptr_t)a, n, on_bw, &c); pthread_mutex_unlock(&g_tmu);
     int done = 0;
     for (int i = 0; i < c.ni; i++) {
         vkn_img *im = c.im[i]; const int gpu = __atomic_load_n(&im->gpu_written, __ATOMIC_RELAXED) != 0;
@@ -1413,6 +1436,18 @@ static void texmem_census(void) {
 }
 void etr_vkn_tex_census(void) {
     if (!g_installed) return;
+    {   // [Р8 2.12] the address index rebuilds of the last window
+        static uint64_t lb, ls, ln; const uint64_t b = atomic_load(&c_ix_builds), sp = atomic_load(&c_ix_spans), ns = atomic_load(&c_ix_ns);
+        if (b != lb) {
+            const uint64_t db = b - lb;
+            LOG("[vkn] tex index/10s [Р8]: address index rebuilt %llu times (after texture Initialize / Finalize, at the next lookup: CopyBufferToBuffer / "
+                "ClearBuffer on a recording thread, the tex thread), %.0f spans each, %.3f ms each, %.2f ms in all, max %.3f ms (under the texture lock); "
+                "buffer writes looked up since start %llu; DM_VK_NATIVE_TEXIX=%d (%s)",
+                (unsigned long long)db, (double)(sp - ls) / (double)db, (double)(ns - ln) / 1e6 / (double)db, (double)(ns - ln) / 1e6,
+                atomic_exchange(&c_ix_max_ns, 0) / 1e6, (unsigned long long)atomic_load(&c_bw_calls), g_ixsort, g_ixsort == 0 ? "libc qsort" : "radix sort");
+            lb = b; ls = sp; ln = ns;
+        }
+    }
     {   // [bufwr 28.11]
         static uint64_t last; const uint64_t imgs = atomic_load(&c_bw_imgs);
         if (imgs != last) {

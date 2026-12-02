@@ -12,8 +12,11 @@
 extern "C" {
 #endif
 
-enum { ETR_TL_CTX = 13, ETR_TL_TH = 8 };
-enum { ETR_TL_W_SYNC, ETR_TL_W_BEGIN, ETR_TL_W_PRESENT, ETR_TL_W_ACQUIRE, ETR_TL_W_FLUSH, ETR_TL_W_N };   // what a thread waited in
+// [Р7 2.12] 24 threads (the guest waits register every guest thread that waits, not only the recording ones); the guest's own waits:
+// OS = an nn::os object (hle_nativeos.c futexes: mutex / condition / semaphore / event / rw lock), KERN = a kernel wait of the SDK path
+// (hle_thread.c block: lock / condition / address / WaitSynchronization), SLEEP = SleepThread (a sleep or a yield)
+enum { ETR_TL_CTX = 13, ETR_TL_TH = 24 };
+enum { ETR_TL_W_SYNC, ETR_TL_W_BEGIN, ETR_TL_W_PRESENT, ETR_TL_W_ACQUIRE, ETR_TL_W_FLUSH, ETR_TL_W_OS, ETR_TL_W_KERN, ETR_TL_W_SLEEP, ETR_TL_W_N };   // what a thread waited in
 extern int etr_tl_on;
 void etr_tl_install(int on);   // (vkn_mtf_set_tl is the caller's)
 void etr_tl_begin_at(int ctx, uint64_t t_enter, uint64_t t_exit);   // ctx 0 = a new frame (t_enter)
@@ -22,6 +25,10 @@ void etr_tl_queue_at(int ctx, uint64_t serial, uint64_t t);
 void etr_tl_gate_at(uint64_t t);     // END_FRAME's WaitEvent recorded
 void etr_tl_signal_at(uint64_t t);   // an EventSignal
 void etr_tl_wait_at(int kind, uint64_t t0, uint64_t t1);   // ETR_TL_W_* on this thread
+// [Р7 2.12] a guest wait of this thread (hle_thread.c): kind ETR_TL_W_OS / _KERN / _SLEEP, sub = the object kind (OS: 1 mutex, 2 condition,
+// 3 semaphore, 4 event, 5 / 6 rw read / write; KERN: 1 lock, 2 condition, 3 address, 4 sync; SLEEP: 1 sleep, 0 yield), site = the caller
+// (module index + 1 in the top byte, the offset below: dm_thread_site_mod names it). Lock-free.
+void etr_tl_guest_wait(int kind, int sub, uint64_t site, uint64_t t0, uint64_t t1);
 void etr_tl_present_at(uint64_t serial, uint64_t t_enter, uint64_t t_ret);
 void etr_tl_mtf(int ev, uint64_t a, uint64_t b, uint64_t t);   // vkn_mtf_tl_fn
 void etr_tl_rec_slow(int ctx);
@@ -39,6 +46,9 @@ typedef struct etr_tl_sum {
     // before it (ms: CPU gate = its GPU start - the head's GPU end; GPU gate = the signal - the GPU reaching it, within the tail), the signal against
     // the head's GPU end (ms, < 0 = before the GPU needed it), the tail's submit after the signal (ms, CPU gate only)
     etr_tl_v tail_idle, sig_vs_gpu, tail_lat;
+    // [Р7 2.12] the frame thread (the one that begins MAIN) between the frame's QueueFlush and the next frame's begin: the gap and its
+    // waits by kind (the rest of the gap = it ran: the game's code or ours); its name
+    etr_tl_v gap, gapw[ETR_TL_W_N], gap_run; char mth[16];
     int nthreads; struct { char name[16]; etr_tl_v first, last, busy, wait[ETR_TL_W_N]; } th[ETR_TL_TH];
     etr_tl_v ctx_begin[ETR_TL_CTX], ctx_last[ETR_TL_CTX], ctx_end[ETR_TL_CTX];
     double cal_ms;   // the GPU -> CPU offset bound in use (ms, for the log)

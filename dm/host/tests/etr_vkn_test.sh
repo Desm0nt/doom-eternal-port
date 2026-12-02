@@ -524,6 +524,17 @@ for v in plain asan tsan; do
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
+# [Р8 2.12] etr_vkn_rsort_test.c: hle_etr_vkn_rsort.h alone (the radix sort of the address indexes against a stable reference; the time
+# of qsort / radix on 25 000 spans is printed). Plain, ASan and TSan.
+t=etr_vkn_rsort_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^25000 spans" $B/out_${t}_$v.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
 # [2.6 count 27.11] etr_vkn_prebig_test.c: hle_etr_vkn_prebig.c (+ vkn_pso.c for the word decode) alone: classes, the clipped area, the
 # flag verdict, the twin table, the visibility queue, 6 threads at once, the census lines. Plain, ASan, TSan.
 t=etr_vkn_prebig_test

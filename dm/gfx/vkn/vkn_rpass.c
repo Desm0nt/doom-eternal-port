@@ -759,14 +759,37 @@ void vkn_rp_clear_color(vkn_rp_rec *r, uint32_t idx, const VkClearColorValue *v,
     r->pend[idx] = 1; r->pv[idx].color = *v; r->prect[idx] = rect; r->pfull[idx] = (uint8_t)full;
     { VkClearValue cv; cv.color = *v; ev_clear(r, VKN_RP_EV_CLEAR_PEND, idx, &rect, &cv, NULL, 0); }
 }
-void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil) {
+static void clear_ds_at(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *at);
+void vkn_rp_clear_ds(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil) { clear_ds_at(r, depth_on, depth, stencil_on, stencil, NULL); }
+// [Р10 2.12]
+VkRect2D vkn_rp_clear_area(const vkn_rp_rec *r, int *full) {
+    int f = 1; VkRect2D a = {{0, 0}, {0, 0}};
+    if (r) a = clear_rect(r, &f);
+    if (full) *full = f;
+    return a;
+}
+void vkn_rp_clear_ds_rect(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *rect) {
+    if (rect) clear_ds_at(r, depth_on, depth, stencil_on, stencil, rect);
+}
+static void clear_ds_at(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *at) {   // at: NULL = the scissor
     if (!r || (!depth_on && !stencil_on)) return;
     if (!r->has_d || !r->d.img) { ST(clears_lost, 1); return; }
     const VkImageAspectFlags all = vkn_rp_aspects(r->d.img->d.format);
     if (!(all & VK_IMAGE_ASPECT_STENCIL_BIT)) stencil_on = 0;
     if (!(all & VK_IMAGE_ASPECT_DEPTH_BIT)) depth_on = 0;
     if (!depth_on && !stencil_on) { ST(clears_lost, 1); return; }
-    int full; const VkRect2D rect = clear_rect(r, &full);
+    int full; VkRect2D rect = clear_rect(r, &full);
+    if (at) {   // [Р10] the given rectangle (inside the set: clear_rect's rule)
+        uint32_t w = 0, h = 0; set_dims(r, &w, &h);
+        int64_t x0 = at->offset.x < 0 ? 0 : at->offset.x, y0 = at->offset.y < 0 ? 0 : at->offset.y;
+        int64_t x1 = (int64_t)at->offset.x + at->extent.width, y1 = (int64_t)at->offset.y + at->extent.height;
+        if (x1 > (int64_t)w) x1 = w;
+        if (y1 > (int64_t)h) y1 = h;
+        if (x1 < x0) x1 = x0;
+        if (y1 < y0) y1 = y0;
+        rect.offset.x = (int32_t)x0; rect.offset.y = (int32_t)y0; rect.extent.width = (uint32_t)(x1 - x0); rect.extent.height = (uint32_t)(y1 - y0);
+        full = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent.width == w && rect.extent.height == h;
+    }
     if (r->open) {
         if (!rect.extent.width || !rect.extent.height) return;
         VkClearAttachment ca = {(depth_on ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil_on ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), 0, {.depthStencil = {depth, stencil & 0xff}}};
