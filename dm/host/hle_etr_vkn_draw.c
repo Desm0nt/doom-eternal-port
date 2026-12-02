@@ -159,6 +159,12 @@ static int pre2min_on(void) { return etr_vkn_pre2_min_mode && etr_vkn_pre2_min_m
 #include "hle_etr_vkn_rec1.h"    // [5.15 30.11] own-loop draws through the merged pipeline with their record (weak: a link without it draws the old path)
 #include "hle_etr_vkn_fsprog.h"  // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG: the census by program (the pipelines of armed recordings, the SPIR-V facts)
 #include "hle_etr_vkn_visbuf.h"  // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF=3: the id target of the pre-pass
+#include "hle_etr_vkn_vbr.h"     // [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1 / 2: the resolve (weak: a link without it covers nothing)
+#pragma weak etr_vkn_vbr_install
+#pragma weak etr_vkn_vbr_mode
+#pragma weak etr_vkn_vbr_program
+#pragma weak etr_vkn_vbr_take
+#pragma weak etr_vkn_vbr_census
 #pragma weak etr_vkn_rec1_mode
 #pragma weak etr_vkn_rec1_install
 #pragma weak etr_vkn_rec1_census
@@ -554,6 +560,7 @@ typedef struct gprog {
                                                                      //  vb_out: the VS puts it into outputs only (the culling GS back: not folded)
     uint8_t vsl;                                                     // [5.4б 30.11] mod[0] is the light vertex module: 1 no fragment stage, 2 with one
     uint64_t pf[2];                                                  // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG: the SPIR-V facts of its vertex / fragment module
+    void *vbr;                                                       // [5.20 V1 2.12] its resolve module / pipelines (hle_etr_vkn_vbr.c; NULL = none)
 } gprog;
 // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG: the program a pipeline of an armed recording draws (one relaxed load while nothing is armed)
 static inline void fp_note(VkPipeline p, const gprog *g) {
@@ -864,6 +871,10 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
         mp.dcode[q++] = (uint16_t)((g->bst[i] == 4 ? 1u : 0u) << 12 | (b->source & 15u) << 8 | (b->slot < 255 ? b->slot : 255));
     }
     mp.ok = 1; mp.why = 0; g->mrg = mp; why = ETR_MRG_P_OK;
+    if (!g->vbr && etr_vkn_vbr_program && fw) {   // [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1 / 2: the resolve module from the merged words (its programs only)
+        const etr_vbr_prog_in vin = {g, g->skey[4], si, g->heaps, {g->hl[0], g->hl[1]}, g->dsl, &g->mrg, &pv, &pf, vw, fw, vn, fn};
+        g->vbr = etr_vkn_vbr_program(&vin);
+    }
 out:
     if (why) g->mrg.why = (uint8_t)why;
     if (mrg_want() && !t_regen) etr_vkn_merge_note_prog(why);   // [5.15 30.11] mrg_want   // [1.3 27.11] (a regen is not counted again)
@@ -3822,6 +3833,17 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 /* [5.15е] -> t_D */
                 t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si, q); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
+                // [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1: a draw of a resolve program in an OPAQUE chunk under a plain "в" condition goes into the
+                // frame's table instead (hle_etr_vkn_vbr.h) - nothing recorded for it; =2: counted and recorded as before
+                if (g->vbr && cplain && !ind && !byte && mcls == ETR_SORT_C_KEEP && etr_vkn_vbr_take &&
+                    etr_vkn_vbr_take(i, g->vbr, q, &r1x, pk->vtx, pi, ib, (uint32_t)isz, (uint32_t)count, cw) && etr_vkn_vbr_mode() == 1) {
+                    cur_set(i, g, 0, count, 0);
+                    etr_vkn_vis_draw_cond_taken(r);
+                    vkn_mprof_mark((uint32_t)i, VKN_MP_D_CMD);
+                    etr_vkn_vis_draw_end(r);
+                    KA(c, c_draw, 1);
+                    return;
+                }
                 int t1 = 0;
                 if (mcls != ETR_SORT_C_KEEP) {
                     etr_vkn_pre2_note_min(i, ETR_PRE2_K_SEEN);
@@ -4279,6 +4301,7 @@ void etr_vkn_draw_census(void) {
     etr_vkn_ceil_census();      // [5.1 29.11] (DM_VK_NATIVE_CEIL != 0 only)
     etr_vkn_fsprog_census();    // [5.20 V0 1.12] (DM_VK_NATIVE_FSPROG != 0 only: default with the profiler)
     etr_vkn_visbuf_census();    // [5.20 V0 1.12] (DM_VK_NATIVE_VISBUF=3 only)
+    if (etr_vkn_vbr_census) etr_vkn_vbr_census();   // [5.20 V1 2.12]
     etr_vkn_fsout_census();     // [5.3 30.11] (only when some draw was counted)
     etr_vkn_gbuf_census();      // [5.3b 30.11] (while OPAQUE draws)
     if (etr_vkn_vslite_census) etr_vkn_vslite_census();   // [5.4б 30.11]
@@ -4435,6 +4458,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     etr_vkn_fsout_install(); // [5.3 30.11] DM_VK_NATIVE_FSOUT (1 = count)
     etr_vkn_fsprog_install(); // [5.20 V0 1.12] DM_VK_NATIVE_FSPROG (default on with DM_VK_NATIVE_PROF >= 1)
     etr_vkn_visbuf_install(); // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF (3 = the id target's price; 0 default)
+    if (etr_vkn_vbr_install) etr_vkn_vbr_install();   // [5.20 V1 2.12] (1 / 2)
     etr_vkn_gbuf_install();  // [5.3b 30.11] DM_VK_NATIVE_GBUF (1 = count)
     { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
       g_dd_n = 0;

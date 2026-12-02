@@ -569,6 +569,7 @@ static void report_ts(vctx *c, uint64_t a, uint64_t value) {
     vkn_vis_put_words(c->v, b, off, (uint32_t)value, (uint32_t)(value >> 32));
     vkn_vis_put_words(c->v, b, off + 8, 0, 0);
 }
+void etr_vkn_vbr_bracket(uint32_t stamp, int slot, int one) __attribute__((weak));   // [5.20 V1 2.12] hle_etr_vkn_vbr.c
 static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a) {
     etr_vkn_rec *r = etr_vkn_rec_cur(cb); vctx *c = r ? cx(r) : NULL; CC(C_REPORT);   // [5.15ж] (after the lookup: on the context)
     if (!c) { CNT(C_NOREC); fn_report o = OLD(fn_report, "nvnCommandBufferReportCounter"); if (o) o(cb, t, a); return; }
@@ -591,6 +592,7 @@ static void n_report(NVNcommandBuffer *cb, NVNcounterType t, NVNbufferAddress a)
         if (open && c->use_w) {
             if (!vkn_vis_v_list(c->v, (uint32_t)slot, c->stamp, known, g_scheme == 2 && single ? c->q : -1)) { CC(C_V_LIST); CC(known ? C_V_KNOWN : C_V_UNKNOWN); listed = 1; }
             else CC(C_V_FULL);
+            if (etr_vkn_vbr_bracket) etr_vkn_vbr_bracket(c->stamp, slot, known && c->draws == 1);   // [5.20 V1 2.12] the stamp map: the id's stamp -> this slot
         } else if (!vkn_vis_v_list(c->v, (uint32_t)slot, 0, 0, -1)) { CC(C_V_LIST); CC(c->cls == CL_B || c->cls == CL_B_NOSORT ? C_AB_B : C_V_UNKNOWN); listed = 1; }   // not flagged (a wrong guess / A/B "б"): visible
         else CC(C_V_FULL);
         if (listed) list_note(c, (uint32_t)slot);

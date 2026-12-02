@@ -14,7 +14,8 @@
 //      census (DM_VK_NATIVE_FSPROG) gives the fit shares in draws >= 1K / >= 256 for the same threshold. GATE 3 MEASURES THIS MODE.
 //   5  [5.20 V0b] the attachment alone: the id target set and cleared as at 4, no draw writes it (every writer plain, the slot masked) - the
 //      cost of the target without the writes (a diagnostic split of 4: 4 - 5 = the writes, 5 - base = the attachment + its clear).
-//   0  (default) nothing. 1 / 2 (the buffer itself / its check) are step V1, not built: refused (= 0).
+//   0  (default) nothing. 1 / 2: step V1 (hle_etr_vkn_vbr.h) - the id target as at 4; [5.20 V1 2.12] the id of every mode is now
+//      (stamp & 0x7fff) << 17 | triangle & 0x1ffff (draws of more than 2^17 triangles write none).
 // Modes 3..5 are diagnostics: only by an explicit DM_VK_NATIVE_VISBUF (owner rule: the census runs by default, a cost mode on request).
 // The key of a draw in such a pass carries ETR_VISBUF_VARIANT (hle_etr_vkn_state.c key_of: one R32UI target, the writer writes it, other
 // draws mask it; a writer kind with ETR_VISBUF_NOID masks it too), so its pipelines are its own and the warm-up never lists them
@@ -29,7 +30,7 @@ extern "C" {
 #endif
 
 enum { ETR_VISBUF_VARIANT = 0x80, ETR_VISBUF_NOID = 0x08, ETR_VISBUF_NVN_FMT = 0xB /* NVN_FORMAT_R32UI */, ETR_VISBUF_MIN_W = 640, ETR_VISBUF_MIN_H = 360,
-       ETR_VISBUF_MINIDX = 1024, ETR_VISBUF_DRAW_BITS = 14, ETR_VISBUF_TRI_BITS = 18 };
+       ETR_VISBUF_MINIDX = 1024, ETR_VISBUF_DRAW_BITS = 15, ETR_VISBUF_TRI_BITS = 17 };   // [5.20 V1] 15 / 17 (was 14 / 18)
 enum { ETR_VB_N_PASS_SETS, ETR_VB_N_DRAWS, ETR_VB_N_WRITER, ETR_VB_N_OWNFS, ETR_VB_N_NOFS, ETR_VB_N_NOMOD, ETR_VB_N_NOIMG,
        ETR_VB_N_SMALL, ETR_VB_N_CLEARS, ETR_VB_N };   // [5.20 V0b] SMALL: writers without the id (small draws at 4, all at 5); CLEARS: id clears
 
@@ -41,6 +42,7 @@ void etr_vkn_visbuf_test_minidx(uint32_t minidx);                         // [5.
 // pre-pass with no colour target and a depth of at least ETR_VISBUF_MIN_W x _H gets the id image as colour slot 0 (*n = 1). 1 = changed.
 int etr_vkn_visbuf_targets(int ctx, uint32_t *n, vkn_rp_att *color, const vkn_rp_att *depth);
 int etr_vkn_visbuf_is(const vkn_img *im);   // 1 = one of the id images
+vkn_img *etr_vkn_visbuf_img(uint32_t w, uint32_t h);   // [5.20 V1 2.12] the id image of a size (NULL = none)
 // 1 = the current targets of rp are an id set (its colour slot 0 is an id image): the coming draw is a draw of such a pass
 static inline int etr_vkn_visbuf_set(const vkn_rp_rec *rp) { return etr_vkn_visbuf_mode() >= 3 && rp && etr_vkn_visbuf_is(vkn_rp_target0(rp)); }
 // [5.20 V0b] 1 = the "в" writer of this draw (count indices, indirect) writes the id (3: always; 4: a big draw; 5: never); counted

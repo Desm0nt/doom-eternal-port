@@ -86,6 +86,8 @@ int vkn_mprof_level(void) __attribute__((weak));
 int etr_vkn_ncull_mode(void) __attribute__((weak));   // [3.15б] its pre-pass packets are gathered from DEPTH_OCCLUSION's recorder: no pre-pass split while it runs
 int etr_vkn_ncull_par(void) __attribute__((weak));    // [cullperf 29.11] =1: the chunks note their own batches, dispatched in the tail (below)
 int etr_vkn_ncull_chunks_flush(int parent, const uint32_t *chunk_ctx, uint32_t n, VkCommandBuffer tail_cb) __attribute__((weak));
+void etr_vkn_vbr_split_begin(int w, uint32_t K) __attribute__((weak));            // [5.20 V1 2.12] hle_etr_vkn_vbr.c
+int etr_vkn_vbr_split_end(int w, etr_vkn_rec *p, uint32_t K) __attribute__((weak));
 
 typedef void (*rb_fn)(void *job, void *arg);
 typedef struct {   // the job struct the loop reads (as 0x326c610 builds it): +0 -> 16 zero bytes, +8 -> {1, counter}, +0x10 i, +0x14 limit, +0x18 / +0x1c 0
@@ -376,6 +378,7 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         (void)pcb;
         return note_not(w, R_BEGIN, n, i, out);
     }
+    if (etr_vkn_vbr_split_begin) etr_vkn_vbr_split_begin(w, (uint32_t)K);   // [5.20 V1 2.12] the frame's table of covered OPAQUE draws
     const uint64_t t_go = vkn_now_ns();
     for (int k = 1; k < K; k++) {
         pr_chunk *c = &g_ch[w][k];
@@ -389,7 +392,11 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         sum += c->ns;
     }
     for (int k = 0; k < K; k++) { etr_vkn_rec_chunk_end(g_ch[w][k].rec, p); g_ch[w][k].rec = NULL; }
-    const int rc = etr_vkn_rec_split(p, ins, (uint32_t)K, (uint32_t)(ETR_CTX_TAIL0 + w));
+    // [5.20 V1 2.12] the resolve of the covered draws (hle_etr_vkn_vbr.h): its recorder FIRST among the chunks (after part A's setup and clears)
+    uint32_t ins2[ETR_PR_KMAX + 1]; uint32_t n2 = 0;
+    { const int rx = etr_vkn_vbr_split_end ? etr_vkn_vbr_split_end(w, p, (uint32_t)K) : -1; if (rx >= 0) ins2[n2++] = (uint32_t)rx; }
+    for (int k = 0; k < K; k++) ins2[n2++] = ins[k];
+    const int rc = etr_vkn_rec_split(p, ins2, n2, (uint32_t)(ETR_CTX_TAIL0 + w));
     if (rc == 0) {
         const VkCommandBuffer cb = etr_vkn_rec_cb(p); const uint64_t rid = etr_vkn_rec_serial(p);
         etr_vkn_ops_fork(pi, pi, cb, rid); etr_vkn_state_fork(pi, pi); etr_vkn_draw_fork(pi, pi, (void *)cb, rid);

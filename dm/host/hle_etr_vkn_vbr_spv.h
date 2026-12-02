@@ -57,6 +57,7 @@ int etr_vkn_vbr_fuse(const uint32_t *vs, size_t nvs, const uint32_t *fs, size_t 
 const char *etr_vkn_vbr_why(int why);
 // The glue alone (host tests): its words (set patched), 0 = none
 size_t etr_vkn_vbr_glue(uint32_t set, int reverse, uint32_t *out, size_t cap);
+size_t etr_vkn_vbr_vs(const uint32_t **w);   // the resolve's vertex stage (one triangle over the target): its words
 
 #ifdef __cplusplus
 }

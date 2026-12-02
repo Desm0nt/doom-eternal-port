@@ -575,3 +575,4 @@ size_t etr_vkn_vbr_glue(uint32_t set, int reverse, uint32_t *out, size_t cap) {
     for (size_t i = 5; i < gn;) { const uint32_t wc = out[i] >> 16; if ((out[i] & 0xffff) == 71 && wc >= 4 && out[i + 2] == 34) out[i + 3] = set; i += wc ? wc : 1; }
     return gn;
 }
+size_t etr_vkn_vbr_vs(const uint32_t **w) { *w = k_vbr_vs; return sizeof k_vbr_vs / 4; }

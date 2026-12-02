@@ -19,7 +19,7 @@ int etr_vkn_ceil_pass(int ctx) __attribute__((weak));   // hle_etr_vkn_ceil.c: 0
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 
 enum { NIMG = 4 };
-static _Atomic int g_mode; static int g_inst, g_refused; static uint32_t g_minidx = ETR_VISBUF_MINIDX;
+static _Atomic int g_mode; static int g_inst, g_refused, g_v1; static uint32_t g_minidx = ETR_VISBUF_MINIDX;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { vkn_img *im; uint32_t w, h; } g_img[NIMG]; static _Atomic int g_nimg;
 static _Atomic uint64_t g_n[ETR_VB_N];
@@ -33,9 +33,10 @@ void etr_vkn_visbuf_install(void) {
     const int v = env_int("DM_VK_NATIVE_VISBUF", 0);
     const int mi = env_int("DM_VK_NATIVE_VISBUF_MINIDX", ETR_VISBUF_MINIDX);
     g_minidx = mi < 0 ? 0u : (uint32_t)mi;
-    g_mode = v >= 3 && v <= 5 ? v : 0;
-    if (v && !g_mode) LOG(RED "[vkn] visbuf [5.20]: DM_VK_NATIVE_VISBUF=%d - only 3 / 4 / 5 (the price of the id target, steps V0 / V0b) are built; 1 / 2 are step V1: off", v);
-    if (g_mode)
+    g_mode = v >= 3 && v <= 5 ? v : v == 1 || v == 2 ? 4 : 0;   // [5.20 V1 2.12] 1 / 2 (hle_etr_vkn_vbr.h): the id target as mode 4
+    g_v1 = v == 1 || v == 2;
+    if (v && !g_mode) LOG(RED "[vkn] visbuf [5.20]: DM_VK_NATIVE_VISBUF=%d - unknown: off", v);
+    if (g_mode && !g_v1)
         LOG(RED "[vkn] visbuf [5.20 V0b]: DM_VK_NATIVE_VISBUF=%d - DIAGNOSTICS: the pre-pass also gets an R32UI id target nobody reads (DEPTH_OCCLUSION's depth-only passes >= %dx%d, "
             "colour slot 0); %s; compare DEPTH_OCCLUSION with the base", (int)g_mode, ETR_VISBUF_MIN_W, ETR_VISBUF_MIN_H,
             g_mode == 3 ? "every \"в\" writer writes the draw / triangle number (V0)" : g_mode == 4 ? "cleared with the depth, only the \"в\" writers of draws >= DM_VK_NATIVE_VISBUF_MINIDX indices write the id (V0b, gate 3)"
@@ -53,6 +54,12 @@ void etr_vkn_visbuf_test_minidx(uint32_t minidx) { g_minidx = minidx; }
 void etr_vkn_visbuf_note(int what, uint32_t n) { if (what >= 0 && what < ETR_VB_N) atomic_fetch_add_explicit(&g_n[what], n, RLX); }
 uint64_t etr_vkn_visbuf_stat(int what) { return what >= 0 && what < ETR_VB_N ? atomic_load_explicit(&g_n[what], RLX) : 0; }
 
+// [5.20 V1 2.12] the id image of a size (NULL = none made)
+vkn_img *etr_vkn_visbuf_img(uint32_t w, uint32_t h) {
+    const int n = atomic_load_explicit(&g_nimg, memory_order_acquire);
+    for (int i = 0; i < n && i < NIMG; i++) if (g_img[i].w == w && g_img[i].h == h) return g_img[i].im;
+    return NULL;
+}
 int etr_vkn_visbuf_is(const vkn_img *im) {
     if (!im) return 0;
     const int n = atomic_load_explicit(&g_nimg, memory_order_acquire);
@@ -102,7 +109,7 @@ int etr_vkn_visbuf_targets(int ctx, uint32_t *n, vkn_rp_att *color, const vkn_rp
 static void amax(_Atomic uint64_t *a, uint64_t v) { uint64_t o = atomic_load_explicit(a, RLX); while (v > o && !atomic_compare_exchange_weak_explicit(a, &o, v, RLX, RLX)) {} }
 int etr_vkn_visbuf_wants_id(int count, int indirect) {
     const int m = g_mode;
-    const int id = m == 3 || (m == 4 && (indirect || (count > 0 && (uint32_t)count >= g_minidx)));
+    const int id = (m == 3 || (m == 4 && (indirect || (count > 0 && (uint32_t)count >= g_minidx)))) && (indirect || (uint32_t)count / 3 <= (1u << 17));   // [5.20 V1] 17 bits of the triangle
     if (!id) { etr_vkn_visbuf_note(ETR_VB_N_SMALL, 1); return 0; }
     // the real limits: id draws in this frame (the frame changes at a present), triangles in one id draw (a direct draw: count / 3)
     const uint64_t f = etr_vkn_frame_presents ? etr_vkn_frame_presents() : 0;

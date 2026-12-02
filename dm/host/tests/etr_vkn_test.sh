@@ -60,6 +60,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_smerge.c"   # [5.4а 30.11] the static-geome
 COMMON="$COMMON dm/host/hle_etr_vkn_tpp.c"   # [5.9 2.12] triangles a pixel + DM_VK_NATIVE_LODBIAS (hle_etr_vkn.c installs it; reads the LOD job block)
 COMMON="$COMMON dm/host/hle_etr_vkn_vslite.c"   # [5.4b 30.11] DM_VK_NATIVE_VSLITE: light vertex modules (the program build / the draws call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_fsprog.c dm/host/hle_etr_vkn_visbuf.c"   # [5.20 V0 1.12] DM_VK_NATIVE_FSPROG / DM_VK_NATIVE_VISBUF (the state / the draws / the frame call them)
+COMMON="$COMMON dm/host/hle_etr_vkn_vbr.c dm/host/hle_etr_vkn_vbr_spv.c dm/host/hle_etr_vkn_vbr_ad.c"   # [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1 / 2 (the draws / the vis / parrec call it, weak)
 rc=0
 for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_smerge_test etr_vkn_tpp_test etr_vkn_ib1_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
