@@ -12,12 +12,49 @@
 // 运行模式是运行时状态（前端可改：iOS 过热降级切掌机）：唯一来源在此，启动时从 DM_OPMODE 取一次，之后不再读环境变量
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
+// [hh 3.12] Where the start mode comes from (the owner's complaint 3.12: "a Handheld pick is not kept, the game starts Docked again"): the
+// gear's pick reached the environment (GearPages.opmode env: DM_OPMODE=0) BEFORE the library loaded, and then jni_android.c load_env_file
+// set every line of dm/env with overwrite - the test runs leave dm/env on the phone with "DM_OPMODE=1" (every work/ab/*.env has it), so the
+// pick was overwritten at every start. Now the front end also hands the pick as DM_OPMODE_PICK (0 / 1, set only once the player picked);
+// the order: DM_OPMODE_FORCE (a run that must pin the mode, from dm/env) > DM_OPMODE_PICK (the player's pick) > DM_OPMODE (dm/env, the
+// launch environment, the old front end) > 1 (docked, the owner's quality). One line "[opmode] start: ..." names the source.
 static _Atomic int g_opmode = -1;
+static _Atomic int g_opmode_boot = -1;   // the mode at the start: the connected npad keeps it (dm_opmode_pad)
+static const char *opmode_source(int *v) {
+    const char *f = getenv("DM_OPMODE_FORCE"), *p = getenv("DM_OPMODE_PICK"), *e = getenv("DM_OPMODE");
+    if (f && *f) { *v = atoi(f) != 0; return "DM_OPMODE_FORCE"; }
+    if (p && *p) { *v = atoi(p) != 0; return e && *e && (atoi(e) != 0) != *v ? "the player's pick (front_opmode -> DM_OPMODE_PICK; DM_OPMODE of dm/env overruled, DM_OPMODE_FORCE pins)"
+                                                                             : "the player's pick (front_opmode -> DM_OPMODE_PICK)"; }
+    if (e) { *v = atoi(e); return "DM_OPMODE"; }
+    *v = 1; return "the default (docked)";
+}
 int dm_opmode(void) {
     int m = g_opmode;
-    if (m < 0) { const char *e = getenv("DM_OPMODE"); int v = e ? atoi(e) : 1; int exp = -1; atomic_compare_exchange_strong(&g_opmode, &exp, v); m = g_opmode; }
+    if (m < 0) {
+        int v; const char *src = opmode_source(&v); int exp = -1;
+        if (atomic_compare_exchange_strong(&g_opmode, &exp, v)) { atomic_store(&g_opmode_boot, v); LOG("[opmode] start: %s (%s)", v ? "docked" : "handheld", src); }
+        m = g_opmode;
+    }
     return m;
 }
+// [hh 3.12] The live switch as the Switch does it (DM_OPMODE_LIVE, default 1; 0 = as before 3.12: the state changed at once on the caller's
+// thread, the npad followed the mode). On the Switch the dock state changes in the system; the game learns it from the applet message it
+// pops between frames (TryPopNotificationMessage, Eternal main+0xe10d30 family) and only then reads GetOperationMode / GetPerformanceMode.
+// A Pro Controller stays connected when the console leaves the dock - only Joy-Cons moved between grip and rails change the npad. Here:
+//   - dm_set_opmode (the front end's UI thread, DM_OE_SCRIPT) only RECORDS the wanted mode; the game main thread applies it at its next
+//     notification fetch (dm_oe_opmode_tick from the frame hook): the mode, then notifications 30 / 31 in the same fetch - so every reader
+//     of the mode (GetOperationMode, the 3D scale policy of hle_eternal_ui.c, the census) changes between two frames, never inside one;
+//   - the connected npad keeps the start mode's controller (dm_opmode_pad): switching docked <-> handheld no longer disconnects player
+//     1's full-key controller and connects a handheld one mid-game (the "reconnect controller" path the Switch shows only when a
+//     controller really goes; dm_padmode.c records that a style change brings that prompt). The next start takes the new mode's npad.
+static int opmode_live(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_OPMODE_LIVE"); v = !(e && *e == '0'); }
+    return v;
+}
+static _Atomic int g_opmode_want = -1;
+int dm_opmode_want(void) { int w = atomic_load(&g_opmode_want); return w >= 0 ? w : dm_opmode(); }   // the front end's view: a pending pick counts
+int dm_opmode_pad(void) { int m = dm_opmode(); if (!opmode_live()) return m; int b = atomic_load(&g_opmode_boot); return b >= 0 ? b : m; }
 // ---------- 系统通知队列（AppletMessage）：前端状态变化 → 游戏每帧 TryPopNotificationMessage 取 ----------
 // 消息号（游戏 main 0xe10d30 实际处理的）：15 焦点变化、30 运行模式变化、31 性能模式变化
 // ---------- System notification queue (AppletMessage): front end state changes → fetched by the game every frame with TryPopNotificationMessage ----------
@@ -63,15 +100,38 @@ static _Atomic int g_ui_opmode = -1;
 static _Atomic int g_ui_armed; static _Atomic uint32_t g_ui_reads;   // 推过通知后游戏第一次来读运行模式记一次：切换事务拿它回读「游戏收到了」 | Counts once when the game first comes to read the operation mode after a notification has been pushed: the switch transaction uses it to read back "the game received it"
 uint32_t dm_oe_ui_opmode_reads(void) { return atomic_load(&g_ui_reads); }
 void dm_oe_ui_opmode(int m) { g_ui_opmode = m < 0 ? -1 : m; atomic_store(&g_ui_armed, 1); if (g_ntf_opmode) mq_push(MSG_OPMODE); }
+static void opmode_apply(int m);
 void dm_set_opmode(int m) {   // 前端调（过热降级等）：改状态并按游戏打开的开关推送 30 / 31 | called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
+#ifdef DM_GAME_ETERNAL
+    if (opmode_live()) {   // [hh 3.12] recorded; the game main thread applies it between frames (dm_oe_opmode_tick)
+        const int was = atomic_exchange(&g_opmode_want, m);
+        if (was != m) LOG("[opmode] front end asks %s (now %s): applied at the game's next frame boundary", m ? "docked" : "handheld", dm_opmode() ? "docked" : "handheld");
+        return;
+    }
+#endif
+    opmode_apply(m);
+}
+// [hh 3.12] The game main thread, once a frame between frames (hle_eternal_ui.c dm_eternal_frame_hook, at the notification fetch): a pending
+// front-end switch takes effect now. Returns 1 when the mode changed.
+static _Atomic uint32_t g_opmode_switches;
+uint32_t dm_oe_opmode_switches(void) { return atomic_load(&g_opmode_switches); }
+int dm_oe_opmode_tick(void) {
+    const int w = atomic_exchange(&g_opmode_want, -1);
+    if (w < 0 || w == dm_opmode()) return 0;
+    opmode_apply(w);
+    return 1;
+}
+static void opmode_apply(int m) {
     int old = dm_opmode(); if (old == m) return;
-    g_opmode = m;
+    g_opmode = m; atomic_fetch_add(&g_opmode_switches, 1);
     LOG("oe 运行模式 %d → %d", old, m);
     // As the Switch going into / out of its dock: operation mode and performance mode change together (GetPerformanceMode follows
-    // dm_opmode), the npad style follows (hle_hid.c connected_id: full key docked, handheld undocked) and the game is told by
+    // dm_opmode), the npad style follows at DM_OPMODE_LIVE=0 only (hle_hid.c connected_id -> dm_opmode_pad: [hh 3.12] by default the
+    // start mode's controller stays) and the game is told by
     // notification 30 (operation mode) and 31 (performance mode) when it enabled them; Eternal enables both (main+0xf62380) and re-reads
     // GetOperationMode (30) / GetPerformanceMode + GetPerformanceConfiguration (31, main+0xf62280: DRS limits, LOD scale, frame budget).
-    LOG("[opmode] %s: notifications %s%s", m ? "docked (console, boost)" : "handheld (normal)", g_ntf_opmode ? "30 " : "", g_ntf_perfmode ? "31" : "(31 not enabled by the game)");
+    LOG("[opmode] %s: notifications %s%s (switch #%u, npad %s)", m ? "docked (console, boost)" : "handheld (normal)", g_ntf_opmode ? "30 " : "", g_ntf_perfmode ? "31" : "(31 not enabled by the game)",
+        atomic_load(&g_opmode_switches), dm_opmode_pad() ? "full key (No1)" : "handheld");
     if (g_ntf_opmode) mq_push(MSG_OPMODE);
     if (g_ntf_perfmode) mq_push(MSG_PERFMODE);
 }
@@ -116,16 +176,26 @@ HLE_FORCE("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", "设
 // 时刻从游戏第一次取通知算起；「@ingame+N」= 读取画面第 K 次撤下（K = 前面 @ingame 项数 + 1，首个即进局）后 N 秒（按事件，不受负载影响）。与前端调用并存。
 // Scripted state changes (verify lifecycle / overheat downgrade without a window): DM_OE_SCRIPT="focus=3@10,focus=1@20,opmode=0@30" (second N)
 // Time counts from the game's first notification fetch; "@ingame+N" = N seconds after the loading screen is taken down for the K-th time (K = number of preceding @ingame items + 1, the first one is run entry) (event-based, not affected by load). Coexists with front end calls.
+// [hh 3.12] "@+N" = N seconds after the previous item: DM_OE_SCRIPT="opmode=0@ingame+15,opmode=1@+8,opmode=0@+8,..." switches in a level, round trips.
 #include <unistd.h>
 static _Atomic int g_ls_unloads;   // 读取画面撤下次数（diag.c 的 UIMSG 处理调 dm_note_loadscreen_unload） | number of times the loading screen was taken down (the UIMSG handler in diag.c calls dm_note_loadscreen_unload)
 void dm_note_loadscreen_unload(void) { atomic_fetch_add(&g_ls_unloads, 1); }
+#ifdef DM_GAME_ETERNAL
+// [hh 3.12] Eternal has no D2R loading-screen message (diag.c is not its): "@ingame" counts its level loads (hle_eternal_ui.c anchors, kind 1)
+long long dm_anchor_get(int kind, int n) __attribute__((weak));
+static int ls_unloads(void) { const int u = atomic_load(&g_ls_unloads); const long long a = dm_anchor_get ? dm_anchor_get(1, 0) : -1; return a > u ? (int)a : u; }
+#else
+static int ls_unloads(void) { return atomic_load(&g_ls_unloads); }
+#endif
 static void *oe_script(void *arg) {
     char *buf = arg; uint64_t t0 = now_ns();
     for (char *save, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         char key[16]; int v; double at;
         if (sscanf(tok, "%15[a-z]=%d@ingame+%lf", key, &v, &at) == 3) {
             static int need;
-            need++; while (atomic_load(&g_ls_unloads) < need) usleep(20000);
+            need++; while (ls_unloads() < need) usleep(20000);
+            usleep((useconds_t)(at * 1e6));
+        } else if (sscanf(tok, "%15[a-z]=%d@+%lf", key, &v, &at) == 3) {   // [hh 3.12] "@+N": N seconds after the previous item (round trips after one @ingame)
             usleep((useconds_t)(at * 1e6));
         } else {
             if (sscanf(tok, "%15[a-z]=%d@%lf", key, &v, &at) != 3) die("DM_OE_SCRIPT 项「%s」格式应为 键=值@秒 或 键=值@ingame+秒", tok);

@@ -844,17 +844,42 @@ static void test_ring_waiter(void) {   // review 02's addendum: 64 in flight + a
     CHECK_EQ(mk_errors, e0);
     CHECK_EQ(vkn_mtf_test_set_subs(64), 0);
 }
+// [7.4 3.12] route B's safe-mode ladder (host/hle_etr_safe.c in the app; weak in vkn_mtf.c): every count, the note after a loss, the test switch
+static _Atomic int g_safe_records, g_safe_notes, g_safe_fake; static char g_safe_why[200];
+int xbg_safe_mode_record(const char *why);
+int xbg_safe_mode_record(const char *why) { snprintf(g_safe_why, sizeof g_safe_why, "%s", why ? why : ""); return ++g_safe_records; }
+void vkn_safe_note_lost(const char *where);
+void vkn_safe_note_lost(const char *where) { (void)where; g_safe_notes++; }
+int vkn_safe_fake_submit(void);
+int vkn_safe_fake_submit(void) { return atomic_exchange(&g_safe_fake, 0); }
+static void test_fake_hang(void) {   // DM_GFX_FAKE_GPU_CRASH=<s>:hang: the submit goes through, one count of a fence that never signalled
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int e0 = mk_errors, r0 = g_safe_records;
+    atomic_store(&g_safe_fake, 2);
+    rb(8, 0); const uint64_t a = rq(8, 0); vkn_mtf_flush();
+    CHECK_EQ(g_safe_records - r0, 1); CHECK(strstr(g_safe_why, "hang") != NULL);
+    mk_gpu_finish_all(); CHECK(vkn_mtf_wait(a, UINT64_MAX));
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.submit_fail - s0.submit_fail, 0);
+    CHECK_EQ(mk_errors, e0);
+}
 static void test_lost(void) {   // the last test: the latch stays
     vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
-    const int e0 = mk_errors;
+    const int e0 = mk_errors, r0 = g_safe_records, n0 = g_safe_notes;
     rb(9, 0); const uint64_t a = rq(9, 0); vkn_mtf_flush();
     mk_set(&mk_fence_lost, 1);
     CHECK(vkn_mtf_wait(a, UINT64_MAX));      // VK_ERROR_DEVICE_LOST: counted finished
     mk_set(&mk_fence_lost, 0);
     vkn_mtf_stats_get(&s1); CHECK(s1.fence_lost - s0.fence_lost >= 1);
+    CHECK(g_safe_records - r0 >= 1); CHECK(strstr(g_safe_why, "VK_ERROR_DEVICE_LOST") != NULL);   // [7.4] a loss seen by a fence wait counts
+    CHECK_EQ(g_safe_notes - n0, 1);          // [7.4] one note for the app
     CHECK(!vkn_mtf_lost());                  // (lost_stop off: submits go on)
     rb(10, 0); const uint64_t b = rq(10, 0); vkn_mtf_flush();
     CHECK(vkn_mtf_done(b));                  // after the loss a submit counts as finished at once
+    mk_gpu_finish_all();                     // (the mock's fences of the confirmed submits: a lost device reuses their slots at once)
+    atomic_store(&g_safe_fake, 1);           // [7.4] DM_GFX_FAKE_GPU_CRASH=<s>:lost: the submit fails as a lost device (no vkQueueSubmit)
+    rb(11, 0); const uint64_t c = rq(11, 0); vkn_mtf_flush();
+    vkn_mtf_stats_get(&s0); CHECK(s0.submit_fail - s1.submit_fail >= 1); CHECK(vkn_mtf_done(c));
+    CHECK_EQ(g_safe_notes - n0, 1);          // (the latch was set already: no second note)
     mk_gpu_finish_all();
     CHECK_EQ(mk_errors, e0);
 }
@@ -1044,6 +1069,7 @@ int main(void) {
     test_ring_waiter(); printf("ringwait: done\n");
     test_present_cycle(); printf("cycle: done\n");
     test_present_minimise(); printf("minimise: done\n");   // [Р13]
+    test_fake_hang(); printf("fake hang: done\n");   // [7.4]
     test_lost(); printf("lost: done\n");   // (the last: the device-lost latch stays)
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     vkn_mtf_fini();

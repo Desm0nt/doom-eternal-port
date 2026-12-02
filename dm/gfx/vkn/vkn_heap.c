@@ -541,15 +541,21 @@ int vkn_heap_put_view_layout(vkn_heap *h, uint32_t idx, VkImageView v, VkImageLa
 int vkn_heap_put_sampler(vkn_heap *h, uint32_t idx, VkSampler s) { return h && h->kind == VKN_HEAP_SAMP ? heap_put(h, idx, VK_NULL_HANDLE, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) : -1; }
 
 // ---------------------------------------------------------------- shader modules
+// [ETERNAL 7.1/7.2 3.12] the port's last word on a module's SPIR-V before the driver (dm/host/hle_etr_vkn_gext.c: no ImageGatherExtended
+// where the device lacks shaderImageGatherExtended); absent (DOS2, host tests) = the words as they are. n > 0 = *out (malloc'ed) to use.
+size_t vkn_module_rewrite(const uint32_t *w, size_t n, uint32_t **out) __attribute__((weak));
 VkShaderModule vkn_module_create(const uint32_t *words, size_t n) {
     if (!g_init || !words || n < 5 || words[0] != 0x07230203u) { atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
+    uint32_t *rw = NULL;   // [7.1/7.2 3.12]
+    if (vkn_module_rewrite) { const size_t k = vkn_module_rewrite(words, n, &rw); if (k && rw) { words = rw; n = k; } else { free(rw); rw = NULL; } }
     VkShaderModuleCreateInfo ci; memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO; ci.codeSize = n * 4; ci.pCode = words;
     VkShaderModule m = VK_NULL_HANDLE;
     const int lk = vkn_drvw_lock(); const VkResult r = vkCreateShaderModule(dev(), &ci, NULL, &m); vkn_drvw_unlock(lk);   // [4.3 27.11]
-    if (r != VK_SUCCESS) { atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
+    if (r != VK_SUCCESS) { free(rw); atomic_fetch_add(&a_mod_ref, 1); return VK_NULL_HANDLE; }
     vkn_drvw_note(m, words, n);   // [4.3 27.11]
     if (vkn_smod_made) vkn_smod_made(m, words, n);   // [1.3 27.11]
+    free(rw);
     atomic_fetch_add(&a_mod_live, 1); atomic_fetch_add(&a_mod_made, 1); atomic_fetch_add(&a_mod_bytes, n * 4);
     return m;
 }

@@ -3,7 +3,7 @@
 // under test): one render frame = the adaptive tick (allowHzChange 1) or the held hz with the residual's do-while (allowHzChange 0).
 //   range     the command-line range: DM_VK_NATIVE=0 / 2 / paced / DM_VK_NATIVE_REALTIME=0 -> the old 15..60 (clamp 240, byte for byte);
 //             =1 uncapped (the default) -> 15..1000; env overrides clamped
-//   speed     MaxHz 1000: game time = real time within 0.5 % at 30 / 60 / 75 / 90 / 120 / 144 / 240 frames a second (with jitter);
+//   speed     MaxHz 1000: game time = real time within 0.5 % at 30 / 40 / 45 / 60 / 75 / 90 / 120 / 144 / 240 frames a second (with jitter);
 //             MaxHz 60 (the old range) at 75 / 120 frames a second -> 1.25x / 2x: the cause of fast28's speed-up
 //   estimate  the census's estimate (etr_vkn_tick_est_step on the game's statics) equals the model's game time within 0.5 %
 //   held      allowHzChange 0: the held hz at its own frame rate is real time; held 60 at 120 frames a second is 2x, and the estimate says so
@@ -74,7 +74,7 @@ static void run_range(void) {
     printf("range: =0 15..60, =1 uncapped 15..%d, paced / REALTIME=0 15..60\n", ETR_VKN_TICK_MAXHZ_UNCAPPED);
 }
 static void run_speed(void) {
-    static const double fps[] = {30, 60, 75, 90, 120, 144, 240};
+    static const double fps[] = {30, 40, 45, 60, 75, 90, 120, 144, 240};   // [fps-limit 3.12] + 40 / 45: the gear's limits (and 45's even fallback) keep real time
     for (unsigned i = 0; i < sizeof fps / sizeof *fps; i++) {
         game_t g = {0}; uint64_t t = 1000000;
         const double f = 1e6 / fps[i];

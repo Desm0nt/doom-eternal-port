@@ -237,7 +237,10 @@ static void render_cvars_watch(void) {
     memcpy(last, v, sizeof v); last_f = f; last_load = ld;
 }
 void dm_game_cmd_tick(void);   // [replay 28.11] below: console commands from env / the ctl file (the game main thread)
-void dm_eternal_frame_hook(void) { res_sync(); drs_target(); dm_game_cmd_tick(); render_cvars_watch(); }
+// [hh 3.12] a pending docked / handheld pick takes effect first (hle_oe.c dm_oe_opmode_tick: the mode + notifications 30 / 31, popped by
+// this same fetch), then res_sync writes the new mode's 3D scale - all between two frames of the game main thread
+int dm_oe_opmode_tick(void);
+void dm_eternal_frame_hook(void) { dm_oe_opmode_tick(); res_sync(); drs_target(); dm_game_cmd_tick(); render_cvars_watch(); }
 // ---- [map 27.11] The automap screen (dossier "Map") is open: touch look then turns the map, not the view (DOOM 2016's issue #40 fix, BUGS_AND_FIXES
 // 2.51, with the game's own flag instead of 2016's "no gameplay frame" guess). RE (update main, work/maptouch-re): idAutomap (0x4ba0 bytes, type
 // info main+0x626ed30) is a member of idGameLocal at +0x1a6f70; the game's pointer to idGameLocal is main+0x693d2c8. idAutomap::Open main+0x1468f18

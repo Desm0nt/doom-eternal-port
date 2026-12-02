@@ -99,6 +99,17 @@ static void test_pure(void) {
     CHECK(vkn_policy_model_hides(VKN_CLS_POWERVR) & VKN_MODEL_NOTS); CHECK(vkn_policy_model_hides(VKN_CLS_POWERVR) & VKN_MODEL_NOANISO);
     CHECK_EQ(vkn_policy_model_hides(VKN_CLS_XCLIPSE), VKN_MODEL_NOBC);
     CHECK_EQ(vkn_policy_model_subgroup(VKN_CLS_MALI), 16); CHECK_EQ(vkn_policy_model_subgroup(VKN_CLS_TURNIP), 0);
+    // [7.1/7.2 3.12] the gather-extended row (exact, 1 everywhere) and the a6xx model (the owner's Adreno 618: gpuinfo 52624 / 53705)
+    for (int c = 0; c < VKN_CLS_N; c++) CHECK_EQ(vkn_policy_rb_def(VKN_RB_GATHEREXT, c), 1);
+    CHECK(!strcmp(vkn_policy_rb_row(VKN_RB_GATHEREXT)->name, "DM_VK_NATIVE_GATHEREXT"));
+    CHECK_EQ(vkn_policy_sim_a6xx("a6xx"), 1); CHECK_EQ(vkn_policy_sim_a6xx("stock,a618"), 1); CHECK_EQ(vkn_policy_sim_a6xx("adreno6xx"), 1);
+    CHECK_EQ(vkn_policy_sim_a6xx("mali"), 0); CHECK_EQ(vkn_policy_sim_a6xx("a6"), 0); CHECK_EQ(vkn_policy_sim_a6xx(NULL), 0);
+    CHECK_EQ(vkn_policy_sim_class("a6xx"), -1); CHECK_EQ(vkn_policy_sim_class("stock,a6xx"), VKN_CLS_QCOM);   // (a6xx alone: the device's class)
+    { const vkn_a6xx_limits t = vkn_policy_a6xx_limits(VKN_CLS_TURNIP), q = vkn_policy_a6xx_limits(VKN_CLS_QCOM);
+      CHECK_EQ(t.sets, 4); CHECK_EQ(t.dyn_ubo, 16); CHECK_EQ(t.dyn_ssbo, 8); CHECK_EQ(t.push, 256); CHECK_EQ(t.shared, 32768);
+      CHECK_EQ(q.sets, 4); CHECK_EQ(q.dyn_ubo, 32); CHECK_EQ(q.dyn_ssbo, 16); CHECK_EQ(q.push, 128); CHECK_EQ(q.shared, 32768); }
+    CHECK_EQ(vkn_policy_a6xx_hides(VKN_CLS_QCOM), VKN_MODEL_NOCOND | VKN_MODEL_NOBC); CHECK_EQ(vkn_policy_a6xx_hides(VKN_CLS_TURNIP), 0);
+    CHECK_EQ(VKN_RB_SETS_MAX, 4);
 }
 
 // ================================================================ the runtime on the mock device (one child per case)
@@ -159,6 +170,26 @@ static void c_sim_stock(void) {
     const etr_vkn_pol *p = etr_vkn_pol_info();
     CHECK_EQ(p->cls, VKN_CLS_QCOM); CHECK_EQ(p->driver, 8); CHECK_EQ(p->hides, 0); CHECK_EQ(etr_vkn_pol_subgroup(), 64);
     CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS), 0); CHECK_EQ(etr_vkn_pol_def(VKN_RB_VIS_CPUQ), 0);
+    etr_vkn_pol_census();
+}
+static void c_sim_a6xx(void) {   // [7.1 3.12] Turnip with the A618's limits: the class stays (turnip), limits only lowered
+    mk_dyn_limit = 32;
+    const vkn_dev *d = dev(VK_API_VERSION_1_3, 18, "a6xx");
+    const etr_vkn_pol *p = etr_vkn_pol_info();
+    CHECK_EQ(p->cls, VKN_CLS_TURNIP); CHECK_EQ(p->sim_cls, -1); CHECK_EQ(p->hides, VKN_MODEL_A6XX);
+    const VkPhysicalDeviceLimits *L = &d->props.limits;
+    CHECK(L->maxBoundDescriptorSets <= 4); CHECK_EQ(L->maxDescriptorSetUniformBuffersDynamic, 16); CHECK(L->maxDescriptorSetStorageBuffersDynamic <= 8);
+    CHECK(L->maxPushConstantsSize <= 256); CHECK(L->maxComputeSharedMemorySize <= 32768);
+    CHECK_EQ(etr_vkn_pol_lacks(VKN_MODEL_NOCOND), 0);
+    etr_vkn_pol_census();
+}
+static void c_sim_stock_a6xx(void) {   // [7.1 3.12] stock A618 (512.502): + no conditional rendering, no BC, push 128
+    mk_dyn_limit = 64;
+    const vkn_dev *d = dev(VK_API_VERSION_1_3, 18, "stock,a6xx");
+    const etr_vkn_pol *p = etr_vkn_pol_info();
+    CHECK_EQ(p->cls, VKN_CLS_QCOM); CHECK_EQ(p->hides, VKN_MODEL_A6XX | VKN_MODEL_NOCOND | VKN_MODEL_NOBC);
+    CHECK_EQ(d->props.limits.maxDescriptorSetUniformBuffersDynamic, 32); CHECK(d->props.limits.maxPushConstantsSize <= 128);
+    CHECK_EQ(d->feat.textureCompressionBC, VK_FALSE); CHECK_EQ(etr_vkn_pol_lacks(VKN_MODEL_NOCOND), 1); CHECK_EQ(etr_vkn_pol_lacks(VKN_MODEL_NOBC), 1);
     etr_vkn_pol_census();
 }
 static void c_sim_xclipse(void) {
@@ -223,7 +254,7 @@ int main(void) {
     test_pure();
     int bad = 0;
     bad += run_child(c_turnip, "turnip"); bad += run_child(c_sim_mali, "model mali"); bad += run_child(c_sim_powervr, "model powervr");
-    bad += run_child(c_sim_stock, "model stock"); bad += run_child(c_sim_ubdyn8, "model mali,ubdyn8"); bad += run_child(c_sim_mali16, "model mali, 16 dynamic"); bad += run_child(c_sim_xclipse, "model xclipse"); bad += run_child(c_ldplayer, "emulator driver");
+    bad += run_child(c_sim_stock, "model stock"); bad += run_child(c_sim_ubdyn8, "model mali,ubdyn8"); bad += run_child(c_sim_mali16, "model mali, 16 dynamic"); bad += run_child(c_sim_xclipse, "model xclipse"); bad += run_child(c_ldplayer, "emulator driver"); bad += run_child(c_sim_a6xx, "model a6xx"); bad += run_child(c_sim_stock_a6xx, "model stock,a6xx");
     bad += run_child(c_api11, "Vulkan 1.1 driver"); bad += run_child(c_mode2, "mode 2"); bad += run_child(c_mode0, "mode 0");
     bad += run_child(c_early, "reader before the device"); bad += run_child(c_threads, "threads");
     printf("etr_vkn_policy_test: pure %d checks, %d failed; children failed %d -> %s\n", g_checks, g_fails, bad, g_fails || bad ? "FAILED" : "ok");

@@ -2033,9 +2033,12 @@ void nvn_present_config(int hz, int display_mode) { g_hz = hz; g_display_mode = 
 // is not a cap: 60 here): the ADPF target's period and the window's vote (perf_android.c, port-common/modules/pace-vote). [ETERNAL] own
 // version (the module's reads DM_PRESENT_MAX_HZ, which Eternal does not have): DM_PRESENT_HZ pinned = that rate (0 = uncapped), eco 30, else 60;
 // DM_VK_NATIVE=1 unpaced (DM_VK_NATIVE_PACE=0, the default; owner 26.11: no frame cap) = 0, so =1 keeps the marker vote and a 16.67 ms target.
+// [fps-limit 3.12] ... unless the player set the gear's limit (host/hle_etr_vkn_pace.c etr_vkn_pace_limit_hz): then that limit (the ADPF target is
+// its period; the vote 60 Hz for 30, the 90 Hz mode for 45 / 90 in perf_android.c).
 int etr_vkn_pace_level(void) __attribute__((weak));
+int etr_vkn_pace_limit_hz(void) __attribute__((weak));
 double dm_pace_cap_hz(void) {
-    if (etr_vkn_mode() == 1 && !(etr_vkn_pace_level && etr_vkn_pace_level())) return 0;
+    if (etr_vkn_mode() == 1 && !(etr_vkn_pace_level && etr_vkn_pace_level())) return etr_vkn_pace_limit_hz ? etr_vkn_pace_limit_hz() : 0;
     if (g_hz >= 0 && !g_hz_auto) return g_hz;
 #ifdef __ANDROID__
     if (mtl_fps_target() == 30) return 30;

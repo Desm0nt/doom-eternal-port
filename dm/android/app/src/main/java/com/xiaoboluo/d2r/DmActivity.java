@@ -56,6 +56,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static final String DATA_DIR = ETERNAL ? "DOOM Eternal Mobile" : "DOOM Mobile";   // [DOOM] Download/<DATA_DIR>/{romfs,dm,drivers}
     private DoomPadView doomPad;
     static native int nativeStart(String filesDir, String extDir, String romfsSrc, String lang);
+    // [ETERNAL 7.4 3.12] route B's GPU safe-mode ladder (host/hle_etr_safe.c through jni_android.c; frontend-common SafeMode / DmGuard / GearPages.safeMode):
+    // this start's decision and the next in-process note. Not in the other games' libraries (the overrides below catch that).
+    static native String nativeSafeModeStatus();
+    static native String nativeSafeModeEvent();
     static native void nativeSurface(Object surface, int w, int h);
     static native void nativeRefresh(float hz);
     static native void nativeFrameStats(float[] out);   // [DOOM] {fps, mean ms, max ms, GPU ms} over the last 0.5 s; [fps 29.11] + {CPU ms, CPU kind} when the array holds 6 (FpsOverlay.N)
@@ -114,6 +118,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         }
         current = new WeakReference<>(this);
         drivers = new VkDrivers(this);   // [front] the shared gear's driver choice, crash guard and driver manager (GearHost.drivers)
+        if (ETERNAL) { safe = new SafeMode(this); safe.atStart(getIntent()); }   // [ETERNAL 7.4] a graphics failure of an earlier run (its notice comes after nativeStart)
         displays = getSystemService(DisplayManager.class);
         if (displays != null) displays.registerDisplayListener(this, null);
         inputs = getSystemService(InputManager.class);
@@ -321,10 +326,19 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     @Override public FrontMenu front() { return front; }
     @Override public boolean libraryLoaded() { return libraryLoaded; }
     @Override public boolean started() { return started; }
+    // [ETERNAL 7.4 3.12] the safe-mode ladder for the shared front end (GearHost.safeMode / safeModeStatus / safeModeEvent)
+    private SafeMode safe;
+    @Override public SafeMode safeMode() { return safe; }
+    @Override public String safeModeStatus() { if (!libraryLoaded) return null; try { return nativeSafeModeStatus(); } catch (UnsatisfiedLinkError e) { return null; } }
+    @Override public String safeModeEvent() { if (!libraryLoaded) return null; try { return nativeSafeModeEvent(); } catch (UnsatisfiedLinkError e) { return null; } }
     @Override public void crumb(String line) { android.util.Log.i("dm", "[java] " + line); }   // Eternal has no nativeLog: logcat
     @Override public VkDrivers drivers() { return drivers; }
     @Override public java.util.List<GearSettings.Section> gearSections(GearSettings g) { return EternalGear.sections(this, g); }
     @Override public float[] frameStats() { try { nativeFrameStats(gearStats); } catch (Throwable t) { gearStats[0] = 0; } return gearStats; }
+    // [fps-limit 3.12] the gear's frame rate limit applies live (GearPages.fpsLimit after Save): route B's pacer through PaceVote's native
+    // (perf_android.c nativeSetCap -> host/hle_etr_vkn_pace.c nvn_present_cap_set); the window's display mode follows the vote (PaceVote)
+    @Override public boolean fpsLimitLive() { return true; }
+    @Override public void setFpsLimit(int hz) { if (libraryLoaded) PaceVote.setCap(hz); }
     // [ETERNAL drv] our patched Turnip (bundled turnip27-occ3) stays the default (owner rule); without its package the shared rule per GPU
     @Override public String defaultDriver(VkDrivers d) { return EternalGear.defaultDriver(d); }
     // no automatic background downloads from DOOM 2016's drivers/manifest.json (Eternal never had them; the APK bundles occ3); the manager's
@@ -416,7 +430,8 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
                 try { return nativeAnchor(k, n); } catch (UnsatisfiedLinkError e) { return -1; } }
             return -1; });
         PaceVote.install(this, resumed);        // [pace-vote] the window's display mode follows the frame cap (eco 30 -> 60 Hz; uncapped DM_VK_NATIVE=1 / 60: no request)
-        if (DOOM) drivers.gameStarted(view);   // [front] VkDrivers: the notice from this launch's driver check (a dialog), then the crash guard watch
+        if (DOOM) drivers.gameStarted(view, () -> { if (safe != null) safe.firstFrames(); });   // [front] VkDrivers: the notice from this launch's driver check (a dialog), then the crash guard watch; [ETERNAL 7.4] the run reached its first frames (DmGuard may relaunch after a later crash)
+        if (safe != null) safe.gameStarted(view);   // [ETERNAL 7.4] the native decision, the notice after a graphics failure, the crash guard, live notes
         if (touchOverlay != null) touchOverlay.setInputEnabled(true);
         nativeFocus(3);
     }
@@ -619,7 +634,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     @Override public void onDisplayAdded(int id) { updateRefresh(); }
     @Override public void onDisplayRemoved(int id) { updateRefresh(); }
     @Override public void onDisplayChanged(int id) { updateRefresh(); }
-    @Override protected void onResume() { super.onResume(); resumed = true; immersiveBars(); startHost(); updateRefresh(); if (started) { nativeFocus(3); if (touchOverlay != null && bootFailure == 0) touchOverlay.setInputEnabled(true); } }
+    @Override protected void onResume() { super.onResume(); resumed = true; immersiveBars(); startHost(); updateRefresh(); if (safe != null) safe.onResume(); if (started) { nativeFocus(3); if (touchOverlay != null && bootFailure == 0) touchOverlay.setInputEnabled(true); } }
     @Override protected void onPause() { resumed = false; if (inputDialog != null) inputDialog.dismiss(); releaseTouches(); if (touchOverlay != null) touchOverlay.setInputEnabled(false); if (started) nativeFocus(0); super.onPause(); }
     @Override protected void onStart() { super.onStart(); if (started) nativeFocus(2); }
     @Override protected void onStop() { if (started) nativeFocus(1); com.xiaoboluo.d2r.widget.HeroWidgetProvider.requestUpdate(this); super.onStop(); }

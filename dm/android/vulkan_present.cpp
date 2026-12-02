@@ -43,6 +43,7 @@ extern "C" void dm_pin_translator_start(void);   // [ETERNAL][cpu-pin] below: re
 static std::atomic<uint64_t> dm_present_late{0};
 extern "C" uint64_t dm_present_late_count(void){return dm_present_late.load(std::memory_order_relaxed);}
 extern "C" double xbg_recent_gpu_ms(void) __attribute__((weak));   // [ETERNAL nx2a] xbg_game.cpp: GPU ms a frame (the pacer's earliest-vsync estimate)
+extern "C" double dm_vk_native_gpu_ms(void) __attribute__((weak));   // [ETERNAL fps-limit 3.12] route B's last frame on the GPU (host/hle_etr_vkn_prof.c; < 0 = none)
 namespace {
 std::mutex window_mutex;std::condition_variable window_cv;
 // Vulkan状态仅宿主线程使用；UI锁只保护窗口快照，不跨GPU等待。
@@ -83,14 +84,20 @@ VkResult fence_wait(VkFence f,uint64_t timeout){   // present()'s own fence, the
 namespace rbp{constexpr unsigned R=1024;struct ent{uint64_t n,id;double cpu,disp;};ent ring[R];struct idm{uint64_t id,n;};idm ids[R];uint64_t count=0,disp_n=0;bool on=false;
 void record(uint64_t id){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);const uint64_t n=++count;ent &e=ring[n%R];e.n=n;e.id=id;e.cpu=double(t.tv_sec)+t.tv_nsec*1e-9;e.disp=0;if(id)ids[id%R]={id,n};}
 void note_disp(uint64_t id,uint64_t t){if(!id||!t)return;const idm m=ids[id%R];if(m.id!=id||!m.n)return;ent &e=ring[m.n%R];if(e.n==m.n&&e.id==id&&e.disp==0){e.disp=double(t)/1e9;++disp_n;}}}
-namespace pace{bool on=false;PFN_vkGetRefreshCycleDurationGOOGLE refresh_fn=nullptr;PFN_vkGetPastPresentationTimingGOOGLE past_fn=nullptr;
-uint64_t refresh=0,target=0,anchor=0,n=0,resyncs=0,slips=0,timed=0;uint32_t id=0;
+// [ETERNAL fps-limit 3.12] DM_FRAME_PACING unset = auto: the extension is enabled when listed, but a present carries a desired time only when it is
+// route B's (rbp::on) under the gear's frame rate limit (host/hle_etr_vkn_pace.c sets the period while the limit holds the frames, 0 otherwise),
+// so the default (no limit) and route A present exactly as before. =1: every present with a period (as before), =0: never. A period that is a
+// whole number of refreshes keeps the snapped cadence (no drift of an unsnapped one against the real vsync); only a fractional one advances
+// unsnapped (pace-fractional). Route B's own GPU time joins the earliest-vsync estimate (a frame whose GPU work outlasts the lead is shown late).
+// The refresh is re-read every 30 presents (a display mode switch for the limit: 120 -> 90 Hz) and handed to the pacer (dm_present_refresh_ns).
+namespace pace{bool on=false,forced=false;std::atomic<uint64_t> refresh_pub{0};PFN_vkGetRefreshCycleDurationGOOGLE refresh_fn=nullptr;PFN_vkGetPastPresentationTimingGOOGLE past_fn=nullptr;
+uint64_t refresh=0,target=0,ideal=0,anchor=0,n=0,resyncs=0,slips=0,timed=0;uint32_t id=0;
 uint64_t mono(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);}
-void reset(){refresh=target=anchor=0;}
+void reset(){refresh=target=ideal=anchor=0;}
 uint64_t snap(uint64_t t){const uint64_t r=refresh,a=anchor;if(t<=a)return a-(a-t)/r*r;return a+(t-a+r-1)/r*r;}   // the first vsync at or after t on the grid through the anchor
 uint64_t desired(VkSwapchainKHR sc,double period){   // 0: no time for this present
     if(!on || !sc)return 0;
-    if(!refresh || n%120==0){VkRefreshCycleDurationGOOGLE rc{};const uint64_t was=refresh;if(refresh_fn(device,sc,&rc)==VK_SUCCESS && rc.refreshDuration>1000000)refresh=rc.refreshDuration;
+    if(!refresh || n%30==0){VkRefreshCycleDurationGOOGLE rc{};const uint64_t was=refresh;if(refresh_fn(device,sc,&rc)==VK_SUCCESS && rc.refreshDuration>1000000)refresh=rc.refreshDuration;refresh_pub.store(refresh,std::memory_order_relaxed);
         if(refresh && refresh!=was){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: display refresh %.3f ms",refresh/1e6);target=0;}}
     VkPastPresentationTimingGOOGLE pt[16];uint32_t np=16;
     if(past_fn(device,sc,&np,pt)>=0)for(uint32_t i=0;i<np;i++){if(pt[i].actualPresentTime>anchor)anchor=pt[i].actualPresentTime;rbp::note_disp(pt[i].presentID,pt[i].actualPresentTime);
@@ -98,9 +105,12 @@ uint64_t desired(VkSwapchainKHR sc,double period){   // 0: no time for this pres
     if(++n%600==0)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Frame pacing: %llu presents, %llu timed, %llu resyncs, %llu shown a vsync or more late (cumulative), refresh %.3f ms period %.2f ms",
         (unsigned long long)n,(unsigned long long)timed,(unsigned long long)resyncs,(unsigned long long)slips,refresh/1e6,period*1e3);
     if(!refresh || !anchor || period<=0){target=0;return 0;}
-    const double g=xbg_recent_gpu_ms?xbg_recent_gpu_ms():-1;const uint64_t gpu=uint64_t((g>4?g:4)*1e6)+3000000ull,now=mono();
-    uint64_t t=target?snap(target+uint64_t(period*1e9)-refresh/2):0;
-    if(t<now+gpu+refresh){if(target)++resyncs;t=snap(now+gpu+refresh*3/2);}   // restart half a vsync further out than the earliest: room for the jitter
+    double g=xbg_recent_gpu_ms?xbg_recent_gpu_ms():-1;if(dm_vk_native_gpu_ms){const double gb=dm_vk_native_gpu_ms();if(gb>g && gb<1000)g=gb;}   // [fps-limit 3.12] route B's GPU time
+    const uint64_t gpu=uint64_t((g>4?g:4)*1e6)+3000000ull,now=mono();
+    // [port-common pace-fractional] nx2android c5d5218 (#130, MIT): the cadence advances unsnapped (ideal) and only this frame's vsync is snapped; snapping each target and adding the period to it lost the fraction, so 25 ms on 60 Hz went out as 2 vsyncs every frame (30 fps on screen)
+    const double kv=period*1e9/double(refresh);const bool whole=kv>0.5 && std::fabs(kv-std::floor(kv+0.5))<0.01;   // [fps-limit 3.12] a whole number of refreshes: the snapped cadence
+    uint64_t t=0;if(target){if(whole){t=snap(target+uint64_t(period*1e9)-refresh/2);ideal=t;}else{ideal+=uint64_t(period*1e9);t=snap(ideal-refresh/2);}}
+    if(t<now+gpu+refresh){if(target)++resyncs;t=snap(now+gpu+refresh*3/2);ideal=t;}   // restart half a vsync further out than the earliest: room for the jitter
     target=t;++timed;return t-refresh/2;
 }}
 VkSurfaceKHR surface;VkSwapchainKHR swapchain;VkFormat swap_format;VkExtent2D extent;
@@ -708,10 +718,11 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     dm_aperf_present(active,frame_rate_vote);   // ADPF work report + display rate vote (perf_android.c)
 #endif
     VkPresentTimeGOOGLE ptm{};VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};   // [ETERNAL nx2a] DM_FRAME_PACING: the desired time of this present (0: none)
-    if(pace::on){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
+    const bool timed=pace::on && (pace::forced || (rbp::on && dm_present_period()>0));   // [fps-limit 3.12] auto: route B under the gear's limit only
+    if(timed){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
     {int a=0;const char *w=dm_gpu_floor_report(&a);if(w)pc_note("gpu-floor",a,"%s; PNH-C01",w);}   // [pc]
     XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
-    if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(pace::on?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
+    if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(timed?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
     // 呈现失败时先排空，拆除路径要求队列空闲。
     // Drain a failed present before teardown, which requires an idle queue.
     if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=queue_idle()))return r;}
@@ -744,6 +755,9 @@ extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t w
 // 1 = both CPU times at vkQueuePresentKHR's return, 0 = not (yet) known. count: presents recorded so far; disp: of them with a display time.
 extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(render_mutex);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
     const rbp::ent &x=rbp::ring[n%rbp::R],&y=rbp::ring[(n-1)%rbp::R];if(x.n!=n||y.n!=n-1)return 0;if(x.disp>0&&y.disp>0){*a=x.disp;*b=y.disp;return 2;}*a=x.cpu;*b=y.cpu;return 1;}
+// [ETERNAL fps-limit 3.12] the display's refresh period as the presenter last read it (VK_GOOGLE_display_timing, ns; 0 = not known): the limit's pacer
+// (host/hle_etr_vkn_pace.c) takes its rate from it when it agrees with the window's display
+extern "C" uint64_t dm_present_refresh_ns(void){return pace::refresh_pub.load(std::memory_order_relaxed);}
 extern "C" void dm_vk_presented_counts(uint64_t *count,uint64_t *disp){std::lock_guard<std::mutex> l(render_mutex);*count=rbp::count;*disp=rbp::disp_n;}
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
@@ -841,9 +855,11 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     // [DOOM] format lists keep UBWC compression on images that need a second view format (xbg_game.cpp upgrade_mutable)
     if(format_list){dext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);dm_vk_format_list=1;}
     // [ETERNAL nx2a] DM_FRAME_PACING=1: VK_GOOGLE_display_timing (namespace pace). Off unless asked for: the device as before.
-    {const char *e=getenv("DM_FRAME_PACING");const bool want=e && atoi(e)>0;bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))has=true;
-     if(want && has){dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);pace::on=true;}
-     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=1: VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times":"not available, presents as before");}
+    // [ETERNAL fps-limit 3.12] unset = auto (see namespace pace): enabled when listed, used only by route B's presents under the gear's limit.
+    {const char *e=getenv("DM_FRAME_PACING");const bool want=e && atoi(e)>0,autom=!(e && *e);bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))has=true;
+     if((want || autom) && has){dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);pace::on=true;pace::forced=want;}
+     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=1: VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times":"not available, presents as before");
+     else if(autom)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING unset (auto): VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times only for route B's presents under the gear's frame rate limit (DM_PRESENT_MAX_HZ / live)":"not available: the limit paces without desired present times");}
     // [DOOM] zero-copy guest memory imports AHardwareBuffer pages as buffer memory (xbg_game.cpp zc)
     if(ahb && foreign){dext.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);dext.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);}
     // [ETERNAL zcfix] DM_GFX_ZC_EXPORT=1: zero-copy pool chunks from exported dma-buf memory (xbg_game.cpp zc::xport: memory an image may be bound to,

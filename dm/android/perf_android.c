@@ -24,6 +24,10 @@
 //   - [ETERNAL] DM_VK_NATIVE=1 (route B) is uncapped (owner 26.11: no frame cap, no tier lowering): dm_pace_cap_hz is 0 there, so the vote
 //     stays the marker and the target the shortest present period, at most 16.67 ms (no period at =1: 16.67, as the old rule gave). Nothing
 //     here caps or paces a frame: only the hint's target and the display's rate vote.
+//   - [ETERNAL fps-limit 3.12] the gear's limit on route B (owner 3.12; host/hle_etr_vkn_pace.c paces it): dm_pace_cap_hz = the limit (target =
+//     its period; 30 votes 60 Hz by the rule above), and a limit that is not a whole fraction of the marker (45, 90) votes the lowest display
+//     mode at a whole multiple of it (90 Hz; gfx/nvn/nvn_pace.h nvn_pace_limit_vote_hz), which PaceVote.java then asks the window for. The
+//     live limit (PaceVote.setCap -> nativeSetCap -> nvn_present_cap_set) moves the vote at the next present.
 // Switches (env file): DM_NO_ADPF=1 no hint session; DM_THERMAL_VOTE=0 keep the marker vote whatever the temperature; [pace-vote] DM_ADPF_TARGET=game
 // (old), DM_VOTE_HZ=cap (max), DM_VOTE_HOLD_MS=5000.
 // [ETERNAL][cpu-pin] ADPF A/B variants, all off by default (the return code of every call is logged):
@@ -57,6 +61,7 @@
 #include "../host/dm.h"
 #include "touch_android.h"
 #include "pace_vote.h"
+#include "../gfx/nvn/nvn_pace.h"   // [fps-limit 3.12] nvn_pace_limit_vote_hz
 #include "../host/pc.h"   // [pc] report (pace-vote)
 #include <android/native_window.h>
 #include <dirent.h>
@@ -82,7 +87,8 @@ __attribute__((weak)) double dm_vk_native_gpu_ms(void);   // [ETERNAL 3.14] rout
 // [pace-vote] the frame cap the player / the game chose (Hz, 0 = uncapped; hle_nvn.c) and the screen's refresh (Hz, 0 = unknown; nvn_vk.c)
 __attribute__((weak)) double dm_pace_cap_hz(void);
 __attribute__((weak)) double mtl_display_refresh(void);
-__attribute__((weak)) void nvn_present_cap_set(int hz);   // a live gear limit (Eternal's gear has none: PaceVote.setCap is never called)
+__attribute__((weak)) void nvn_present_cap_set(int hz);   // a live gear limit ([fps-limit 3.12] Eternal: host/hle_etr_vkn_pace.c, route B's limit)
+__attribute__((weak)) int etr_vkn_pace_limit_hz(void);    // [fps-limit 3.12] route B's gear limit in force (0 = none)
 
 // ---------------- ADPF ----------------
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -419,6 +425,7 @@ static float vote_for(float marker, double period, double *cap_out) {
         double cap = dm_pace_cap_hz ? dm_pace_cap_hz() : period > 0 ? 1 / period : 0;
         float m[16]; int n = modes_now(m);
         base = pv_vote_hz(cap, m, n, marker); *cap_out = cap;
+        if (etr_vkn_pace_limit_hz) { const int lim = etr_vkn_pace_limit_hz(); if (lim > 0) base = nvn_pace_limit_vote_hz(lim, m, n, marker, base); }   // [fps-limit 3.12] 45 / 90 -> 90 Hz
     }
     if (!thermal_vote || !hot) return base;
     return pv_thermal_hz(base, period);   // the lowest multiple of the game's rate that is at least 60 Hz

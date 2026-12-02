@@ -14,6 +14,7 @@ import java.util.ArrayList;
 // applyDoomSettings (same prefs, same environment, same texts), plus the generic parts other ports had (Switch mode, picture shape, menu
 // language: XC2 / Diablo III / XC3). A port lists the ones it wants in GearHost.gearSections, in its order, between its own sections:
 //   fpsLimit       frame rate limit 30 / 60 / 90 / 120 (GearDisplay; DM_PRESENT_MAX_HZ, + mirrors like DOOM's DM_DOOM_TICK_MAX)   next launch
+//                  ([fps-limit 3.12] 0 in the list = "No limit"; live where GearHost.fpsLimitLive: Save calls GearHost.setFpsLimit)  (both)
 //   renderScale    3D resolution as a fraction (pref "res"; DOOM / Eternal: DM_DOOM_RES)                                          next launch
 //   sharpen        FSR RCAS sharpening (DM_GFX_SHARPEN, vulkan_present.cpp)                                                       next launch
 //   upscale        FSR 1 upscale to the screen (DM_GFX_UPSCALE=fsr; only DOOM 2016's vulkan_present.cpp has it so far)              next launch
@@ -46,14 +47,20 @@ final class GearPages {
                 String[] labels = new String[lims.size()]; int at = 0, cur = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
                 for (int i = 0; i < labels.length; i++) {
                     int l = lims.get(i);
-                    labels[i] = GearDisplay.fpsLimitAvailable(s.a, l) ? String.valueOf(l) : s.s("gear_fps_uneven", l);
+                    labels[i] = l == 0 ? s.s("gear_fps_unlimited") : GearDisplay.fpsLimitAvailable(s.a, l) ? String.valueOf(l) : s.s("gear_fps_uneven", l);   // [fps-limit] 0 = no limit
                     if (l == cur) at = i;
                 }
-                s.heading(box, s.whenKey("gear_fps_limit", false));
+                s.heading(box, s.whenKey("gear_fps_limit", s.host.fpsLimitLive()));   // [fps-limit] "now" where the port applies it live
                 g = s.radios(box, labels, at, true);
                 if (!lims.isEmpty() && lims.get(lims.size() - 1) > 60) s.text(box, s.s("gear_fps_note"));
             }
             public void save(GearSettings s, SharedPreferences.Editor game, SharedPreferences.Editor pad) { if (!lims.isEmpty()) game.putInt("fps_limit", lims.get(GearSettings.picked(g))); }
+            // [fps-limit 3.12] a port that applies the limit live (GearHost.fpsLimitLive, DOOM Eternal) gets it at Save while the game runs
+            public void after(GearSettings s) {
+                if (lims.isEmpty() || !s.host.fpsLimitLive() || !s.host.libraryLoaded() || !s.host.started()) return;
+                int lim = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
+                s.host.setFpsLimit(lim); s.host.crumb("frame rate limit " + (lim == 0 ? "none" : lim + " Hz") + " (live)");
+            }
             public void env(GearSettings s) throws ErrnoException {
                 int lim = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
                 if (uneven > 0 && lim == uneven) Os.setenv("DM_PRESENT_UNEVEN", "1", true); else Os.unsetenv("DM_PRESENT_UNEVEN");   // also when the mode is refused
@@ -237,6 +244,9 @@ final class GearPages {
     // (nativeSetOpmode -> hle_oe.c dm_set_opmode: the game gets notifications 30 / 31, as a Switch put into / taken out of its dock); a handheld
     // pick is kept ("front_opmode" 0) and set as DM_OPMODE=0 at the next start. Labels: null = "Docked (TV)" / "Handheld". The pause menu's
     // "Mode" row is the same setting. (DOOM 2016's mode is its light mode instead: its own section.)
+    // [hh 3.12, DOOM Eternal] every pick (0 / 1) also goes as DM_OPMODE_PICK: the native start mode takes it over DM_OPMODE, which the
+    // test runs' dm/env sets with overwrite after this (jni_android.c load_env_file) - the pick was lost at every start (hle_oe.c
+    // opmode_source; DM_OPMODE_FORCE in dm/env pins a run). A port whose native side does not read DM_OPMODE_PICK keeps DM_OPMODE=0 as before.
     static GearSettings.Section opmode(FrontMenu.Host fh, String docked, String handheld) {
         return new GearSettings.Section() {
             RadioGroup g; boolean was;
@@ -250,15 +260,21 @@ final class GearPages {
                 boolean to = GearSettings.picked(g) == 0;
                 if (to != was && !fh.setDocked(to)) s.toast(s.t("Режим не переключился", "The mode did not switch"), false);
             }
-            public void env(GearSettings s) throws ErrnoException { if (s.gamePrefs().getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true); }
+            public void env(GearSettings s) throws ErrnoException {
+                SharedPreferences p = s.gamePrefs();
+                if (p.getInt("front_opmode", 1) == 0) Os.setenv("DM_OPMODE", "0", true);
+                if (p.contains("front_opmode")) Os.setenv("DM_OPMODE_PICK", p.getInt("front_opmode", 1) == 0 ? "0" : "1", true); else Os.unsetenv("DM_OPMODE_PICK");
+            }
         };
     }
     // The pause menu's setDocked for MODE_OPMODE ports (Eternal / XC2 / D3): the live switch, then the pick kept for the next start
     static boolean setOpmode(GearHost h, boolean docked, java.util.function.IntConsumer nativeSetOpmode) {
-        if (!h.libraryLoaded()) return false;
+        // [hh 3.12] the pick first, on disk now (it was apply()'d after the native call: written later - a crash right after the switch
+        // lost it - and never when the library was not loaded yet); a game not started yet takes it at its start (GearPages.opmode env)
+        h.gamePrefs().edit().putInt("front_opmode", docked ? 1 : 0).commit();
+        android.util.Log.i("dm", "[java] Switch mode -> " + (docked ? "docked" : "handheld") + (h.libraryLoaded() ? "" : " (at the start)"));
+        if (!h.libraryLoaded()) return true;
         try { nativeSetOpmode.accept(docked ? 1 : 0); } catch (UnsatisfiedLinkError e) { android.util.Log.e("dm", "nativeSetOpmode missing: " + e.getMessage()); return false; }
-        h.gamePrefs().edit().putInt("front_opmode", docked ? 1 : 0).apply();
-        android.util.Log.i("dm", "[java] Switch mode -> " + (docked ? "docked" : "handheld"));
         return true;
     }
 

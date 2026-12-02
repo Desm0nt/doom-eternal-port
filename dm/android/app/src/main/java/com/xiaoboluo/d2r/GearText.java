@@ -13,24 +13,24 @@ final class GearText {
     static final String[] LANGS = {"en", "ru", "uk", "de", "fr", "es", "pt", "it", "pl", "tr", "zh", "ja", "ko"};
     private static final String[] KEYS = {
         "gear_title", "gear_save", "gear_cancel", "gear_label_fmt", "gear_when_now", "gear_when_next",
-        "gear_fps_limit", "gear_fps_note", "gear_fps_uneven", "gear_driver", "gear_driver_system", "gear_driver_system_short",
-        "gear_driver_active", "gear_driver_active_fallback", "toast_driver_fallback", "toast_driver_crashed", "toast_driver_init_failed", "gear_lang",
-        "gear_lang_system", "gear_aa", "gear_aa_switch", "gear_drs_target", "gear_aspect", "gear_aspect_auto",
-        "gear_aspect_note", "toast_wide_now", "toast_wide_next", "gear_rumble", "gear_fps_counter", "gear_fps_dot",
-        "gear_fps_dot_note", "gear_res", "gear_sharpen", "gear_upscale", "gear_upscaler", "gear_upscaler_fsr",
-        "gear_upscaler_sgsr2", "gear_upscaler_sgsr2_low", "gear_upscaler_note", "gear_off", "gear_low", "gear_medium",
-        "gear_high", "gear_none", "gear_small", "gear_medium_dz", "gear_large", "gear_look",
-        "gear_deadzone", "gear_button", "gear_button_normal", "gear_button_faded", "gear_button_note", "gear_button_alpha",
-        "folder_no_picker", "upd_heading", "upd_version_line", "upd_check_now", "upd_check_start", "upd_checking",
-        "upd_title", "upd_message", "upd_whats_new", "upd_open", "upd_close", "upd_latest",
-        "upd_failed", "upd_err_offline", "upd_err_limit", "gf_title", "gf_message", "gf_howto",
-        "gf_note", "gf_guide", "gf_line_ok", "gf_line_nostamp", "gf_line_old", "gf_line_none",
-        "gear_safe_mode", "gear_safe_off", "gear_safe_auto", "gear_safe_on", "gear_safe_note", "gear_safe_now",
-        "safe_title", "safe_crash", "safe_step_1", "safe_step_2", "safe_step_3", "safe_step_0",
-        "safe_next", "safe_last", "safe_gear", "safe_logs", "safe_relaunched", "safe_ok",
-        "toast_safe_zc", "toast_safe_fence", "toast_safe_pipe", "notif_safe_channel", "notif_safe_title", "notif_safe_text",
-        "gear_mp_pads", "gear_mp_pads_off", "gear_mp_pads_each", "gear_mp_pads_touch", "gear_mp_pads_note", "gear_mp_lan",
-        "gear_mp_lan_note",
+        "gear_fps_limit", "gear_fps_note", "gear_fps_uneven", "gear_fps_unlimited", "gear_driver", "gear_driver_system",
+        "gear_driver_system_short", "gear_driver_active", "gear_driver_active_fallback", "toast_driver_fallback", "toast_driver_crashed", "toast_driver_init_failed",
+        "gear_lang", "gear_lang_system", "gear_aa", "gear_aa_switch", "gear_drs_target", "gear_aspect",
+        "gear_aspect_auto", "gear_aspect_note", "toast_wide_now", "toast_wide_next", "gear_rumble", "gear_fps_counter",
+        "gear_fps_dot", "gear_fps_dot_note", "gear_res", "gear_sharpen", "gear_upscale", "gear_upscaler",
+        "gear_upscaler_fsr", "gear_upscaler_sgsr2", "gear_upscaler_sgsr2_low", "gear_upscaler_note", "gear_off", "gear_low",
+        "gear_medium", "gear_high", "gear_none", "gear_small", "gear_medium_dz", "gear_large",
+        "gear_look", "gear_deadzone", "gear_button", "gear_button_normal", "gear_button_faded", "gear_button_note",
+        "gear_button_alpha", "folder_no_picker", "upd_heading", "upd_version_line", "upd_check_now", "upd_check_start",
+        "upd_checking", "upd_title", "upd_message", "upd_whats_new", "upd_open", "upd_close",
+        "upd_latest", "upd_failed", "upd_err_offline", "upd_err_limit", "gf_title", "gf_message",
+        "gf_howto", "gf_note", "gf_guide", "gf_line_ok", "gf_line_nostamp", "gf_line_old",
+        "gf_line_none", "gear_safe_mode", "gear_safe_off", "gear_safe_auto", "gear_safe_on", "gear_safe_note",
+        "gear_safe_now", "safe_title", "safe_crash", "safe_step_1", "safe_step_2", "safe_step_3",
+        "safe_step_0", "safe_next", "safe_last", "safe_gear", "safe_logs", "safe_relaunched",
+        "safe_ok", "toast_safe_zc", "toast_safe_fence", "toast_safe_pipe", "notif_safe_channel", "notif_safe_title",
+        "notif_safe_text", "gear_mp_pads", "gear_mp_pads_off", "gear_mp_pads_each", "gear_mp_pads_touch", "gear_mp_pads_note",
+        "gear_mp_lan", "gear_mp_lan_note",
     };
     private static final String[][] T = {   // T[key][language], LANGS order
         {"Settings", "Настройки", "Налаштування", "Einstellungen", "Paramètres", "Ajustes", "Configurações", "Impostazioni", "Ustawienia", "Ayarlar", "设置", "設定", "설정"},   // gear_title
@@ -42,6 +42,7 @@ final class GearText {
         {"Frame rate limit", "Ограничение частоты кадров", "Обмеження частоти кадрів", "Bildratenbegrenzung", "Limite d'images par seconde", "Límite de fotogramas por segundo", "Limite de quadros por segundo", "Limite di fotogrammi al secondo", "Limit klatek na sekundę", "Kare hızı sınırı", "帧率上限", "フレームレート上限", "프레임 속도 제한"},   // gear_fps_limit
         {"Above 60 fps is experimental.", "Выше 60 кадров/с — экспериментально.", "Понад 60 кадрів/с — експериментально.", "Über 60 FPS ist experimentell.", "Au-delà de 60 i/s, c'est expérimental.", "Por encima de 60 FPS es experimental.", "Acima de 60 FPS é experimental.", "Oltre 60 FPS è sperimentale.", "Powyżej 60 kl./s — eksperymentalnie.", "60 FPS üstü deneyseldir.", "高于 60 帧为实验性功能。", "60 fps を超える設定は実験的です。", "60fps 초과는 실험적 기능입니다."},   // gear_fps_note
         {"%d (uneven)", "%d (неровно)", "%d (нерівно)", "%d (ungleichmäßig)", "%d (irrégulier)", "%d (irregular)", "%d (irregular)", "%d (irregolare)", "%d (nierówno)", "%d (düzensiz)", "%d（不均匀）", "%d（不均一）", "%d (불균일)"},   // gear_fps_uneven
+        {"No limit", "Без лимита", "Без обмеження", "Unbegrenzt", "Illimité", "Sin límite", "Sem limite", "Nessun limite", "Bez limitu", "Sınırsız", "不限帧率", "制限なし", "제한 없음"},   // gear_fps_unlimited
         {"Vulkan driver", "Драйвер Vulkan", "Драйвер Vulkan", "Vulkan-Treiber", "Pilote Vulkan", "Controlador Vulkan", "Driver Vulkan", "Driver Vulkan", "Sterownik Vulkan", "Vulkan sürücüsü", "Vulkan 驱动", "Vulkan ドライバー", "Vulkan 드라이버"},   // gear_driver
         {"System (vendor driver; also the fallback if another driver fails)", "Системный (драйвер производителя; запасной, если другой драйвер не запустился)", "Системний (драйвер виробника; запасний, якщо інший драйвер не запустився)", "System (Herstellertreiber; auch Ersatz, wenn ein anderer Treiber nicht startet)", "Système (pilote du fabricant ; aussi de secours si un autre pilote ne démarre pas)", "Sistema (controlador del fabricante; también de respaldo si otro controlador no arranca)", "Sistema (driver do fabricante; também reserva se outro driver não iniciar)", "Sistema (driver del produttore; anche di riserva se un altro driver non si avvia)", "Systemowy (sterownik producenta; także zapasowy, gdy inny sterownik się nie uruchomi)", "Sistem (üretici sürücüsü; başka bir sürücü başlamazsa yedek olarak da kullanılır)", "系统（厂商驱动；其他驱动无法启动时也用它兜底）", "システム（メーカー製ドライバー。他のドライバーが起動しないときの予備にもなります）", "시스템(제조사 드라이버, 다른 드라이버가 시작되지 않을 때의 대체 드라이버)"},   // gear_driver_system
         {"system driver", "системный драйвер", "системний драйвер", "Systemtreiber", "pilote système", "controlador del sistema", "driver do sistema", "driver di sistema", "sterownik systemowy", "sistem sürücüsü", "系统驱动", "システムドライバー", "시스템 드라이버"},   // gear_driver_system_short

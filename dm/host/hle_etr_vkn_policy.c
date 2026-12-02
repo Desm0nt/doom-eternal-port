@@ -50,7 +50,7 @@ uint32_t etr_vkn_pol_subgroup(void) { return atomic_load_explicit(&g_ready, memo
 static void hides_str(uint32_t h, char *b, size_t n) {
     static const char *const k[] = {"textureCompressionBC", "conditional rendering", "timestamps", "samplerAnisotropy", "shaderImageGatherExtended",
                                     "depthBounds", "occlusionQueryPrecise", "fillModeNonSolid", "maxTexelBufferElements 65536",
-                                    "maxDescriptorSetUniformBuffersDynamic 8"};
+                                    "maxDescriptorSetUniformBuffersDynamic 8", "Adreno 6xx limits (a6xx)"};
     size_t o = 0; b[0] = 0;
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (h >> i & 1) o += (size_t)snprintf(b + o, o < n ? n - o : 0, "%s%s", o ? ", " : "", k[i]);
     if (!o) snprintf(b, n, "nothing");
@@ -96,6 +96,20 @@ void vkn_dev_model_hook(struct vkn_dev *dv) {
         p.hides |= VKN_MODEL_UBDYN8;
         if (d->props.limits.maxDescriptorSetUniformBuffersDynamic > 8u) d->props.limits.maxDescriptorSetUniformBuffersDynamic = 8u;
     }
+    char a6[160] = "";
+    if (mode == VKN_NATIVE && vkn_policy_sim_a6xx(sim)) {   // [7.1 3.12] the owner's Adreno 618: its limits (lowered only) + what its stock driver lacks
+        const vkn_a6xx_limits l = vkn_policy_a6xx_limits(p.cls);
+        VkPhysicalDeviceLimits *L = &d->props.limits;
+#define A6_MIN(f, v) do { if (L->f > (v)) L->f = (v); } while (0)
+        A6_MIN(maxBoundDescriptorSets, l.sets); A6_MIN(maxDescriptorSetUniformBuffersDynamic, l.dyn_ubo); A6_MIN(maxDescriptorSetStorageBuffersDynamic, l.dyn_ssbo);
+        A6_MIN(maxPushConstantsSize, l.push); A6_MIN(maxComputeSharedMemorySize, l.shared);
+#undef A6_MIN
+        const uint32_t h = vkn_policy_a6xx_hides(p.cls);
+        p.hides |= VKN_MODEL_A6XX | h;
+        if (h & VKN_MODEL_NOBC) d->feat.textureCompressionBC = VK_FALSE;
+        snprintf(a6, sizeof a6, "; a6xx limits: sets %u, dynamic UBO %u / SSBO %u, push %u, shared %u", L->maxBoundDescriptorSets,
+                 L->maxDescriptorSetUniformBuffersDynamic, L->maxDescriptorSetStorageBuffersDynamic, L->maxPushConstantsSize, L->maxComputeSharedMemorySize);
+    }
     g_pol = p;
     atomic_store_explicit(&g_ready, 1, memory_order_release);
     pthread_mutex_unlock(&g_mu);
@@ -107,6 +121,9 @@ void vkn_dev_model_hook(struct vkn_dev *dv) {
         p.driver_version & 0xfff, p.name, p.vendor, p.api >> 22, (p.api >> 12) & 0x3ff, p.gen, vkn_policy_family_name(p.family), p.driver,
         sim && *sim ? sim : "-", p.sim_cls >= 0 && mode != VKN_NATIVE ? " (mode 2: decisions only, the device's view untouched)" : "", hb, p.sg, p.sg_real,
         p.rewrite_fault ? "off (stock 740-799 rule, KB ADR-04)" : "by DM_GFX_* / markers");
+    if (*a6) LOG("[vkn] policy (7.1): DM_GFX_SIM_GPU a6xx model%s", a6);
+    // [7.1 3.12] route B binds up to VKN_RB_SETS_MAX (4) descriptor sets - the Vulkan minimum of maxBoundDescriptorSets, so every device
+    // fits; Adreno 6xx (both drivers) and Mali before r38 have exactly 4: never add a fifth set (vkn_policy.h)
 }
 
 void etr_vkn_pol_census(void) {

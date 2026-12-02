@@ -7,6 +7,7 @@
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
 #include "hle.h"
+#include "hle_ram.h"   // [7.1 3.12] the RAM class (DM_ALIAS_KEEP_MB default)
 #include "hle_svc_census.h"   // [6.1 3.12]
 #include "hle_ntime.h"
 #include <stdatomic.h>
@@ -353,13 +354,15 @@ static uint64_t g_als_win_ns;             // DM_ALIAS_STAT_S in ns (0 = off)
 static struct { uint64_t t0, nmap, nunmap, bmap, bnew, bunmap, zero0, zns, rns, sz[6], kept_calls, reuse_calls; } g_als;
 static void alias_keep_init(void) {   // g_map_lock held
     static int done; if (done) return; done = 1;
-    const char *e = getenv("DM_ALIAS_KEEP_MB"); long mb = e && *e ? atol(e) : 256;
+    // [7.1 3.12] small RAM (hle_ram.h: MemTotal < 7000 MB, the owner's 4-6 GB Adreno 618 phones): 64 MB by default, else 256 as before
+    const int small = dm_ram_small();
+    const char *e = getenv("DM_ALIAS_KEEP_MB"); long mb = e && *e ? atol(e) : dm_ram_alias_keep_default(small);
     if (mb > 0) { g_alias_keep = calloc(g_alias_cap / (size_t)getpagesize() / 64 + 1, sizeof *g_alias_keep); if (!g_alias_keep) mb = 0; }
     g_alias_keep_cap = mb > 0 ? (uint64_t)mb << 20 : 0;
     const char *w = getenv("DM_ALIAS_STAT_S"); long ws = w && *w ? atol(w) : 10;
     g_als_win_ns = ws > 0 ? (uint64_t)ws * 1000000000ull : 0;
-    LOG("[mem] UnmapPhysicalMemory keeps up to %ld MB resident for the next MapPhysicalMemory (DM_ALIAS_KEEP_MB, 0 = every unmap gives the pages back); "
-        "alias line every %ld s (DM_ALIAS_STAT_S, 0 = off)", mb > 0 ? mb : 0L, ws > 0 ? ws : 0L);
+    LOG("[mem] UnmapPhysicalMemory keeps up to %ld MB resident for the next MapPhysicalMemory (DM_ALIAS_KEEP_MB%s, 0 = every unmap gives the pages back); "
+        "alias line every %ld s (DM_ALIAS_STAT_S, 0 = off)", mb > 0 ? mb : 0L, e && *e ? "" : small ? ": small-RAM default (7.1)" : "", ws > 0 ? ws : 0L);
 }
 static void alias_stat(int commit, uint64_t size, int64_t changed, uint64_t zns, uint64_t rns) {   // g_map_lock held
     if (!g_als_win_ns) return;
