@@ -55,6 +55,7 @@ typedef struct etr_vkn_pkt {
     // with a stride (vst), vvid: the VS reads VertexIndex / BaseVertex (one draw keeps its exact binding; a merged run folds anyway - its VS
     // subtracts the record word)
     uint8_t vb1, vvid; uint16_t vdecl, vfold, vst[ETR_SORT_NVB];
+    uint16_t vpool;                                 // [5.15д 1.12] stream s resolved in our pools (a buffer with a device address: it can be pulled)
 } etr_vkn_pkt;
 
 // ---- the draw path (hle_etr_vkn_draw.c) ----

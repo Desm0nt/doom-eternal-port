@@ -115,7 +115,8 @@ uint64_t etr_vkn_pre2_group(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     h = mix(h, (uint64_t)(uintptr_t)p->pl); h = mix(h, (uint64_t)(uintptr_t)p->wpl); h = mix(h, p->si); h = mix(h, p->ndyn);
     h = mix(h, (uint64_t)(uintptr_t)p->hs[0]); h = mix(h, (uint64_t)(uintptr_t)p->hs[1]); h = mix(h, (uint64_t)(uintptr_t)x->cset);
     h = mix(h, (uint64_t)(uintptr_t)p->ib); h = mix(h, p->itype); h = mix(h, x->used); h = mix(h, (uint64_t)(uintptr_t)x->mp);
-    for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if (x->used >> s & 1) { h = mix(h, s < p->nvb ? (uint64_t)(uintptr_t)p->vb[s] : 0); h = mix(h, x->stride[s]); }
+    if (!x->mp || !x->mp->pull)   // ([5.15д] a pulled program binds no stream: its record carries their addresses)
+        for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if (x->used >> s & 1) { h = mix(h, s < p->nvb ? (uint64_t)(uintptr_t)p->vb[s] : 0); h = mix(h, x->stride[s]); }
     for (uint32_t q = 0; q < p->ndyn && q < ETR_SORT_NDYN; q++) if (!x->mp || x->mp->dword[q] < 0) h = mix(h, p->dyn[q] | (uint64_t)q << 32);   // (a delta block may differ)
     const uint8_t *dv = (const uint8_t *)&p->dv;
     for (size_t k = 0; k + 8 <= sizeof p->dv; k += 8) { uint64_t v; memcpy(&v, dv + k, 8); h = mix(h, v); }
@@ -127,7 +128,7 @@ uint64_t etr_vkn_pre2_group(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
 uint64_t etr_vkn_pre2_group2(const etr_vkn_pkt *p, const etr_vkn_mx *x, int min, int vb) {
     uint64_t h = etr_vkn_pre2_group(p, x);
     if (min) h = mix(h, 0x5a17ull << 32 | p->wdyn);
-    if (vb) {
+    if (vb && !(x->mp && x->mp->pull)) {   // ([5.15д] a pulled program: any streams join a series)
         uint64_t m = UINT64_MAX;
         for (uint32_t s = 0; s < ETR_SORT_NVB && s < p->nvb; s++) if ((x->used >> s & 1) && x->stride[s]) { const uint64_t f = p->vbo[s] / x->stride[s]; if (f < m) m = f; }
         if (m == UINT64_MAX) m = 0;

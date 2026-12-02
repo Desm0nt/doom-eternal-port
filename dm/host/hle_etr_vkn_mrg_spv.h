@@ -22,10 +22,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { ETR_MRG_VECS = 8, ETR_MRG_BLKS = 24 };
+enum { ETR_MRG_VECS = 12, ETR_MRG_VECS_OLD = 8, ETR_MRG_BLKS = 24 };   // [5.15д 1.12] 12 record vectors for a pulled VS (its game inputs free their locations); the others 8 as before
 enum { ETR_MRG_B_VERTEX = 1, ETR_MRG_B_INSTANCE = 2, ETR_MRG_B_BASEV = 4, ETR_MRG_B_BASEI = 8, ETR_MRG_B_DRAW = 16 };   // built-ins read
 enum { ETR_MRG_W_NONE, ETR_MRG_W_MALFORMED, ETR_MRG_W_VERSION, ETR_MRG_W_ENTRY, ETR_MRG_W_TYPE, ETR_MRG_W_USE, ETR_MRG_W_CHAIN,
-       ETR_MRG_W_LOADUSE, ETR_MRG_W_ROWTYPE, ETR_MRG_W_PLAN, ETR_MRG_W_POSITION, ETR_MRG_W_TEX, ETR_MRG_W_N };
+       ETR_MRG_W_LOADUSE, ETR_MRG_W_ROWTYPE, ETR_MRG_W_PLAN, ETR_MRG_W_POSITION, ETR_MRG_W_TEX, ETR_MRG_W_PULL, ETR_MRG_W_N };   // [5.15д] W_PULL
 
 typedef struct { uint32_t set, binding; uint8_t vec, comp, q; } etr_mrg_blk;   // a dynamic uniform block and its delta word in the record (q: the CPU side's
                                                                              // dynamic-offset index, the rewrite ignores it)
@@ -56,7 +56,20 @@ typedef struct {
     // PhysicalStorageBufferAddresses capability, SPV_KHR_physical_storage_buffer and the PhysicalStorageBuffer64 addressing model (no
     // Int64: the uvec2 bitcast). The block variable stays declared but unused: the window set may hold any buffer there.
     uint8_t bda;
+    // [5.15д 1.12] pull = 1 (VS): VERTEX PULLING (hle_etr_vkn_vtx.h). Every vertex input (an Input vec4 of floats with a Location) becomes a
+    // Private variable stored at the entry point's start (after the condition and the forwarded vectors) from a function of the module:
+    // pull(VertexIndex, the address of its stream slot, its format) - the attribute's 32-bit words through PhysicalStorageBuffer pointers
+    // (Aligned 4; an unaligned attribute: the words around it funnel-shifted, never a word past its last byte), decoded by kind. What each
+    // location reads are specialization constants (SpecId pull_spec + ETR_VTX_SPEC_PER x location + j, default 0 = zeros). The slots'
+    // addresses are record words from (pull_vec, pull_comp): slot 0's bits 0..31, its bits 32..47, then slots 1..pull_n-1 as signed 32-bit
+    // offsets from slot 0. The input's decorations go (Location ...; RelaxedPrecision stays), it leaves the entry point's interface; the access
+    // chains into it become Private pointers. A VertexIndex input is added when the module has none. Refused (ETR_MRG_W_PULL): an input of
+    // another type, a Component decoration, a location past 15, another use of an input / its chains, spec ids of ours already taken.
+    uint8_t pull, pull_vec, pull_comp, pull_n; uint32_t pull_spec;
 } etr_mrg_plan;
+// [5.15д] the specialization words of one pulled location, in this order (= hle_etr_vkn_vtx.h ETR_VTX_J_*): kind, slot, bytes, aligned, stride,
+// offset, components 0..3 (bits | bit offset << 8)
+enum { ETR_MRG_PULL_PER = 10, ETR_MRG_PULL_SLOTS = 4, ETR_MRG_PULL_SPEC = 0x4400 };   // (= ETR_VTX_SPEC_PER, ETR_VTX_SLOTS, ETR_VTX_SPEC_BASE)
 typedef struct {
     int ok;                    // parsed
     uint32_t version;
@@ -69,7 +82,8 @@ typedef struct {
 // computed at run time: any row of the block). The run's window must hold a draw's delta + its footprint (not its bound range: the engine
 // binds every per-draw block at 64 KB, so a window of 64 KB held no second draw - С11 "delta outside the window" ~30 %, runs 0).
 enum { ETR_MRG_FOOT_ANY = 0xffff };
-typedef struct { int why; uint32_t pc_loads, blk_chains, blk_loads, fwd, vid_loads; uint16_t foot[ETR_MRG_BLKS]; uint32_t cond_kill, tex_loads, tex_used; } etr_mrg_res;   // tex_used: bit k = plan texture k is read
+typedef struct { int why; uint32_t pc_loads, blk_chains, blk_loads, fwd, vid_loads; uint16_t foot[ETR_MRG_BLKS]; uint32_t cond_kill, tex_loads, tex_used;
+                 uint16_t pull_locs; uint32_t pull_chains; } etr_mrg_res;   // tex_used: bit k = plan texture k is read; [5.15д] pull_locs: the inputs pulled (bit = location)
 
 int etr_vkn_mrg_scan(const uint32_t *w, size_t n, etr_mrg_scan_t *s);   // 0 = ok
 // 1 = rewritten (*w replaced, the old array freed), 0 = nothing of the plan in the module (unchanged; VS with fwd_n still rewritten), -1 = refused

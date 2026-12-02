@@ -42,6 +42,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_light1.c"   # [4.4 29.11] the light and the 
 COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [3.6б 27.11] runs merged into indirect multi-draws + their SPIR-V rewrite
 COMMON="$COMMON dm/host/hle_etr_vkn_pre2.c"   # [5.4 30.11] the shading draws of surfaces hidden for a while as series (the draws / the vis / the sort hook call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_rec1.c"   # [5.15 30.11] own-loop draws through the merged pipeline with their record (the draws call it, weak)
+COMMON="$COMMON dm/host/hle_etr_vkn_vtx.c"   # [5.15д 1.12] vertex pulling in the merged VS (the draws / the merge call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)
 COMMON="$COMMON dm/host/hle_etr_vkn_shcache.c"   # [4.6 27.11] the shadow cache (hle_etr_vkn.c installs it at =1; the draws hand it the atlas draws)
@@ -398,7 +399,18 @@ else echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; fi
 t=etr_vkn_merge_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_rec1.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi   # [5.15 30.11] + hle_etr_vkn_rec1.c (its rules)
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_rec1.c dm/host/hle_etr_vkn_vtx.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi   # [5.15 30.11] + hle_etr_vkn_rec1.c (its rules); [5.15д] + _vtx.c
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
+done
+# [5.15д 1.12] etr_vkn_vtx_test.c: hle_etr_vkn_vtx.c (the format table against the reference conversion, the layout plan, the slots' record
+# words, the census) with vkn_pso.c's format table and create info (a pulled source: the records only, the specialization). Plain, ASan, TSan.
+t=etr_vkn_vtx_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_vtx.c dm/gfx/vkn/vkn_pso.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
@@ -409,7 +421,7 @@ done
 t=etr_vkn_pre2_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_vtx.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"
@@ -440,6 +452,10 @@ for v in plain asan; do
         env $sv PACK_BDA=1 $B/${t}_$v > $B/out_${t}_bda.txt 2>&1; r=$?
         echo "$t [bda]: $(tail -1 $B/out_${t}_bda.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_bda.txt | tail -1 | cut -c1-500
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|fails spirv-val" -A3 $B/out_${t}_bda.txt | head -30; }
+        # [5.15д 1.12] and with every vertex stage pulling its inputs (PACK_PULL=1): 0 refusals, spirv-val on every 5th pair
+        env $sv PACK_BDA=1 PACK_PULL=1 $B/${t}_$v > $B/out_${t}_pull.txt 2>&1; r=$?
+        echo "$t [pull]: $(tail -1 $B/out_${t}_pull.txt) (exit $r)"; grep -E "^pack:" $B/out_${t}_pull.txt | tail -1 | grep -o "spirv-val.*" | cut -c1-400
+        [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|fails spirv-val" -A3 $B/out_${t}_pull.txt | head -30; }
     fi
 done
 v=chain

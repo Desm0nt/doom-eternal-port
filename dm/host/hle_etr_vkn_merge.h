@@ -53,6 +53,8 @@
 #include "../gfx/vkn/vkn_pso.h"
 
 enum { ETR_MRG_VARIANT = 0x40, ETR_MRG_REC_BINDING = 14, ETR_MRG_WIN = 65536 };
+enum { ETR_MRG_VARIANT_PULL = 0x80 };   // [5.15д 1.12] key variant bit of a pulled program's merged pipelines (with ETR_MRG_VARIANT)
+_Static_assert((int)ETR_MRG_VECS == (int)VKN_PSO_REC_MAX, "a record vector a vertex input of the merged pipeline");
 enum { ETR_MRG_TEXN = 16 };   // [3.6б-2] bindless textures a program at most (both stages)
 
 // a program's merge facts (hle_etr_vkn_draw.c gbuild: etr_vkn_merge_plan_prog, then the rewrites)
@@ -77,6 +79,11 @@ typedef struct etr_vkn_mprog {
     // a block - dword[k] = the address bits 0..31, dword[k] + 1 = bits 32..47 | the draw's range in rows << 16 (etr_vkn_merge_bda_words).
     // Such a block needs no window: any buffer, any offset (the window set holds a fixed buffer there, bound at dynamic offset 0)
     uint8_t bda;
+    // [5.15д 1.12] pull = 1: the merged VS PULLS its vertex attributes (hle_etr_vkn_vtx.h): the record carries pull_n stream slots from word
+    // pull_word (etr_vkn_vtx_nwords(pull_n) words: slot 0's address, the others' offsets from it), no vertexOffset word (vid_word -1: its
+    // commands carry vertexOffset 0, VertexIndex is the index); its pipelines (key variant | ETR_MRG_VARIANT_PULL) have no stream of the
+    // engine and the layout's formats as specialization constants. vlocs: the merged VS's input locations (every program: =2 plans them)
+    uint8_t pull, pull_n; int8_t pull_word; uint16_t vlocs;
 } etr_vkn_mprog;
 // [5.15в] the two record words of a block at device address a (16-byte aligned, < 2^48) with a range of rows rows
 static inline void etr_vkn_merge_bda_words(uint64_t a, uint32_t rows, uint32_t *w) { w[0] = (uint32_t)a; w[1] = (uint32_t)(a >> 32 & 0xffff) | rows << 16; }
@@ -88,6 +95,7 @@ typedef struct {
     int cond; uint32_t cond_set;
     uint32_t tex_set, samp_set, tex_cap, samp_cap;
     int bda;   // [5.15в 30.11] the delta blocks through their device addresses (two words a block)
+    int pull; uint32_t pull_n;   // [5.15д 1.12] the VS pulls its inputs: pull_n stream slots in the record (after the VS textures), no vertexOffset word
 } etr_vkn_mplan_in;
 enum { ETR_MRG_P_OK, ETR_MRG_P_OFF, ETR_MRG_P_STAGES, ETR_MRG_P_BUILTIN, ETR_MRG_P_NOROOM_IN, ETR_MRG_P_NOROOM_OUT, ETR_MRG_P_WORDS,
        ETR_MRG_P_SPV, ETR_MRG_P_MODULE, ETR_MRG_P_N };
@@ -128,6 +136,9 @@ typedef struct etr_vkn_mx {
     uint32_t tag;                       // [5.4 30.11] the predictor's tag of the draw's counter record (hle_etr_vkn_pre2.h; 0 = none)
     uint32_t po[ETR_SORT_NDYN], pr[ETR_SORT_NDYN];   // [5.15б 30.11] REC1's window rule: a windowed block's pool start / end as buffer offsets (the base's bounds)
     uint64_t addr[ETR_SORT_NDYN];       // [5.15в 30.11] mp->bda: a delta block's device address (its buffer's + its offset; 0 = none: never merged)
+    // [5.15д 1.12] mp->pull: the draw's stream slots - vn of them, slot k = stream vstr[k] at vaddr[k] (its buffer's device address vdev[k] + its
+    // bound offset); vbad: why this draw cannot pull (hle_etr_vkn_vtx.h ETR_VTX_L_* / ETR_VTX_D_*; 0 = it can) - such a draw goes the old path
+    uint64_t vaddr[ETR_MRG_PULL_SLOTS], vdev[ETR_MRG_PULL_SLOTS]; uint8_t vstr[ETR_MRG_PULL_SLOTS], vn, vbad;
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
 
@@ -173,7 +184,8 @@ int etr_vkn_draw_ring(int ctx, uint64_t bytes, VkBuffer *buf, VkDeviceSize *off,
 // ---- pure (host tests) ----
 enum { ETR_MRG_R_OK, ETR_MRG_R_NOPROG, ETR_MRG_R_NOPIPE, ETR_MRG_R_INDIRECT, ETR_MRG_R_INST, ETR_MRG_R_STAGES, ETR_MRG_R_PIPE, ETR_MRG_R_LAYOUT,
        ETR_MRG_R_SET, ETR_MRG_R_WSET, ETR_MRG_R_DYNSTATE, ETR_MRG_R_IB, ETR_MRG_R_FIRSTIDX, ETR_MRG_R_VB, ETR_MRG_R_VBOFF, ETR_MRG_R_VID,
-       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_TEXHEAP, ETR_MRG_R_COND, ETR_MRG_R_NOADDR, ETR_MRG_R_N };   // [5.15в] NOADDR: a BDA block without a device address
+       ETR_MRG_R_DYN, ETR_MRG_R_WIN, ETR_MRG_R_FULL, ETR_MRG_R_TEXHEAP, ETR_MRG_R_COND, ETR_MRG_R_NOADDR, ETR_MRG_R_VTX, ETR_MRG_R_N };   // [5.15в] NOADDR: a BDA block without a device address
+// [5.15д] R_VTX: a pulled program's draw whose layout / streams cannot be pulled (x->vbad says why: the census `[vkn] vtx`)
 const char *etr_vkn_merge_rwhy(int why);
 int etr_vkn_merge_alone(const etr_vkn_pkt *p, const etr_vkn_mx *x);   // ETR_MRG_R_OK = may be in a run at all
 // May b join the run that a starts (a = the run's FIRST draw)? ETR_MRG_R_OK or the first reason it may not; *vo = b's vertexOffset.
@@ -188,6 +200,7 @@ void etr_vkn_merge_set_foot(etr_vkn_mprog *mp, const etr_mrg_plan *pv, const etr
 void etr_vkn_merge_record(const etr_vkn_pkt *a, const etr_vkn_pkt *b, const etr_vkn_mx *bx, int32_t vo, uint32_t j, uint32_t *rec, uint32_t cmd[5]);
 // The check of mode 2: the record + command decoded back against what b binds; 0 = equal, else the first field that differs (1..).
 int etr_vkn_merge_check(const etr_vkn_pkt *a, const etr_vkn_mx *ax, const etr_vkn_pkt *b, const etr_vkn_mx *bx, const uint32_t *rec, const uint32_t cmd[5], uint32_t j);
+int etr_vkn_merge_check_pull(const etr_vkn_pkt *b, const etr_vkn_mx *bx, const uint32_t *rec);   // [5.15д] the stream slots of a pulled draw (0 = equal)
 
 // ---- install / census ----
 void etr_vkn_merge_install(void);     // hle_etr_vkn.c, mode 1 (after the device)

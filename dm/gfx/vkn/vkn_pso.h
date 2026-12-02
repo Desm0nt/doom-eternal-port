@@ -98,6 +98,7 @@ uint64_t vkn_pso_key_word(uint64_t word, uint32_t nrt, uint32_t depth_aspects);
 uint64_t vkn_pso_key_hash(const vkn_pso_key *k);   // never 0
 
 // ---- the shared table and the build ----
+enum { VKN_PSO_REC_MAX = 12, VKN_PSO_SPEC_MAX = 160 };   // [ETERNAL 5.15д] record vectors (was 8), specialization words of the vertex stage
 typedef struct vkn_pso_src {
     VkShaderModule mod[5];          // vertex, tessellation control, tessellation evaluation, geometry, fragment (VK_NULL_HANDLE = absent)
     VkPipelineLayout layout;
@@ -110,7 +111,10 @@ typedef struct vkn_pso_src {
     // [ETERNAL 3.6б] a merged run's records (hle_etr_vkn_merge.h): rec_n uvec4 attributes (R32G32B32A32_UINT) at locations rec_loc[v], offset
     // 16 v, from binding VKN_PSO_REC_BINDING at rec_stride bytes a record, INSTANCE rate; the layout's attributes at those locations are
     // left out (the module does not read them); 0 = none (every other pipeline, byte for byte as before)
-    uint8_t rec_n, rec_loc[8]; uint16_t rec_stride;
+    uint8_t rec_n, rec_loc[VKN_PSO_REC_MAX]; uint16_t rec_stride;
+    // [ETERNAL 5.15д 1.12] pull = 1: the vertex module reads its attributes itself (hle_etr_vkn_vtx.h): none of the layout's attributes or streams
+    // and no null binding (only the records); spec_n > 0: the vertex stage specialized with constant ids spec_id + i = spec[i] (0: none)
+    uint8_t pull; uint16_t spec_n; uint32_t spec_id; uint32_t spec[VKN_PSO_SPEC_MAX];
 } vkn_pso_src;
 enum { VKN_PSO_NULL_BINDING = 15, VKN_PSO_REC_BINDING = 14 };
 // The pipeline of key k: a lock-free lookup; on a miss (src != NULL) the build, once - concurrent callers of the same key wait for
@@ -128,6 +132,7 @@ typedef struct vkn_pso_ci {
     VkPipelineRasterizationStateCreateInfo rs; VkPipelineMultisampleStateCreateInfo ms; VkPipelineDepthStencilStateCreateInfo ds;
     VkPipelineColorBlendStateCreateInfo cb; VkPipelineColorBlendAttachmentState att[8];
     VkPipelineDynamicStateCreateInfo dy; VkDynamicState dyn[8];
+    VkSpecializationInfo si; VkSpecializationMapEntry me[VKN_PSO_SPEC_MAX];   // [ETERNAL 5.15д] the vertex stage's (src->spec_n; pData = src->spec)
     uint32_t fixups;                // VKN_PSO_FIX_* applied (a device without a feature)
 } vkn_pso_ci;
 enum { VKN_PSO_FIX_LINE_AS_FILL = 1, VKN_PSO_FIX_BAD_ENUM = 2, VKN_PSO_FIX_VTX_FORMAT = 4 };
