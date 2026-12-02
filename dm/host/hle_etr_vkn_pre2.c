@@ -19,10 +19,12 @@
 enum { CTX_N = ETR_CTX_REC, TN = 1 << ETR_PRE2_TBITS };
 void etr_vkn_sort_flush(int ctx) __attribute__((weak));            // hle_etr_vkn_sort.c: what the sort / the merge hold came first
 void etr_vkn_vis_cond_close(int ctx) __attribute__((weak));        // hle_etr_vkn_vis.c: no block over the held draws
+int etr_vkn_hiz_take(int ctx, const etr_vkn_pkt *p, etr_vkn_hzd *hz) __attribute__((weak));   // [5.4г 1.12] hle_etr_vkn_hiz.c: a phase-2 draw
+int etr_vkn_hiz_holding(int ctx) __attribute__((weak));
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 #pragma weak etr_ctx_name
 
-static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
+static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1, g_t_noset;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
 int etr_vkn_pre2_mode(void) { return g_inst ? g_mode : 0; }
 int etr_vkn_pre2_min_mode(void) { return g_inst ? g_min : 0; }
 
@@ -47,7 +49,7 @@ int etr_vkn_pre2_want(uint32_t tag) {
 
 // ---------------------------------------------------------------- statistics
 enum { S_SEEN = ETR_PRE2_K_SEEN, S_KN = ETR_PRE2_K_N, S_FL = S_KN, S_HELD = S_FL + ETR_PRE2_W_N, S_RUNS, S_RUN_DRAWS, S_SINGLE, S_ALONE, S_CHECKS, S_BAD,
-       S_LOST, S_NS, S_FLUSHES, S_N };
+       S_LOST, S_NS, S_FLUSHES, S_HZ_DEFER, S_HZ_CULL, S_HZ_PLAIN, S_HZ_LOST, S_N };   // [5.4г] phase 2: kept, recorded through the test / without it, lost
 // [5.4в] [0] the EQUAL lists (5.4), [1] the MIN / MAX lists (the pre-pass)
 typedef struct { _Atomic uint64_t s[2][S_N]; } __attribute__((aligned(64))) cstat;
 static cstat g_c[CTX_N];
@@ -60,8 +62,8 @@ enum { F_HELD_HID, F_HELD_VIS, F_FREE_HID, F_FREE_VIS, F_SLOT_SAME, F_SLOT_DIFF,
 static _Atomic uint64_t g_f[F_N];
 static _Atomic uint64_t g_why[2][24];   // why a run ended (ETR_MRG_R_*: what keeps the series short); [5.4в] [1] the MIN lists
 static const char *const k_fname[F_N] = {"held_hidden", "held_visible", "free_hidden", "free_visible", "slot_same", "slot_diff", "fb_recs"};
-static const char *const k_sname[S_N] = {"seen", "pred", "noteq", "noprog", "alone", "taken", "fl_pass", "fl_keep", "fl_vis", "fl_full", "fl_cb", "held", "runs", "run_draws",
-                                         "single", "alone_run", "checks", "bad", "lost", "ns", "flushes"};
+static const char *const k_sname[S_N] = {"seen", "pred", "noteq", "noprog", "alone", "taken", "fl_pass", "fl_keep", "fl_vis", "fl_full", "fl_cb", "fl_hiz", "held", "runs", "run_draws",
+                                         "single", "alone_run", "checks", "bad", "lost", "ns", "flushes", "hz_defer", "hz_cull", "hz_plain", "hz_lost"};
 _Static_assert(sizeof k_sname / sizeof *k_sname == S_N, "names");
 uint64_t etr_vkn_pre2_stat(const char *n) {
     if (!strncmp(n, "min:", 4)) { for (int k = 0; k < S_N; k++) if (!strcmp(n + 4, k_sname[k])) return tot2(1, k); return 0; }   // [5.4в]
@@ -102,9 +104,14 @@ void etr_vkn_pre2_feedback(int vctx, uint32_t *w, uint32_t cap, int fold_mode) {
 }
 
 // ---------------------------------------------------------------- the held lists
-typedef struct { etr_vkn_pkt p; etr_vkn_mx x; } hdraw;
+typedef struct { etr_vkn_pkt p; etr_vkn_mx x; etr_vkn_hzd hz; uint8_t ph; } hdraw;   // [5.4г] ph 2: a phase-2 draw (hz its box)
 typedef struct { VkCommandBuffer cb; hdraw *d; uint32_t n, cap; const etr_vkn_pkt **pp; const etr_vkn_mx **xp; uint32_t *ord; int cls; } __attribute__((aligned(64))) hlist;
 static hlist g_l[CTX_N];
+// [5.4г 1.12] the phase-2 draws kept for the loop's boundary: pointers into the held list's arrays, which a deferring flush RETAINS (the
+// list gets another array: nothing is copied); the arrays come back to the free list once the phase-2 draws are recorded
+enum { P2_RET = 16 };
+typedef struct { VkCommandBuffer cb; hdraw **ptr; uint32_t n, cap; int cls; hdraw *ret[P2_RET], *freel[P2_RET]; uint32_t nret, nfree; } __attribute__((aligned(64))) p2list;
+static p2list g_p2[CTX_N];
 int etr_vkn_pre2_held(int ctx) { return ctx >= 0 && ctx < CTX_N ? (int)g_l[ctx].n : 0; }
 int etr_vkn_pre2_held_class(int ctx) { return ctx >= 0 && ctx < CTX_N && g_l[ctx].n ? g_l[ctx].cls : ETR_SORT_C_KEEP; }
 
@@ -157,30 +164,104 @@ void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x
     free(hk); free(hv); free(bid); free(cnt);
 }
 static uint64_t p2_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+// record n held draws (v: pointers, any order) grouped into series; cull: phase-2 draws through the boundary's region (their boxes)
+static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int mk, int verify, int cull, etr_vkn_series_st *st) {
+    const etr_vkn_pkt **pp = (const etr_vkn_pkt **)calloc(n, sizeof *pp), **op = (const etr_vkn_pkt **)malloc(sizeof *op * n);
+    const etr_vkn_mx **xp = (const etr_vkn_mx **)calloc(n, sizeof *xp), **ox = (const etr_vkn_mx **)malloc(sizeof *ox * n);
+    const etr_vkn_hzd **oh = cull ? (const etr_vkn_hzd **)malloc(sizeof *oh * n) : NULL; uint32_t *ord = (uint32_t *)malloc(sizeof *ord * n);
+    if (pp && op && xp && ox && ord && (!cull || oh)) {
+        for (uint32_t i = 0; i < n; i++) { pp[i] = &v[i]->p; xp[i] = &v[i]->x; }
+        etr_vkn_pre2_order2(pp, xp, n, ord, mk, g_vb);
+        for (uint32_t i = 0; i < n; i++) { op[i] = pp[ord[i]]; ox[i] = xp[ord[i]]; if (oh) oh[i] = &v[ord[i]]->hz; }
+        etr_vkn_merge_series2(ctx, cb, op, ox, n, verify, st, oh);
+    } else if (pp && xp) {   // (no memory: arrival order, no test)
+        for (uint32_t i = 0; i < n; i++) { pp[i] = &v[i]->p; xp[i] = &v[i]->x; }
+        etr_vkn_merge_series(ctx, cb, pp, xp, n, verify, st);
+    }
+    free(pp); free(op); free(xp); free(ox); free(oh); free(ord);
+}
+static void count(int ctx, int mk, int why, uint32_t n, const etr_vkn_series_st *st, uint64_t t0) {
+    if (why >= 0 && why < ETR_PRE2_W_N) cinc2(ctx, mk, S_FL + why, 1);
+    cinc2(ctx, mk, S_FLUSHES, 1); cinc2(ctx, mk, S_HELD, n); cinc2(ctx, mk, S_RUNS, st->runs); cinc2(ctx, mk, S_RUN_DRAWS, st->run_draws); cinc2(ctx, mk, S_SINGLE, st->single);
+    for (int k = 1; k < 24; k++) if (st->why[k]) atomic_fetch_add_explicit(&g_why[mk][k], st->why[k], RLX);
+    cinc2(ctx, mk, S_ALONE, st->alone); cinc2(ctx, mk, S_CHECKS, st->checks); cinc2(ctx, mk, S_BAD, st->bad); cinc2(ctx, mk, S_NS, p2_ns() - t0);
+    if (st->bad && atomic_load_explicit(&g_c[ctx].s[mk][S_BAD], RLX) <= st->bad)
+        LOG(RED "[vkn] pre2 [5.4%s] verify: a run's records differ from what its draws bind (context %d; the draws were recorded one by one)", mk ? "в, MIN" : "", ctx);
+}
+static void p2_release(p2list *q) {   // the retained arrays back to the free list
+    for (uint32_t k = 0; k < q->nret; k++) { if (q->nfree < P2_RET) q->freel[q->nfree++] = q->ret[k]; else free(q->ret[k]); }
+    q->nret = 0; q->n = 0;
+}
+// keep the phase-2 draws of the list's array (k of its n): the array is retained, the list gets another one. 0 = kept; -1 = not (no room /
+// memory: the caller records them with the list)
+static int p2_keep(hlist *l, p2list *q, uint32_t n, uint32_t k) {
+    if (q->nret >= P2_RET) return -1;
+    if (q->n + k > q->cap) {
+        uint32_t c = q->cap ? q->cap : 1024; while (c < q->n + k) c *= 2;
+        hdraw **np = realloc(q->ptr, sizeof *np * c); if (!np) return -1;
+        q->ptr = np; q->cap = c;
+    }
+    hdraw *nd = q->nfree ? q->freel[--q->nfree] : malloc(sizeof *nd * ETR_PRE2_CAP);
+    if (!nd) return -1;
+    for (uint32_t i = 0; i < n; i++) if (l->d[i].ph == 2) q->ptr[q->n++] = &l->d[i];
+    q->ret[q->nret++] = l->d; l->d = nd;
+    q->cb = l->cb; q->cls = l->cls;
+    return 0;
+}
 void etr_vkn_pre2_flush(int ctx, int why) {
     if (ctx < 0 || ctx >= CTX_N) return;
-    hlist *l = &g_l[ctx];
-    const uint32_t n = l->n; if (!n) return;
+    hlist *l = &g_l[ctx]; p2list *q = &g_p2[ctx];
+    const uint32_t n = l->n;
+    const int hold = etr_vkn_hiz_holding && etr_vkn_hiz_holding(ctx);   // [5.4г] (the boundary's own pass end keeps the phase-2 list)
+    const int with_q = q->n && !hold && why != ETR_PRE2_W_FULL && why != ETR_PRE2_W_HIZ;
+    if (!n && !with_q) return;
     const uint64_t t0 = p2_ns();
-    const int mk = l->cls != ETR_SORT_C_EQUAL, verify = mk ? g_min == 2 : g_mode == 2;   // [5.4в] the MIN list: its census, its own switch
+    const int mk = n ? l->cls != ETR_SORT_C_EQUAL : 1, verify = mk ? g_min == 2 : g_mode == 2;   // [5.4в] the MIN list: its census, its own switch
+    const VkCommandBuffer cb = n ? l->cb : q->cb;
     l->n = 0;   // (first: the sort's flush below never comes back here, but a nested pass end might)
     if (etr_vkn_sort_flush) etr_vkn_sort_flush(ctx);          // whatever the sort / the merge hold arrived before the draw that flushes us
     if (etr_vkn_vis_cond_close) etr_vkn_vis_cond_close(ctx);  // (a block of a later draw that could not take a record must not cover these)
-    for (uint32_t i = 0; i < n; i++) { l->pp[i] = &l->d[i].p; l->xp[i] = &l->d[i].x; }
-    etr_vkn_pre2_order2(l->pp, l->xp, n, l->ord, mk, g_vb);
-    const etr_vkn_pkt **op = (const etr_vkn_pkt **)malloc(sizeof *op * n); const etr_vkn_mx **ox = (const etr_vkn_mx **)malloc(sizeof *ox * n);
+    // [5.4г] phase 2: kept (FULL / HIZ: only draws of the same class and buffer follow until the loop's end), or recorded with the list
+    uint32_t k2 = 0;
+    if (mk && n && (why == ETR_PRE2_W_FULL || why == ETR_PRE2_W_HIZ) && (!q->n || (q->cb == l->cb && q->cls == l->cls))) for (uint32_t i = 0; i < n; i++) k2 += l->d[i].ph == 2;
+    hdraw *const arr = l->d;   // (the array the entries live in: retained when kept)
+    const int defer = k2 && !p2_keep(l, q, n, k2);
+    hdraw **v = (hdraw **)malloc(sizeof *v * ((size_t)n + (with_q ? q->n : 0) + 1));
+    uint32_t nv = 0, nq = 0;
+    if (v && with_q) {
+        if (q->cb == cb) { for (uint32_t i = 0; i < q->n; i++) v[nv++] = q->ptr[i]; nq = q->n; }
+        else { cinc2(ctx, 1, S_HZ_LOST, q->n); LOG(RED "[vkn] pre2 hiz [5.4г]: context %d: %u phase-2 draws of another command buffer dropped", ctx, q->n); }
+    }
+    for (uint32_t i = 0; i < n && v; i++) { if (defer && arr[i].ph == 2) continue; v[nv++] = &arr[i]; }
+    if (defer) cinc2(ctx, 1, S_HZ_DEFER, k2);
+    if (!v) { cinc2(ctx, mk, S_LOST, n - (defer ? k2 : 0)); if (with_q) cinc2(ctx, 1, S_HZ_LOST, q->n); }
     etr_vkn_series_st st; memset(&st, 0, sizeof st);
-    if (op && ox) {
-        for (uint32_t i = 0; i < n; i++) { op[i] = l->pp[l->ord[i]]; ox[i] = l->xp[l->ord[i]]; }
-        etr_vkn_merge_series(ctx, l->cb, op, ox, n, verify, &st);
-    } else etr_vkn_merge_series(ctx, l->cb, l->pp, l->xp, n, verify, &st);   // (no memory: arrival order)
-    free(op); free(ox);
-    if (why >= 0 && why < ETR_PRE2_W_N) cinc2(ctx, mk, S_FL + why, 1);
-    cinc2(ctx, mk, S_FLUSHES, 1); cinc2(ctx, mk, S_HELD, n); cinc2(ctx, mk, S_RUNS, st.runs); cinc2(ctx, mk, S_RUN_DRAWS, st.run_draws); cinc2(ctx, mk, S_SINGLE, st.single);
-    for (int k = 1; k < 24; k++) if (st.why[k]) atomic_fetch_add_explicit(&g_why[mk][k], st.why[k], RLX);
-    cinc2(ctx, mk, S_ALONE, st.alone); cinc2(ctx, mk, S_CHECKS, st.checks); cinc2(ctx, mk, S_BAD, st.bad); cinc2(ctx, mk, S_NS, p2_ns() - t0);
-    if (st.bad && atomic_load_explicit(&g_c[ctx].s[mk][S_BAD], RLX) <= st.bad)
-        LOG(RED "[vkn] pre2 [5.4%s] verify: a run's records differ from what its draws bind (context %d; the draws were recorded one by one)", mk ? "в, MIN" : "", ctx);
+    if (nv) emit(ctx, cb, v, nv, mk, verify, 0, &st);
+    if (nq) cinc2(ctx, 1, S_HZ_PLAIN, nq);
+    if (with_q) p2_release(q);
+    free(v);
+    count(ctx, mk, why, nv, &st, t0);
+}
+uint32_t etr_vkn_pre2_hz_pending(int ctx, VkCommandBuffer *cb, int *cls, etr_vkn_dynv *dv) {
+    if (ctx < 0 || ctx >= CTX_N) return 0;
+    const p2list *q = &g_p2[ctx];
+    if (!q->n) return 0;
+    if (cb) *cb = q->cb;
+    if (cls) *cls = q->cls;
+    if (dv) *dv = q->ptr[0]->p.dv;
+    return q->n;
+}
+void etr_vkn_pre2_hz_emit(int ctx, int cull) {
+    if (ctx < 0 || ctx >= CTX_N) return;
+    p2list *q = &g_p2[ctx];
+    const uint32_t n = q->n; if (!n) return;
+    if (cull < 0) { cinc2(ctx, 1, S_HZ_LOST, n); p2_release(q); return; }   // (dropped: no pass to record them into)
+    const uint64_t t0 = p2_ns();
+    etr_vkn_series_st st; memset(&st, 0, sizeof st);
+    emit(ctx, q->cb, q->ptr, n, 1, g_min == 2, cull, &st);
+    cinc2(ctx, 1, cull ? S_HZ_CULL : S_HZ_PLAIN, n);
+    p2_release(q);
+    count(ctx, 1, ETR_PRE2_W_HIZ, n, &st, t0);
 }
 static int take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, int cls) {
     const int mk = cls != ETR_SORT_C_EQUAL;
@@ -195,6 +276,9 @@ static int take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn
     if (l->n >= l->cap) etr_vkn_pre2_flush(ctx, ETR_PRE2_W_FULL);
     hdraw *d = &l->d[l->n++];
     d->p = *p; d->x = *x;
+    if (mk && g_t_noset) d->p.set = VK_NULL_HANDLE;   // [5.4г] host tests: the phone's held MIN draw (5.15б: its full set deferred, never made)
+    d->ph = 0;   // [5.4г 1.12] a phase-2 draw of the two-phase pre-pass: its box
+    if (mk && etr_vkn_hiz_take && etr_vkn_hiz_take(ctx, &d->p, &d->hz)) d->ph = 2;
     if (!mk) d->x.tag = x->tag | 1u;   // (bit 0: held - the feedback tells hits from misses; a MIN draw has no "в" condition: no tag)
     l->cb = cb; l->cls = cls;
     cinc2(ctx, mk, S_SEEN + ETR_PRE2_K_TAKEN, 1);
@@ -283,10 +367,16 @@ static void census_min(void) {
         (double)d[S_FL + ETR_PRE2_W_KEEP] / fr, (double)d[S_FL + ETR_PRE2_W_VIS] / fr, (double)d[S_FL + ETR_PRE2_W_FULL] / fr,
         d[S_HELD] ? (double)d[S_NS] / 1000.0 / (double)d[S_HELD] : 0.0, (unsigned long long)d[S_CHECKS], (unsigned long long)d[S_BAD], (unsigned long long)d[S_LOST],
         (unsigned long long)etr_vkn_merge_stat("noset"));
+    if (d[S_HZ_DEFER] || d[S_HZ_CULL] || d[S_HZ_PLAIN] || d[S_HZ_LOST])   // [5.4г 1.12]
+        LOG("%s[vkn] pre2 min/10s [5.4г] phase 2: kept for the loop's end %.1f a frame, recorded through the box test %.1f, without it %.1f (fewer than the minimum / no view / "
+            "a flush that does not wait: pass end %.1f, a draw that does not commute %.1f, a visibility entry %.1f), boundaries' lists %.1f a frame, LOST %llu",
+            d[S_HZ_LOST] ? RED : "", (double)d[S_HZ_DEFER] / fr, (double)d[S_HZ_CULL] / fr, (double)d[S_HZ_PLAIN] / fr, (double)d[S_FL + ETR_PRE2_W_PASS] / fr,
+            (double)d[S_FL + ETR_PRE2_W_KEEP] / fr, (double)d[S_FL + ETR_PRE2_W_VIS] / fr, (double)d[S_FL + ETR_PRE2_W_HIZ] / fr, (unsigned long long)d[S_HZ_LOST]);
 }
 void etr_vkn_pre2_test_min(int min_mode, int vb) { g_min = min_mode; g_vb = vb; }
+void etr_vkn_pre2_test_noset(int on) { g_t_noset = on; }   // [5.4г 1.12]
 void etr_vkn_pre2_test_reset(int mode, int n_hidden, int key_slot) {
-    for (int c = 0; c < CTX_N; c++) { g_l[c].n = 0; for (int m = 0; m < 2; m++) for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[m][k], 0); }
+    for (int c = 0; c < CTX_N; c++) { g_l[c].n = 0; p2_release(&g_p2[c]); for (int m = 0; m < 2; m++) for (int k = 0; k < S_N; k++) atomic_store(&g_c[c].s[m][k], 0); }
     for (int k = 0; k < F_N; k++) atomic_store(&g_f[k], 0);
     for (int m = 0; m < 2; m++) for (int k = 0; k < 24; k++) atomic_store(&g_why[m][k], 0);
     for (int i = 0; i < TN; i++) atomic_store(&g_t[i], 0);

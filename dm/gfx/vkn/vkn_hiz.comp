@@ -1,0 +1,147 @@
+#version 450
+// [ETERNAL route B 5.4г 1.12] vkn_hiz.c (docs/STAGE5_4D_HANDOFF.md): the two-phase pre-pass - the depth pyramid of phase 1 and the box test
+// of the phase-2 draws. One module, four steps (push constant `step`), 64 threads a workgroup:
+//   0  level 0: one workgroup per 8 x 8 pixel tile of the depth view; t0[tile] = the FARTHEST depth of the tile's texels (reverse Z: the
+//      smallest; flags bit 0 "flip" - a LESS-class pass - works on d' = 1 - d, so "farthest" is always the smallest d')
+//   1  level 1: one workgroup per 64 x 64 tile = 8 x 8 level-0 tiles; t1[tile] = their smallest
+//   2  the test: one workgroup per RUN of commands (the region's run list from run0 on); each command's entry holds a world box; hidden =
+//      every corner in front of the camera, inside [0, 1] depth, and the box's NEAREST depth (projected, through the draw's viewport) is
+//      strictly smaller (d') than the farthest depth of every tile its screen rectangle (+ 1 pixel) touches (level 0 when <= 16 x 16
+//      of its tiles, else level 1 when <= 16 x 16, else seen) - then no fragment of the
+//      draw can pass the depth test against the depth already written: exact, no false culls (the host test checks it against the
+//      pixels). Mode (flags): bit 1 verify - only the verdict (ver[]); bit 2 compact - the run's visible commands in order (a prefix sum in
+//      the workgroup, no atomics: the order is kept) to out[] and their number to cnt[first] (vkCmdDrawIndexedIndirectCount); neither -
+//      instanceCount (command word 1) of a hidden command set to 0 in place
+//   3  the check (verify): entry j of [run0, run0 + dw) of a verified boundary (entry flags bit 1): the test said hidden but the "в" flag of
+//      its bracket says a sample passed - BAD (st[4], the first 8 entries at st[5..12]). The flag is written by the draw's own writer after
+//      phase 1 (the draws of a verified boundary are drawn whatever the verdict): a bad one is a false cull the test would have made.
+// Region words (vkn_hiz.h): HDR 64 (boundary headers), runs at 64 (first | n << 20), entries at 64 + C (8 words: box lo xyz, hi xyz, stamp,
+// flags bit 0 cullable / bit 1 verified), commands at 64 + 9C (5 words), out at 64 + 14C (5), counts at 64 + 19C, verdicts at 64 + 20C.
+// Stats (st): [0] tested, [1] hidden, [2] checked, [3] checked and hidden, [4] BAD, [5..12] first bad entries, [13] visible: a corner
+// behind / past the planes, [14] visible: the rectangle too big for the pyramid, [15] not cullable (no box).
+//   regenerate (Git Bash; SDK = the Bin folder of the Vulkan SDK 1.4.363.1):
+//   glslangValidator -V --target-env vulkan1.0 -S comp -o a.spv vkn_hiz.comp && spirv-opt --strip-debug a.spv -o a.spv   (-> vkn_hiz_comp.inc)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D dep;
+layout(set = 0, binding = 1, std430) buffer Pyr { float t[]; } py;
+layout(set = 0, binding = 2, std430) buffer R { uint w[]; } r;
+layout(set = 0, binding = 3, std430) buffer S { uint st[]; };
+layout(set = 0, binding = 4, std430) readonly buffer F { uint flag[]; };
+layout(push_constant) uniform P {
+    vec4 m0, m1, m2, m3;   // the view's clip = M (x, y, z, 1), rows
+    vec4 vp;               // the draws' viewport: x, y, width, height (Vulkan: height may be negative)
+    vec2 dr;               // minDepth, maxDepth
+    uint step, flags, run0, cap, dw, dh, t0w, t0h, t1w, t1h;
+} pc;
+const uint HDR = 64u, T0 = 8u, T1 = 64u, LOOP = 256u, RING_MASK = 32767u;   // (vkn_vis.h VKN_VIS_RING - 1)
+shared float s_m[64];
+shared uint s_v[64];
+shared uint s_tested, s_hid, s_far, s_big, s_nobox;
+float dval(float d) { return (pc.flags & 1u) != 0u ? 1.0 - d : d; }
+uint ent(uint j) { return HDR + pc.cap + 8u * j; }
+// 1 = can be seen, 0 = hidden behind the pyramid
+uint test_box(uint j) {
+    const uint e = ent(j), fl = r.w[e + 7u];
+    if ((fl & 1u) == 0u) { atomicAdd(s_nobox, 1u); return 1u; }
+    atomicAdd(s_tested, 1u);
+    const vec3 lo = vec3(uintBitsToFloat(r.w[e]), uintBitsToFloat(r.w[e + 1u]), uintBitsToFloat(r.w[e + 2u]));
+    const vec3 hi = vec3(uintBitsToFloat(r.w[e + 3u]), uintBitsToFloat(r.w[e + 4u]), uintBitsToFloat(r.w[e + 5u]));
+    float x0 = 3.0e38, y0 = 3.0e38, x1 = -3.0e38, y1 = -3.0e38, dn = -3.0e38;
+    for (uint k = 0u; k < 8u; k++) {
+        const vec4 p = vec4((k & 1u) != 0u ? hi.x : lo.x, (k & 2u) != 0u ? hi.y : lo.y, (k & 4u) != 0u ? hi.z : lo.z, 1.0);
+        const vec4 c = vec4(dot(pc.m0, p), dot(pc.m1, p), dot(pc.m2, p), dot(pc.m3, p));
+        if (!(c.w > 1.0e-6)) { atomicAdd(s_far, 1u); return 1u; }   // (behind the camera / NaN: no rectangle)
+        const vec3 n = c.xyz / c.w;
+        if (!(n.z >= 0.0 && n.z <= 1.0)) { atomicAdd(s_far, 1u); return 1u; }   // (past the near or far plane: clipped there - say visible)
+        const float sx = pc.vp.x + 0.5 * pc.vp.z * (n.x + 1.0), sy = pc.vp.y + 0.5 * pc.vp.w * (n.y + 1.0);
+        const float z = pc.dr.x + (pc.dr.y - pc.dr.x) * n.z;
+        x0 = min(x0, sx); x1 = max(x1, sx); y0 = min(y0, sy); y1 = max(y1, sy);
+        dn = max(dn, dval(z));   // the nearest corner (d': larger = nearer)
+    }
+    // the pixels whose centres the box can cover, + 1 pixel (sub-pixel jitter of the projection, rounding)
+    const float fw = float(pc.dw), fh = float(pc.dh);
+    x0 = clamp(floor(x0) - 1.0, 0.0, fw); y0 = clamp(floor(y0) - 1.0, 0.0, fh);
+    x1 = clamp(ceil(x1) + 1.0, 0.0, fw); y1 = clamp(ceil(y1) + 1.0, 0.0, fh);
+    if (!(x1 > x0 && y1 > y0)) return 1u;
+    const uint ix0 = uint(x0), iy0 = uint(y0), ix1 = uint(x1) - 1u, iy1 = uint(y1) - 1u;   // (inclusive)
+    float occ = 2.0;
+    uint a0 = ix0 / T0, b0 = iy0 / T0, a1 = ix1 / T0, b1 = iy1 / T0;
+    if ((a1 - a0 + 1u) * (b1 - b0 + 1u) <= LOOP) {
+        for (uint b = b0; b <= b1; b++) for (uint a = a0; a <= a1; a++) occ = min(occ, py.t[b * pc.t0w + a]);
+    } else {
+        a0 = ix0 / T1; b0 = iy0 / T1; a1 = ix1 / T1; b1 = iy1 / T1;
+        if ((a1 - a0 + 1u) * (b1 - b0 + 1u) > LOOP) { atomicAdd(s_big, 1u); return 1u; }
+        const uint o1 = pc.t0w * pc.t0h;
+        for (uint b = b0; b <= b1; b++) for (uint a = a0; a <= a1; a++) occ = min(occ, py.t[o1 + b * pc.t1w + a]);
+    }
+    const float eps = 1.0e-6 + 1.0e-5 * abs(dn);   // (> one D24 step; the CPU's matrix against the vertex stage's arithmetic)
+    if (dn < occ - eps) { atomicAdd(s_hid, 1u); return 0u; }
+    return 1u;
+}
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    if (pc.step == 0u) {   // level 0: tile (wg.x, wg.y), one texel a thread
+        const uint tx = gl_WorkGroupID.x, ty = gl_WorkGroupID.y, px = tx * T0 + (li & 7u), py_ = ty * T0 + (li >> 3u);
+        s_m[li] = px < pc.dw && py_ < pc.dh ? dval(texelFetch(dep, ivec2(px, py_), 0).r) : 2.0;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) { if (li < s) s_m[li] = min(s_m[li], s_m[li + s]); barrier(); }
+        if (li == 0u) py.t[ty * pc.t0w + tx] = s_m[0] > 1.0 ? 0.0 : s_m[0];   // (a tile with no texel: never happens - the dispatch covers the image)
+        return;
+    }
+    if (pc.step == 1u) {   // level 1: tile (wg.x, wg.y) = 8 x 8 level-0 tiles
+        const uint tx = gl_WorkGroupID.x, ty = gl_WorkGroupID.y, ax = tx * 8u + (li & 7u), ay = ty * 8u + (li >> 3u);
+        s_m[li] = ax < pc.t0w && ay < pc.t0h ? py.t[ay * pc.t0w + ax] : 2.0;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) { if (li < s) s_m[li] = min(s_m[li], s_m[li + s]); barrier(); }
+        if (li == 0u) py.t[pc.t0w * pc.t0h + ty * pc.t1w + tx] = s_m[0] > 1.0 ? 0.0 : s_m[0];
+        return;
+    }
+    if (pc.step == 2u) {   // the test of run run0 + wg.x
+        if (li == 0u) { s_tested = 0u; s_hid = 0u; s_far = 0u; s_big = 0u; s_nobox = 0u; }
+        barrier();
+        const uint rw = r.w[HDR + pc.run0 + gl_WorkGroupID.x], first = rw & 0xfffffu, n = rw >> 20u;
+        const uint CMD = HDR + 9u * pc.cap, OUT = HDR + 14u * pc.cap, CNT = HDR + 19u * pc.cap, VER = HDR + 20u * pc.cap;
+        const bool verify = (pc.flags & 2u) != 0u, compact = (pc.flags & 4u) != 0u;
+        uint base = 0u;
+        for (uint c0 = 0u; c0 < n; c0 += 64u) {
+            const uint j = first + c0 + li;
+            uint vis = 0u;
+            if (c0 + li < n) {
+                vis = test_box(j);
+                r.w[VER + j] = vis;
+                if (!verify && !compact && vis == 0u) r.w[CMD + 5u * j + 1u] = 0u;
+            }
+            if (!verify && compact) {
+                s_v[li] = vis;
+                barrier();
+                uint q = 0u;
+                for (uint k = 0u; k < li; k++) q += s_v[k];
+                if (vis != 0u) { const uint o = OUT + 5u * (first + base + q), b = CMD + 5u * j; for (uint k = 0u; k < 5u; k++) r.w[o + k] = r.w[b + k]; }
+                uint tot = 0u;
+                for (uint k = 0u; k < 64u; k++) tot += s_v[k];
+                barrier();
+                base += tot;
+            }
+        }
+        if (!verify && compact && li == 0u) r.w[CNT + first] = base;
+        barrier();
+        if (li == 0u) {
+            if (s_tested != 0u) atomicAdd(st[0], s_tested);
+            if (s_hid != 0u) atomicAdd(st[1], s_hid);
+            if (s_far != 0u) atomicAdd(st[13], s_far);
+            if (s_big != 0u) atomicAdd(st[14], s_big);
+            if (s_nobox != 0u) atomicAdd(st[15], s_nobox);
+        }
+        return;
+    }
+    if (pc.step == 3u) {   // the check of entries [run0, run0 + dw)
+        const uint k = gl_GlobalInvocationID.x;
+        if (k >= pc.dw) return;
+        const uint j = pc.run0 + k, e = ent(j), fl = r.w[e + 7u], stp = r.w[e + 6u];
+        if ((fl & 3u) != 3u || stp == 0u) return;
+        atomicAdd(st[2], 1u);
+        if (r.w[HDR + 20u * pc.cap + j] != 0u) return;
+        atomicAdd(st[3], 1u);
+        if (flag[stp & RING_MASK] == stp) { const uint b = atomicAdd(st[4], 1u); if (b < 8u) st[5u + b] = j; }
+    }
+}

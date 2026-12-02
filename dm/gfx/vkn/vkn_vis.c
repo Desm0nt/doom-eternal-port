@@ -212,6 +212,7 @@ int vkn_vis_v_ready(void) {
     return r ? 0 : -1;
 }
 VkBuffer vkn_vis_pred_buffer(void) { return g.v_ok ? g.pred.b : VK_NULL_HANDLE; }
+VkBuffer vkn_vis_flag_buffer(void) { return g.v_ok ? g.flag.b : VK_NULL_HANDLE; }   // [5.4г 1.12] (vkn_hiz.c: its check reads the flags)
 VkDescriptorSetLayout vkn_vis_v_dsl(void) { return g.v_ok ? g.w_dsl : VK_NULL_HANDLE; }
 VkDescriptorSet vkn_vis_v_set(void) { return g.v_ok ? g.w_set : VK_NULL_HANDLE; }
 void vkn_vis_v_set_compare(int on) { g.compare = on; }

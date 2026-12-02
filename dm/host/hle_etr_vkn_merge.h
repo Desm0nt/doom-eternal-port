@@ -143,6 +143,12 @@ void etr_vkn_merge_flush(int ctx);             // record the held run (hle_etr_v
 // above, any DM_VK_NATIVE_MERGE); verify: the records checked, the draws one by one. st (NULL: none) += what was made.
 typedef struct etr_vkn_series_st { uint64_t runs, run_draws, single, alone, checks, bad, why[24]; } etr_vkn_series_st;   // why: ETR_MRG_R_* that ended a run
 void etr_vkn_merge_series(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, int verify, etr_vkn_series_st *st);
+// [5.4г 1.12] the two-phase pre-pass (hle_etr_vkn_hiz.h): a phase-2 draw's world box (lo xyz, hi xyz), its bracket's stamp, VKN_HIZ_F_*
+typedef struct etr_vkn_hzd { float box[6]; uint32_t stamp, flags; } etr_vkn_hzd;
+// the same with hz[k] per draw (hz NULL: as etr_vkn_merge_series): a run of such draws takes its commands from the boundary's region
+// (etr_vkn_hiz_cmd_take), writes each draw's entry, and a run of one goes as a run too (its instanceCount is the test's)
+void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, int verify, etr_vkn_series_st *st,
+                           const etr_vkn_hzd *const *hz);
 // [3.6б-2] a draw never offered to the merge, by reason (the census: what the runs cannot see)
 // [mrg3 27.11] ETR_MRG_K_LONE: a lone program's draw (below)
 enum { ETR_MRG_K_COND, ETR_MRG_K_VIS, ETR_MRG_K_PROG, ETR_MRG_K_IND, ETR_MRG_K_GS, ETR_MRG_K_SORT, ETR_MRG_K_LONE, ETR_MRG_K_N };

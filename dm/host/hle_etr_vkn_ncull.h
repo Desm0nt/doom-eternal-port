@@ -100,6 +100,7 @@ int etr_vkn_ncull_ref_classify(int kind, const float *consts, const float a[3][4
 typedef struct { uint64_t addr, size; } etr_vkn_ncull_range;
 typedef struct etr_vkn_ncull_in {
     uint64_t vs_key;                     // the program's vertex bundle
+    uint32_t vs_kind1;                   // [5.15ж 1.12] etr_vkn_ncull_vs_kind(vs_key) + 1 when the caller knows it (0: looked up from vs_key)
     uint32_t word;                       // the GS word as this draw's GS would read it (0 = the GS appends nothing)
     etr_vkn_ncull_range s0, s1;          // the GS's storage slots 0 (records) / 1 (compacted lists) as bound
     uint64_t ib; uint32_t isz, count;    // the index list (guest address), 1 / 2 / 4 bytes an index ([3.15б fix 27.11] 1: u8 lists), indices
@@ -116,6 +117,7 @@ void etr_vkn_ncull_install(void);        // hle_etr_vkn.c with the draw install 
 // 3.15's tricull asks while building a program: 1 = our kernel writes the records (the culling GS may leave the pipelines although
 // fwd_direct is not applied). Makes the kernel on the first call (needs the device); 0 forever when it cannot run.
 int etr_vkn_ncull_writer(void);
+int etr_vkn_ncull_noting(void);   // [5.15ж] 1 = _note / _gs_fed keep what they are given (no pthread_once)
 // A pre-pass draw of context ctx (recording serial, its command buffer) whose culling GS left the pipeline, recorded now.
 void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_vkn_ncull_in *in);
 int etr_vkn_ncull_pending(int ctx);                         // packets wait for a dispatch

@@ -152,6 +152,7 @@
 #pragma weak etr_vkn_pre2_held_class
 #pragma weak etr_vkn_pre2_take_min
 #pragma weak etr_vkn_pre2_note_min
+int etr_vkn_hiz_run(int ctx, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t n) __attribute__((weak));   // [5.4г 1.12] hle_etr_vkn_hiz.c
 static int pre2_on(void) { return etr_vkn_pre2_mode && etr_vkn_pre2_mode() && etr_vkn_merge_dev_ok(); }   // [5.4 30.11] (the series are multi-draws)
 static int pre2min_on(void) { return etr_vkn_pre2_min_mode && etr_vkn_pre2_min_mode() && etr_vkn_merge_dev_ok(); }   // [5.4в 1.12] DM_VK_NATIVE_PRE2_MIN
 #include "hle_etr_vkn_rec1.h"    // [5.15 30.11] own-loop draws through the merged pipeline with their record (weak: a link without it draws the old path)
@@ -324,7 +325,7 @@ int etr_vkn_mrg_rewrite(uint32_t **w, size_t *n, const etr_mrg_plan *p, etr_mrg_
 // [3.15 26.11] hle_etr_vkn_tricull.c (weak: a link without it keeps every stage, as fast32)
 __attribute__((weak)) int etr_vkn_tricull_program(const uint32_t *const words[5], const size_t nw[5], uint64_t gs_key) { (void)words; (void)nw; (void)gs_key; return 0; }
 __attribute__((weak)) int etr_vkn_tricull_use_gs(int ctx, uint64_t serial) { (void)ctx; (void)serial; return 0; }
-__attribute__((weak)) void etr_vkn_tricull_note_draw(int dropped, uint32_t count, int indirect) { (void)dropped; (void)count; (void)indirect; }
+__attribute__((weak)) void etr_vkn_tricull_note_draw(int ctx, int dropped, uint32_t count, int indirect) { (void)ctx; (void)dropped; (void)count; (void)indirect; }
 __attribute__((weak)) void etr_vkn_tricull_census(void) {}
 __attribute__((weak)) int etr_vkn_tricull_mode(void) { return 0; }
 __attribute__((weak)) void etr_vkn_tricull_note_bindings(int n) { (void)n; }
@@ -343,6 +344,7 @@ __attribute__((weak)) void etr_vkn_ncull_ind_read(uint64_t ib, uint32_t isz, uin
 __attribute__((weak)) void etr_vkn_ncull_shade_probe(int ctx, VkCommandBuffer cb, uint64_t serial, uint64_t ind, uint64_t ib, VkBuffer ibuf, uint64_t ioff) { (void)ctx; (void)cb; (void)serial; (void)ind; (void)ib; (void)ibuf; (void)ioff; }   // [cull6 28.11]   // [cull3 28.11] the record ledger
 __attribute__((weak)) void etr_vkn_ncull_gs_fed(const etr_vkn_ncull_in *in) { (void)in; }
 __attribute__((weak)) int etr_vkn_ncull_vs_kind(uint64_t vs_key) { (void)vs_key; return 0; }
+__attribute__((weak)) int etr_vkn_ncull_noting(void) { return 0; }   // [5.15ж 1.12] 1 = etr_vkn_ncull_note / _gs_fed take packets (else nc_fill is skipped)
 __attribute__((weak)) int etr_vkn_ncull_vs_rows(int kind, const uint16_t (**rows)[2]) { (void)kind; if (rows) *rows = NULL; return 0; }
 __attribute__((weak)) int etr_vkn_ncull_word_slot(const uint32_t *slots, int n) { for (int i = 0; i < n; i++) if (!slots[i]) return 0; return 1; }
 // [2.6 count 27.11] hle_etr_vkn_prebig.c (weak: a link without it counts nothing)
@@ -521,6 +523,7 @@ typedef struct gprog {
     vkn_block c1[5];
     _Atomic uint64_t draws;
     VkShaderModule gs_mod;   // [3.15 26.11] the geometry stage left out of the pipelines (mod[3] NULL; kept for the A/B of DM_VK_NATIVE_TRICULL=2)
+    uint8_t nc_vsk;          // [5.15ж 1.12] etr_vkn_ncull_vs_kind of skey[0], once a program (was snprintf + strcmp per pre-pass draw)
     uint8_t nc_wslot;        // [3.15б 27.11] the uniform slot of the dropped culling GS that holds its word (etr_vkn_ncull_word_slot: 1 plain, 0 Hi-Z probe family)
     uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
     etr_vkn_mprog mrg;                                               // [3.6б 27.11] its merge facts (hle_etr_vkn_merge.h; ok 0 = never merged)
@@ -923,6 +926,7 @@ static int gbuild(gprog *g) {
             uint32_t us[NBG]; int nu = 0;
             for (int k = 0; k < g->nb && nu < NBG; k++) if (g->bst[k] == 3 && g->b[k].source == S_UNIFORM) us[nu++] = g->b[k].slot;
             g->nc_wslot = (uint8_t)etr_vkn_ncull_word_slot(us, nu);
+            { const int vk = etr_vkn_ncull_vs_kind(g->skey[0]); g->nc_vsk = (uint8_t)(vk > 0 && vk < 256 ? vk : 0); }   // [5.15ж]
         }
         if (t_regen ? t_regen_gs : etr_vkn_tricull_program(cw, nw, g->skey[3]) == ETR_TC_DROP) {   // [1.3 27.11] (a regen: the first verdict)
             g->gs_mod = g->mod[3]; g->mod[3] = VK_NULL_HANDLE;
@@ -2148,7 +2152,9 @@ int etr_vkn_draw_run_v0(int ctx, const etr_vkn_pkt *p, int32_t kmin, int32_t kma
 static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x, uint32_t n, VkBuffer cbuf, VkDeviceSize coff, VkBuffer rbuf, VkDeviceSize roff,
                     int vb1, int32_t kmin, int32_t kmax, int32_t v0) {
     DTLS;   // [5.15е]
-    if (ctx < 0 || ctx >= CTX_N || !cb || !p || !x || !x->mpipe || !x->wset || n < 2) return -1;
+    // [5.4г 1.12] n = 1 too: a held pre-pass draw without its full program set (5.15б) goes as a run of one (flush_run sends no other single
+    // here); fast62 refused it (n < 2) and one_by_one skipped it - ~47 pre-pass draws a frame never drawn ("NOT DRAWN" of pre2 min)
+    if (ctx < 0 || ctx >= CTX_N || !cb || !p || !x || !x->mpipe || !x->wset || n < 1) return -1;
     dctx *c = &g_dc[ctx];
     if (c->cb != cb) return -1;
     vbplan vp;   // [1.4 27.11] (vb1 0: the path before 1.4 - every stream at the first draw's offset)
@@ -2186,7 +2192,9 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
         KA(c, c_ib_bind, 1);
     }
     if (etr_vkn_ceil_key(ctx, 0, 1) & VKN_PSO_CEIL_FS) etr_vkn_ceil_note(ETR_CEIL_N_RUN, 1);   // [5.1] (a run keeps its merged fragment module)
-    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0)) && etr_vkn_vis_fold_run(ctx, cb, cbuf, coff, n)) vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);   // [5.1] DM_VK_NATIVE_CEIL; [5.4б] RUNS_CNT
+    // [5.1] DM_VK_NATIVE_CEIL; [5.4г] a phase-2 run of the two-phase pre-pass (its commands are the box test's: hle_etr_vkn_hiz.c); [5.4б] RUNS_CNT
+    if (!(etr_vkn_ceil_zero(ctx) && ceil_zero(c, cb, n, 0)) && (!etr_vkn_hiz_run || etr_vkn_hiz_run(ctx, cb, cbuf, coff, n)) && etr_vkn_vis_fold_run(ctx, cb, cbuf, coff, n))
+        vkCmdDrawIndexedIndirect(cb, cbuf, coff, n, 20);
     KA(c, c_mrg_cmds, 1); KA(c, c_mrg_draws, n);
     return 0;
 }
@@ -3153,7 +3161,7 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
     if (!st) return -1;
     in.not_list = prim != NVN_DRAW_PRIMITIVE_TRIANGLES;   // [3.15б fix 27.11]
     in.prim = (uint32_t)prim; in.restart = c->restart; in.rindex = c->rindex;      // [cull3 28.11] a strip / fan is assembled into a list there
-    in.vs_key = g->skey[0];
+    in.vs_key = g->skey[0]; in.vs_kind1 = (uint32_t)g->nc_vsk + 1u;   // [5.15ж]
     t_uw_quiet = 1;
     const int got = ubo_word(c, st, 2, (uint32_t)(3 + g->nc_wslot) << 16 | 1u, &in.word);   // (NVN stage 2 = geometry; word 1 = .y of row 0)
     t_uw_quiet = 0;
@@ -3168,7 +3176,7 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
         in.vb = (etr_vkn_ncull_range){c->vb[sn].addr, c->vb[sn].size};
     }
     const uint16_t (*tab)[2] = NULL;   // (rows: the caller's 64 x 4 floats)
-    const int nr = etr_vkn_ncull_vs_rows(etr_vkn_ncull_vs_kind(in.vs_key), &tab);
+    const int nr = etr_vkn_ncull_vs_rows(g->nc_vsk, &tab);   // [5.15ж] (the kind: once a program)
     if (nr > 0 && nr <= 64 && tab) {
         uint64_t known = 0;
         for (int k = 0; k < nr; k++) nc_row(c, st, g, tab[k][0], tab[k][1], rows + 4 * k, &known);
@@ -3181,6 +3189,7 @@ static int nc_fill(dctx *c, int i, const gprog *g, const etr_vkn_ops_ctx *st, ui
 }
 static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gprog *g, const etr_vkn_ops_ctx *st, uint64_t ib, uint32_t isz, int count, const float vp[4], const vkn_rp_info *pi, int prim) {
     etr_vkn_ncull_in in; float rows[64 * 4];
+    if (!etr_vkn_ncull_noting()) return;   // [5.15ж 1.12] no writer (CULL=0): the packet would be thrown away
     if (count > 0 && etr_vkn_ncull_small(i, (uint32_t)count)) return;   // [cullperf 29.11] below DM_VK_NATIVE_CULL_MIN: no packet; the shading draws the surface's list directly
     if (!nc_fill(c, i, g, st, ib, isz, count, vp, pi, prim, &in, rows)) etr_vkn_ncull_note(i, cb, etr_vkn_rec_serial(r), &in);
 }
@@ -3188,7 +3197,7 @@ static void nc_note(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const gp
 // writes its record itself - the ledger is told (its word and storage slots as nc_fill reads them; nothing else)
 static void nc_gs(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st) {
     DTLS;   // [5.15е]
-    if (!st || !st->sb[2][0].addr || !st->sb[2][1].addr) return;
+    if (!etr_vkn_ncull_noting() || !st || !st->sb[2][0].addr || !st->sb[2][1].addr) return;   // [5.15ж] (no writer: gs_fed drops it)
     etr_vkn_ncull_in in; memset(&in, 0, sizeof in);
     t_uw_quiet = 1;
     const int got = ubo_word(c, st, 2, (uint32_t)(3 + g->nc_wslot) << 16 | 1u, &in.word);
@@ -3500,7 +3509,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // again (its own pipeline key: variant bit ETR_TC_VARIANT_GS), counted either way
     VkShaderModule gmod[5]; const int gsback = g->gs_mod && etr_vkn_tricull_use_gs(i, etr_vkn_rec_serial(r));
     if (gsback) { memcpy(gmod, g->mod, sizeof gmod); gmod[3] = g->gs_mod; bnd.mod = gmod; bnd.variant = ETR_TC_VARIANT_GS; }
-    if (g->gs_mod || g->mod[3]) etr_vkn_tricull_note_draw(g->gs_mod && !gsback, ind ? 0 : (uint32_t)count, ind != 0);
+    if (g->gs_mod || g->mod[3]) etr_vkn_tricull_note_draw(i, g->gs_mod && !gsback, ind ? 0 : (uint32_t)count, ind != 0);
     if (etr_vkn_vslite_note_draw && etr_vkn_vslite_mode && etr_vkn_vslite_mode()) etr_vkn_vslite_note_draw(etr_vkn_ceil_pass(i), g->vsl != 0, wv, ind ? 0 : (uint32_t)count, ind != 0);   // [5.4б]
     VkShaderModule wmod[5];
     if (wv) { memcpy(wmod, bnd.mod, sizeof wmod); wmod[4] = w.fs; bnd.layout = wpl; bnd.mod = wmod; bnd.variant = (uint8_t)((w.variant ? w.variant : 1) | (gsback ? ETR_TC_VARIANT_GS : 0)); }   // [3.5 26.11] 1 + the writer's kind

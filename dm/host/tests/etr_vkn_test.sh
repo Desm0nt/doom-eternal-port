@@ -41,6 +41,7 @@ COMMON="$COMMON dm/host/hle_etr_vkn_sort.c"   # [3.6 / 3.8 26.11] the sort of or
 COMMON="$COMMON dm/host/hle_etr_vkn_light1.c"   # [4.4 29.11] the light and the fog application in one pass (the draws / barriers / the sort's hook call it)
 COMMON="$COMMON dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c"   # [3.6б 27.11] runs merged into indirect multi-draws + their SPIR-V rewrite
 COMMON="$COMMON dm/host/hle_etr_vkn_pre2.c"   # [5.4 30.11] the shading draws of surfaces hidden for a while as series (the draws / the vis / the sort hook call it)
+COMMON="$COMMON dm/host/hle_etr_vkn_hiz.c dm/gfx/vkn/vkn_hiz.c"   # [5.4г 1.12] the two-phase pre-pass (the loop / pre2 / merge / draws / vis call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_rec1.c"   # [5.15 30.11] own-loop draws through the merged pipeline with their record (the draws call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_tricull.c"   # [3.15 26.11] the pre-pass without the culling geometry stage
 COMMON="$COMMON dm/host/hle_etr_vkn_nonvn.c"   # [3.4] the path without NVN (hle_etr_vkn.c boots / installs it at =1)

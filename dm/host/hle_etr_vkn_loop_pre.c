@@ -45,6 +45,10 @@ void etr_vkn_wrap_draw_c(void *st, const void *rec, const void *P, const void *p
 int etr_vkn_wrap_hooked(void) __attribute__((weak));
 void *etr_vkn_direct_hook(void *hook) __attribute__((weak));   // [1.1]
 uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
+void etr_vkn_hiz_loop_begin(const uint8_t *arg, int w) __attribute__((weak));   // [5.4г 1.12] hle_etr_vkn_hiz.c: the two-phase pre-pass
+void etr_vkn_hiz_surf(uint32_t lo, uint32_t idx, uint64_t r1) __attribute__((weak));
+void etr_vkn_hiz_surf_end(void) __attribute__((weak));
+void etr_vkn_hiz_loop_end(uint8_t *ctx) __attribute__((weak));
 
 static uint8_t *g_base;
 static int g_mode, g_on, g_vok;
@@ -65,8 +69,12 @@ static inline void *cell(uint32_t c) { return __atomic_load_n((void **)(g_base +
 static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
 static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e);
 void etr_vkn_lpre_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
-    if (o == &g_real && g_preorder && e - s > 1 && po_run(o, w, ctx, arg, s, e)) return;   // [5.14 30.11] DM_VK_NATIVE_PREORDER
-    run_plain(o, w, ctx, arg, s, e);
+    // [5.4г 1.12] the real loop: each surface's draws carry its record's entity / world surface to the two-phase pre-pass (hle_etr_vkn_hiz.c),
+    // the call's end is its boundary (phase 2 tested against the depth of phase 1)
+    const int hz = o == &g_real && etr_vkn_hiz_loop_begin && etr_vkn_hiz_loop_end;
+    if (hz) etr_vkn_hiz_loop_begin(arg, w);
+    if (!(o == &g_real && g_preorder && e - s > 1 && po_run(o, w, ctx, arg, s, e))) run_plain(o, w, ctx, arg, s, e);   // [5.14 30.11] DM_VK_NATIVE_PREORDER
+    if (hz) etr_vkn_hiz_loop_end(ctx);
 }
 static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg, int64_t s, int64_t e) {
     const uint8_t *L = PTR(arg, 0x18), *list = PTR(arg, 0x68);
@@ -120,7 +128,9 @@ static void run_plain(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t 
         const uint32_t slot = slotw & 0x3fff;
         if (slot) { o->reset((void *)(uintptr_t)U64(ctx, 0x6c8), 1); nc++; }
         const uint8_t *P2 = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)(U32(e24, 0) >> 22), 0x60);
+        if (o == &g_real && etr_vkn_hiz_surf) etr_vkn_hiz_surf(lo2, (uint32_t)(q0 >> 16 & 0x3ffff), q1);   // [5.4г]
         o->drawc(st, e24, P2, par, n, geo, U64(P2, 0), slotw);
+        if (o == &g_real && etr_vkn_hiz_surf_end) etr_vkn_hiz_surf_end();
         if (slot) o->report((void *)(uintptr_t)U64(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)slot << 5));
     }
     if (o != &g_real) return;   // (counted once: not the journal runs of =2)
@@ -278,7 +288,9 @@ static int po_run(const etr_lpre_ops *o, int w, uint8_t *ctx, const uint8_t *arg
             const uint8_t *e24 = PTR(L, 0x24b0) + 12 * (size_t)idx;
             if (slot) { o->reset((void *)(uintptr_t)U64(ctx, 0x6c8), 1); nc++; }
             const uint8_t *P2 = PTR(PTR(g_base, G_PROGT) + 0x68 * (size_t)(U32(e24, 0) >> 22), 0x60);
+            if (etr_vkn_hiz_surf) etr_vkn_hiz_surf(lo, idx, q1);   // [5.4г] (po_run is the real loop only)
             o->drawc(st, e24, P2, par, (int32_t)(q0 >> 52 & 0xff), geo, U64(P2, 0), slotw);
+            if (etr_vkn_hiz_surf_end) etr_vkn_hiz_surf_end();
             if (slot) o->report((void *)(uintptr_t)U64(ctx, 0x6c8), 1, U64(g_base, G_REPB) + ((uint64_t)slot << 5));
         }
         // leave what the engine's order leaves: the word, the view slot (0x410 marked when it differs), the binding in force
