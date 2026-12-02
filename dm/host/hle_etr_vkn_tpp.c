@@ -294,7 +294,7 @@ int etr_vkn_tpp_install(uint8_t *base, uint64_t size) {
     g_base = base;
     g_mode = env_int("DM_VK_NATIVE_TPP", 0); if (g_mode < 0 || g_mode > 2) g_mode = 0;
     const char *px = getenv("DM_VK_NATIVE_TPP_PXT"); if (px && *px) { g_pxt = strtof(px, NULL); if (!(g_pxt > 0)) g_pxt = 4.0f; }
-    g_bias = env_int("DM_VK_NATIVE_LODBIAS", 0); if (g_bias < 0 || g_bias > 2) g_bias = 0;
+    g_bias = env_int("DM_VK_NATIVE_LODBIAS", 1); if (g_bias < 0 || g_bias > 2) g_bias = 1;   // [owner 2.12] default 1: "leave it on, weak devices will gain" (s66 stand GPU -1.6, play67 combat -0.3..0.4; no visible difference); =0 = the engine choice
     atomic_store(&m_cur, -1);
     if (g_bias) {
 #if defined(__aarch64__) && !defined(DM_HOST_TEST)
