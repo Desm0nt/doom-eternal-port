@@ -257,12 +257,18 @@ static void register_gates(module_t *m, const char *dir) {
     char path[1024], line[256]; snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
     FILE *f = fopen(path, "r");
     int ng = 0;
+    // [6.3] the counter-read blocks (cntpct / cntvct) of this module, for DM_NATIVE_TIME (hle_ntime.c)
+    static uint64_t tret[1024]; static int treg[1024]; int nt = 0;
     if (f) {
         unsigned long ret, orig; char kind[16]; int arg;
         while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) { gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++; }
+            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) {
+                gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++;
+                if ((!strcmp(kind, "cntpct") || !strcmp(kind, "cntvct")) && nt < 1024) { tret[nt] = (uint64_t)m->base + ret; treg[nt++] = arg; }
+            }
         fclose(f);
     }
+    { void dm_ntime_patch_gates(const char *mod, const uint64_t *ret, const int *reg, int n); dm_ntime_patch_gates(m->name, tret, treg, nt); }
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, (unsigned long)(unsigned)g_key18, (unsigned long)(unsigned)g_keytls, (unsigned long)(unsigned)g_keytlr, (unsigned long)(unsigned)g_keygate);   // 同上：bionic 的 pthread_key_t 是 int | as above: bionic pthread_key_t is int
 }
 

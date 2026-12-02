@@ -43,6 +43,9 @@ enum { ETR_SHC_NR = 24, ETR_SHC_NT = 8 };   // input ranges / sampled images a d
 // why a draw cannot be checked (the census names them)
 enum { ETR_SHC_B_OK, ETR_SHC_B_INDIRECT, ETR_SHC_B_VIS, ETR_SHC_B_FSSTORE, ETR_SHC_B_GS, ETR_SHC_B_HEAP, ETR_SHC_B_TABLE, ETR_SHC_B_GPUW,
        ETR_SHC_B_BUSY, ETR_SHC_B_BUDGET, ETR_SHC_B_ATLAS, ETR_SHC_B_PIPE, ETR_SHC_B_NORES, ETR_SHC_B_N };
+// [Р10 3.12] what a draw reads from a range of game memory (the census names who wrote a "gpu-written" one), and who wrote a range
+enum { ETR_SHC_R_OTHER, ETR_SHC_R_UNIFORM, ETR_SHC_R_STORAGE, ETR_SHC_R_VERTEX, ETR_SHC_R_INDEX, ETR_SHC_R_N };
+enum { ETR_SHC_W_OTHER, ETR_SHC_W_DISPATCH, ETR_SHC_W_FILL, ETR_SHC_W_COPY, ETR_SHC_W_FSSTORE, ETR_SHC_W_CULL, ETR_SHC_W_N };
 
 int etr_vkn_shc_mode(void);
 void etr_vkn_shc_install(void);   // hle_etr_vkn.c at DM_VK_NATIVE=1: the switches, one log line
@@ -53,14 +56,30 @@ void etr_vkn_shc_install(void);   // hle_etr_vkn.c at DM_VK_NATIVE=1: the switch
 vkn_img *etr_vkn_shc_atlas(int ctx, etr_vkn_rec *r);
 typedef struct etr_vkn_shc_h {
     uint64_t a, b, bytes; uint8_t bad;                      // the hash lanes, game bytes hashed, why not checkable (ETR_SHC_B_*)
+    // [Р10 3.12] fin: etr_vkn_shc_h_end done (the ranges checked against the registry FIRST, hashed only when all are clean - no bytes are
+    // hashed for a draw that is not checkable anyway); samp / sr: the draw samples the atlas inside sr (a depth copy of a known region);
+    // wr: the texels the draw can write (scissor and, for triangles, the viewport + 1; has_wr 0 = the page rectangle); la / lb / lbad: =2
+    // only - the lanes with the GPU-written ranges hashed too (their bytes as the CPU sees them now: a frame or two old) - "would the page
+    // be kept if GPU-written ranges were trusted"; gw_*: the first GPU-written range (what read it, who wrote it, how big the written range)
+    uint8_t fin, samp, has_wr, lbad, gw_read, gw_wmask, rk[ETR_SHC_NR];
+    VkRect2D sr, wr; uint64_t la, lb, gw_wsize, vfoot, vfull;
     uint32_t nr, nt; uint64_t lo[ETR_SHC_NR], hi[ETR_SHC_NR]; vkn_img *tex[ETR_SHC_NT]; uint32_t tseq[ETR_SHC_NT];   // the late check's inputs
 } etr_vkn_shc_h;
 void etr_vkn_shc_h_begin(etr_vkn_shc_h *h);
 void etr_vkn_shc_h_u64(etr_vkn_shc_h *h, uint64_t v);
 void etr_vkn_shc_h_bytes(etr_vkn_shc_h *h, const void *p, uint64_t n);   // plain bytes (packet state)
 void etr_vkn_shc_h_mem(etr_vkn_shc_h *h, const void *p, uint64_t n);     // game memory the GPU reads: its bytes + the GPU-write check
+void etr_vkn_shc_h_mem_k(etr_vkn_shc_h *h, const void *p, uint64_t n, int kind);   // [Р10 3.12] the same, kind = ETR_SHC_R_*
 void etr_vkn_shc_h_tex(etr_vkn_shc_h *h, vkn_img *im);                    // a sampled image: identity + write counter
 void etr_vkn_shc_h_bad(etr_vkn_shc_h *h, int why);
+// [Р10 3.12] the draw samples the atlas: sr = the texels it reads (its write rectangle moved by the copy's offset), NULL = not known
+// (not checkable: ETR_SHC_B_ATLAS); wr = the texels it can write. h_end: the registry check of every range, then their bytes (once).
+// etr_vkn_shc_hold ends h itself when the caller did not. vtx: the bytes of the vertex streams the draw reads (index range) / bound.
+void etr_vkn_shc_h_samples(etr_vkn_shc_h *h, const VkRect2D *sr);
+void etr_vkn_shc_h_wrect(etr_vkn_shc_h *h, const VkRect2D *wr);
+void etr_vkn_shc_h_vtx(etr_vkn_shc_h *h, uint64_t foot, uint64_t full);
+void etr_vkn_shc_h_end(etr_vkn_shc_h *h);
+int etr_vkn_shc_sample_mode(void);   // DM_VK_NATIVE_SHCACHE_SAMPLE (1: depth copies of the atlas held as page items; 0: written outside)
 // Hold a draw of ctx (recorded into cb of r, into atlas, touching rect): 1 = held (the caller records nothing); 0 = record it now (the
 // cache flushed what it held first and counts the draw as a write outside it).
 int etr_vkn_shc_hold(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, vkn_img *atlas, const etr_vkn_pkt *p, const etr_vkn_shc_h *h, const VkRect2D *rect);
@@ -86,6 +105,7 @@ void etr_vkn_shc_rec_begin(int ctx, uint32_t slot);   // a recording of ctx bega
 
 // ---- GPU writers of game memory (hle_etr_vkn_comp.c storage bindings, _rec_ops.c fills / copies, _draw.c fragment storage) ----
 void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n);
+void etr_vkn_shc_gpu_wrote_k(uint64_t addr, uint64_t n, int kind);   // [Р10 3.12] kind = ETR_SHC_W_* (the census names the writers)
 void etr_vkn_shc_frame_end(uint64_t frame);   // every present (hle_etr_vkn_pass.c etr_vkn_pass_frame_end)
 void etr_vkn_shc_census(void);                // every 10 s
 

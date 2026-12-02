@@ -8,6 +8,7 @@
 #include "dm.h"
 #include "hle.h"
 #include "hle_svc_census.h"   // [6.1 3.12]
+#include "hle_ntime.h"
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -330,6 +331,80 @@ static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapp
     uint64_t hi = alias_run_end(p, g_alias_cap >> 12, *mapped);
     *base = (uintptr_t)g_alias + (lo << 12); *size = (hi - lo) << 12;
 }
+#ifdef DM_GAME_ETERNAL
+// [ETERNAL 6.5, 3.12; from DOS2 433db3d9 + c814bda3, KB HLE-43] The game's VAMM maps and unmaps physical memory in the alias region
+// (MapPhysicalMemory / UnmapPhysicalMemory) while it loads and, per the DM_ALIAS_FRESH note below, every frame. Here: an Unmap gives the
+// pages a fresh private mapping (mmap MAP_FIXED, PROT_NONE: a syscall, the pages freed) and the next Map opens them (mprotect) and the
+// guest's first touch faults in a zeroed page every 4 KiB. DOS2 had the same shape (a level load: 300 map / unmap cycles a second of
+// ~7 MB, 23 GB zeroed through faults; keeping the pages took its load from 32-34 s to 21.8 s).
+// DM_ALIAS_KEEP_MB (default 256, as DOS2; 0 = off): an Unmap of private pages leaves them resident and accessible (no mmap, no fault later)
+// while the kept pages total at most that much; QueryMemory still reports them free (g_alias_bits). The next Map of them takes the usual
+// path (mprotect read-write, the same tracker contract as before) and alias_initialize clears them with one memset (their host pages stay
+// "exposed"). Pages an NVN physical pool ever put on a memfd (g_alias_shared) are never kept: the fresh mapping detaches them (audit 30.10).
+// Beyond the cap an Unmap takes the fresh path as before. A guest write into unmapped memory no longer faults (Horizon would fault).
+// DM_ALIAS_STAT_S (default 10, 0 = off): one line "[mem] alias N s: ..." per window with calls: maps / unmaps (calls, MB), MB newly
+// committed, memset MB and ms, the remap syscalls' ms, kept MB, unmaps kept / maps that reused kept pages, mapped now, calls by size.
+static _Atomic uint64_t g_alias_zeroed;   // bytes alias_initialize cleared with memset
+#define ALIAS_ZEROED(n) atomic_fetch_add_explicit(&g_alias_zeroed, (uint64_t)(n), memory_order_relaxed)
+static uint64_t *g_alias_keep;            // one bit per host page: unmapped by the guest but kept resident and accessible (g_map_lock)
+static uint64_t g_alias_kept, g_alias_keep_cap;   // bytes kept now / the cap (0 = off)
+static unsigned long long g_alias_nkeep, g_alias_nreuse, g_alias_nkeep_full, g_alias_nkeep_shared;
+static uint64_t g_als_win_ns;             // DM_ALIAS_STAT_S in ns (0 = off)
+static struct { uint64_t t0, nmap, nunmap, bmap, bnew, bunmap, zero0, zns, rns, sz[6], kept_calls, reuse_calls; } g_als;
+static void alias_keep_init(void) {   // g_map_lock held
+    static int done; if (done) return; done = 1;
+    const char *e = getenv("DM_ALIAS_KEEP_MB"); long mb = e && *e ? atol(e) : 256;
+    if (mb > 0) { g_alias_keep = calloc(g_alias_cap / (size_t)getpagesize() / 64 + 1, sizeof *g_alias_keep); if (!g_alias_keep) mb = 0; }
+    g_alias_keep_cap = mb > 0 ? (uint64_t)mb << 20 : 0;
+    const char *w = getenv("DM_ALIAS_STAT_S"); long ws = w && *w ? atol(w) : 10;
+    g_als_win_ns = ws > 0 ? (uint64_t)ws * 1000000000ull : 0;
+    LOG("[mem] UnmapPhysicalMemory keeps up to %ld MB resident for the next MapPhysicalMemory (DM_ALIAS_KEEP_MB, 0 = every unmap gives the pages back); "
+        "alias line every %ld s (DM_ALIAS_STAT_S, 0 = off)", mb > 0 ? mb : 0L, ws > 0 ? ws : 0L);
+}
+static void alias_stat(int commit, uint64_t size, int64_t changed, uint64_t zns, uint64_t rns) {   // g_map_lock held
+    if (!g_als_win_ns) return;
+    const uint64_t t = now_ns();
+    if (!g_als.t0) { g_als.t0 = t; g_als.zero0 = atomic_load(&g_alias_zeroed); }
+    if (commit) { g_als.nmap++; g_als.bmap += size; g_als.bnew += (uint64_t)(changed > 0 ? changed : 0); }
+    else { g_als.nunmap++; g_als.bunmap += size; }
+    g_als.zns += zns; g_als.rns += rns;
+    g_als.sz[size < 0x10000 ? 0 : size < 0x100000 ? 1 : size < 0x400000 ? 2 : size < 0x1000000 ? 3 : size < 0x4000000 ? 4 : 5]++;
+    if (t - g_als.t0 < g_als_win_ns) return;
+    const uint64_t z = atomic_load(&g_alias_zeroed);
+    LOG("[mem] alias %.0f s: map %llu calls / %.1f MB (%.1f MB not mapped before), unmap %llu / %.1f MB, memset %.1f MB in %.1f ms, remap syscalls %.1f ms, "
+        "mapped now %.0f MB; kept resident %.1f MB of %llu (unmaps kept %llu, maps reusing kept pages %llu; total kept %llu, reused %llu, over the cap %llu, shared pages %llu); "
+        "calls by size <64K %llu <1M %llu <4M %llu <16M %llu <64M %llu more %llu",
+        (t - g_als.t0) / 1e9, (unsigned long long)g_als.nmap, g_als.bmap / 1048576.0, g_als.bnew / 1048576.0, (unsigned long long)g_als.nunmap, g_als.bunmap / 1048576.0,
+        (z - g_als.zero0) / 1048576.0, g_als.zns / 1e6, g_als.rns / 1e6, atomic_load(&g_alias_mapped) / 1048576.0,
+        g_alias_kept / 1048576.0, (unsigned long long)(g_alias_keep_cap >> 20), (unsigned long long)g_als.kept_calls, (unsigned long long)g_als.reuse_calls,
+        g_alias_nkeep, g_alias_nreuse, g_alias_nkeep_full, g_alias_nkeep_shared,
+        (unsigned long long)g_als.sz[0], (unsigned long long)g_als.sz[1], (unsigned long long)g_als.sz[2], (unsigned long long)g_als.sz[3], (unsigned long long)g_als.sz[4], (unsigned long long)g_als.sz[5]);
+    memset(&g_als, 0, sizeof g_als); g_als.t0 = t; g_als.zero0 = z;
+}
+// g_map_lock held, before the bitmap update. Unmap: keep [mlo, mhi) resident if no page of it is (or was) on a shared memfd and the cap
+// allows; returns 1 = kept (the caller skips the remap). Map: the kept pages of the range leave the cache (the usual Map path follows).
+static int alias_keep(int commit, uintptr_t mlo, uintptr_t mhi) {
+    alias_keep_init();
+    if (!g_alias_keep_cap || mhi <= mlo) return 0;
+    const uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t h0 = (mlo - (uintptr_t)g_alias) / pg, h1 = (mhi - (uintptr_t)g_alias) / pg;
+    if (commit) {
+        uint64_t nk = 0;
+        for (uint64_t h = h0; h < h1; ++h) if (g_alias_keep[h >> 6] & (UINT64_C(1) << (h & 63))) { nk++; g_alias_keep[h >> 6] &= ~(UINT64_C(1) << (h & 63)); }
+        g_alias_kept -= nk * pg < g_alias_kept ? nk * pg : g_alias_kept;
+        if (nk) { g_alias_nreuse++; g_als.reuse_calls++; }
+        return 0;
+    }
+    for (uint64_t h = h0; h < h1; ++h) if ((g_alias_shared[h >> 6] >> (h & 63)) & 1) { g_alias_nkeep_shared++; return 0; }
+    uint64_t add = 0;   // host pages of the range still mapped (an Unmap may also cover pages already unmapped: those stay as they are)
+    for (uint64_t h = h0; h < h1; ++h) if (!(g_alias_keep[h >> 6] & (UINT64_C(1) << (h & 63))) && alias_unmapped(h * pg, pg) < (int64_t)(pg >> 12)) add += pg;
+    if (g_alias_kept + add > g_alias_keep_cap) { g_alias_nkeep_full++; return 0; }
+    for (uint64_t h = h0; h < h1; ++h) if (!(g_alias_keep[h >> 6] & (UINT64_C(1) << (h & 63))) && alias_unmapped(h * pg, pg) < (int64_t)(pg >> 12)) g_alias_keep[h >> 6] |= UINT64_C(1) << (h & 63);
+    g_alias_kept += add; g_alias_nkeep++; g_als.kept_calls++;
+    return 1;
+}
+#else
+#define ALIAS_ZEROED(n) ((void)0)
+#endif
 // Zero the pages of [off, off+size) that are not mapped yet but whose host page was opened before (never-opened pages are still the
 // mmap's zero pages)
 static void alias_initialize(uint64_t off, size_t size) {
@@ -344,12 +419,12 @@ static void alias_initialize(uint64_t off, size_t size) {
                 uint64_t host = q / ratio, stop = (host + 1) * ratio;
                 if (stop > next) stop = next;
                 if (!(g_alias_exposed[host >> 6] & (UINT64_C(1) << (host & 63)))) {
-                    if (clear < q) memset(g_alias + (clear << 12), 0, (q - clear) << 12);
+                    if (clear < q) { memset(g_alias + (clear << 12), 0, (q - clear) << 12); ALIAS_ZEROED((q - clear) << 12); }
                     clear = stop;
                 }
                 q = stop;
             }
-            if (clear < next) memset(g_alias + (clear << 12), 0, (next - clear) << 12);
+            if (clear < next) { memset(g_alias + (clear << 12), 0, (next - clear) << 12); ALIAS_ZEROED((next - clear) << 12); }
         }
         p = next;
     }
@@ -594,8 +669,12 @@ static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
         // matches the writable pages and contents are re-read); Unmapped pages are unreachable anyway.
         static int prep = -1; if (prep < 0) { const char *e = getenv("DM_ALIAS_PREP"); prep = e ? atoi(e) : 0; }   /* default OFF: =1 on 31.10 turned the level black (HUD only) */
         if (prep == 1 && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo);
+        const int kept = changed && mhi > mlo ? alias_keep(commit, mlo, mhi) : 0;   // [6.5] DM_ALIAS_KEEP_MB: an Unmap kept resident skips the remap
+        const uint64_t rt0 = now_ns();
+#else
+        const int kept = 0;
 #endif
-        if (changed && mhi > mlo) {
+        if (changed && mhi > mlo && !kept) {
 #ifdef DM_GAME_ETERNAL
             // [ETERNAL] Unmap: a fresh private anonymous mapping instead of PROT_NONE + MADV_FREE. MADV_FREE keeps the old bytes until the
             // kernel reclaims them (and a page that once held a physical NVN pool stays a MAP_SHARED memfd mapping, where neither
@@ -634,7 +713,13 @@ static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
             if (!commit) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
             }
         }
+#ifdef DM_GAME_ETERNAL
+        const uint64_t rns = now_ns() - rt0;
+#endif
         if (commit && changed) { dm_hostwrite_log(a, size, 7); alias_initialize(off, size); }   // newly committed pages read as zero, as on Horizon
+#ifdef DM_GAME_ETERNAL
+        alias_stat(commit, size, changed, now_ns() - rt0 - rns, rns);   // [6.5] the "[mem] alias" line
+#endif
 #ifdef DM_GAME_ETERNAL
         if (prep == 2 && commit && changed && mhi > mlo) dm_guest_write_prepare((void *)mlo, mhi - mlo);
 #endif
@@ -728,7 +813,7 @@ static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
         if (regs[0] & 0x80000000ull) return 0;   // 仅通知，可继续 | notification only, can continue
         _exit(42);
     }
-    case 0x1E: guest_clock_read_wait(); regs[0] = 0; regs[1] = guest_ns() * 12 / 625; return 0;   // GetSystemTick
+    case 0x1E: guest_clock_read_wait(); regs[0] = 0; regs[1] = dm_guest_tick(); if (dm_ntime_census_on()) dm_ntime_count_svc(); return 0;   // GetSystemTick ([6.3] the same tick as the counter reads)
     case 0x27: {  // OutputDebugString(str, len)
         if (g_flag.dbg) fprintf(stderr, "[guest] %.*s\n", (int)regs[1], (char *)regs[0]);
         regs[0] = 0; return 0;
@@ -1476,6 +1561,7 @@ static void eternal_render_handoff_patch(module_t *m) {
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
+    { void dm_etr_jobs_patch(module_t *m); dm_etr_jobs_patch(m); }   // [6.7] job worker layout DM_JOB_THREADS (default 0 = Switch) + DM_JOB_CENSUS (hle_etr_jobs.c)
     { void dm_eternal_gprintf_patch(void); dm_eternal_gprintf_patch(); }   // [replay 27.11] console Printf anchors (hle_eternal_ui.c; only with DM_TOUCH_REPLAY / _RECORD / DM_ANCHORS / DM_GAME_LOG)
     eternal_render_handoff_patch(m);
     eternal_phase_completion_patch(m);

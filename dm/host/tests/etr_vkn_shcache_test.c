@@ -41,6 +41,7 @@ static void gpu_draw(const etr_vkn_pkt *p) {
     for (uint32_t y = (uint32_t)s.offset.y; y < (uint32_t)s.offset.y + s.extent.height && y < AH; y++)
         for (uint32_t x = (uint32_t)s.offset.x; x < (uint32_t)s.offset.x + s.extent.width && x < AW; x++) {
             const uint16_t d = (uint16_t)p->count;
+            if ((uintptr_t)p->pipe == 3) { if (y + d < AH) g_atlas_px[y][x] = g_atlas_px[y + d][x]; continue; }   // [Р10 3.12] a page restore: copy from count rows below
             if ((uintptr_t)p->pipe == 1) g_atlas_px[y][x] = d; else if (d < g_atlas_px[y][x]) g_atlas_px[y][x] = d;
         }
 }
@@ -300,6 +301,141 @@ static void test_clear(void) {
     g_sc = (VkRect2D){{0, 0}, {64, 64}};
 }
 
+// ---- [Р10 3.12] the engine's page restores: a copy of the page from the static region (rows 32..63) below it, then the casters
+static int draw_copy(int x, int y, int w, int h_, int dy) {
+    etr_vkn_pkt p; memset(&p, 0, sizeof p);
+    p.pipe = (VkPipeline)(uintptr_t)3; p.count = (uint32_t)dy; p.dv.sc = (VkRect2D){{x, y}, {(uint32_t)w, (uint32_t)h_}};
+    vkn_img *a = etr_vkn_shc_atlas(ETR_SHC_CTX, R);
+    if (!a) { gpu_draw(&p); return 0; }
+    const dr d = {3, dy, x, y, w, h_, 0, 0};
+    etr_vkn_shc_h h; sig_of(&d, &h);
+    const VkRect2D sr = {{x, y + dy}, {(uint32_t)w, (uint32_t)h_}};
+    etr_vkn_shc_h_samples(&h, &sr);
+    if (etr_vkn_shc_hold(ETR_SHC_CTX, R, CB, a, &p, &h, &p.dv.sc)) return 1;
+    gpu_draw(&p); return 0;
+}
+static void static_fill(int base) { for (int y = 32; y < 64; y++) for (int x = 0; x < AW; x++) g_atlas_px[y][x] = (uint16_t)(base + x + y); }
+static void scene_s(int d_a, int d_b, int barrier_after_copies) {
+    const dr ca = {2, d_a, 0, 0, 32, 32, 1, 0}, cb = {2, d_b, 32, 0, 32, 32, 2, 0};
+    draw_copy(0, 0, 32, 32, 32); draw_copy(32, 0, 32, 32, 32);
+    if (barrier_after_copies) etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_BARRIER);
+    draw(&ca); draw(&cb);
+}
+static void reference_s(int d_a, int d_b) {
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) {
+        const uint16_t s = g_atlas_px[y + 32][x], d = (uint16_t)(x < 32 ? d_a : d_b);
+        g_ref_px[y][x] = d < s ? d : s;
+    }
+}
+static void test_sample(void) {
+    reset(ETR_SHC_ON); static_fill(500);
+    uint64_t f = 0;
+    frame_begin(); scene_s(600, 700, 0); frame_close(++f);
+    reference_s(600, 700);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("samp_held"), 2); CHECK_EQ(etr_vkn_shc_stat("dirty"), 0);
+    // the same frame: both pages kept with their restores; a barrier after the copies changes nothing (no held draw writes a source)
+    g_emits = 0; g_begins = 0;
+    frame_begin(); scene_s(600, 700, 1); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0); CHECK_EQ(g_begins, 0); CHECK_EQ(etr_vkn_shc_stat("samp_kept"), 2); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 2);
+    // page B's caster moves: B drawn (restore + caster, the barrier after the copies made again after the emission), A kept
+    g_emits = 0; memcpy(g_mem[2], "moved", 5);
+    frame_begin(); scene_s(600, 550, 1); frame_close(++f);
+    reference_s(600, 550);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK_EQ(etr_vkn_shc_stat("samp_kept"), 3); CHECK(etr_vkn_shc_stat("samp_bar") >= 1);
+    // the static region under page A changes by another context (its write counter): everything drawn, the picture follows the source
+    for (int y = 32; y < 64; y++) for (int x = 0; x < 32; x++) g_atlas_px[y][x] = (uint16_t)(400 + y);
+    g_atlas.wseq++;
+    g_emits = 0; frame_begin(); scene_s(600, 550, 0); frame_close(++f);
+    reference_s(600, 550);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4);
+    g_emits = 0; frame_begin(); scene_s(600, 550, 0); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0);
+    // our own other sequence writes the source of A (a static page drawn again after a compute): A's copy is drawn next frame
+    for (int k = 0; k < 2; k++) {
+        g_emits = 0; frame_begin(); scene_s(600, 550, 0);
+        etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_OUTSIDE);
+        { const dr st = {1, 300 + k, 0, 40, 8, 8, 3, 0}; memcpy(g_mem[3], &k, sizeof k); draw(&st); }
+        frame_close(++f);
+    }
+    g_emits = 0; frame_begin(); scene_s(600, 550, 0); frame_close(++f);   // (the static draw stopped: its last write is newer than A's reference)
+    reference_s(600, 550);
+    CHECK(same_picture()); CHECK(g_emits >= 2); CHECK(etr_vkn_shc_stat("samp_ev") >= 1);
+    g_emits = 0; frame_begin(); scene_s(600, 550, 0); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0);
+    // RAW: a held draw writes the source of a copy that follows: the copy is not held (recorded after the held draws, as before)
+    {
+        const uint64_t raw0 = etr_vkn_shc_stat("samp_raw");
+        g_emits = 0; frame_begin();
+        { const dr st = {1, 333, 0, 40, 8, 8, 0, 0}; draw(&st); }
+        CHECK_EQ(draw_copy(0, 0, 32, 32, 32), 0);
+        { const dr ca = {2, 600, 0, 0, 32, 32, 1, 0}; draw(&ca); }
+        frame_close(++f);
+        CHECK_EQ(etr_vkn_shc_stat("samp_raw"), raw0 + 1);
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) { const uint16_t s = g_atlas_px[y + 32][x]; g_ref_px[y][x] = 600 < s ? 600 : s; }
+        int ok = 1; for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (g_atlas_px[y][x] != g_ref_px[y][x]) ok = 0;
+        CHECK(ok); CHECK(g_atlas_px[40][0] == 333 && g_atlas_px[8][0] == (333 < 600 ? 333 : 600));
+    }
+    // WAR: a held copy, then a held draw over its source: the copy is decided first (it reads the old source), the write after it
+    {
+        static_fill(500);
+        const uint64_t war0 = etr_vkn_shc_stat("samp_war");
+        frame_begin();
+        draw_copy(0, 0, 32, 32, 32);
+        etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_BARRIER);
+        { const dr st = {1, 222, 0, 32, 32, 32, 0, 0}; draw(&st); }
+        frame_close(++f);
+        CHECK_EQ(etr_vkn_shc_stat("samp_war"), war0 + 1);
+        int ok = 1; for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (g_atlas_px[y][x] != (uint16_t)(500 + x + y + 32)) ok = 0;
+        CHECK(ok); CHECK_EQ(g_atlas_px[40][3], 222);
+    }
+    // a copy whose source overlaps its own page: held (in order) but never kept
+    {
+        static_fill(500);
+        const uint64_t self0 = etr_vkn_shc_stat("samp_self");
+        for (int k = 0; k < 3; k++) { g_emits = 0; frame_begin(); draw_copy(0, 0, 32, 32, 16); frame_close(++f); }
+        CHECK_EQ(etr_vkn_shc_stat("samp_self"), self0 + 3); CHECK_EQ(g_emits, 1);
+    }
+    // DM_VK_NATIVE_SHCACHE_SAMPLE=0 is the draw side's: a copy without a known source is not checkable
+    { etr_vkn_shc_h h; etr_vkn_shc_h_begin(&h); etr_vkn_shc_h_samples(&h, NULL); CHECK_EQ(h.bad, ETR_SHC_B_ATLAS); }
+}
+// [Р10 3.12] the registry is checked before any byte is hashed; the census names who wrote a GPU-written range; =2 tells whether the page
+// would be kept with the GPU-written bytes trusted
+static void test_gpuw_census(void) {
+    reset(ETR_SHC_ON);
+    uint64_t f = 0;
+    frame_begin();
+    etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_DISPATCH);
+    const uint64_t hb0 = etr_vkn_shc_stat("hash_b");
+    {   // two ranges, the GPU-written one last: no byte hashed for this draw
+        etr_vkn_pkt p; memset(&p, 0, sizeof p); p.pipe = (VkPipeline)(uintptr_t)2; p.count = 100; p.dv.sc = (VkRect2D){{0, 0}, {32, 32}};
+        etr_vkn_shc_h h; etr_vkn_shc_h_begin(&h);
+        etr_vkn_shc_h_mem_k(&h, g_mem[0], 256, ETR_SHC_R_UNIFORM); etr_vkn_shc_h_mem_k(&h, g_mem[1], 256, ETR_SHC_R_VERTEX);
+        etr_vkn_shc_h_end(&h);
+        CHECK_EQ(h.bad, ETR_SHC_B_GPUW); CHECK_EQ(h.gw_read, ETR_SHC_R_VERTEX); CHECK_EQ(h.gw_wmask, 1u << ETR_SHC_W_DISPATCH); CHECK_EQ(h.gw_wsize, 256);
+        CHECK_EQ(etr_vkn_shc_stat("hash_b"), hb0);
+        CHECK_EQ(etr_vkn_shc_hold(ETR_SHC_CTX, R, CB, etr_vkn_shc_atlas(ETR_SHC_CTX, R), &p, &h, &p.dv.sc), 1);
+    }
+    frame_close(++f);
+    CHECK_EQ(etr_vkn_shc_stat("gw_r_vertex"), 1); CHECK_EQ(etr_vkn_shc_stat("gw_w_dispatch"), 1); CHECK_EQ(etr_vkn_shc_stat("gw_small"), 1);
+    // the merged view of older frames keeps the writer's bits
+    for (int k = 0; k < 2; k++) { frame_begin(); frame_close(++f); }
+    {
+        etr_vkn_shc_h h; etr_vkn_shc_h_begin(&h); etr_vkn_shc_h_mem_k(&h, g_mem[1] + 8, 8, ETR_SHC_R_INDEX); etr_vkn_shc_h_end(&h);
+        CHECK_EQ(h.bad, ETR_SHC_B_GPUW); CHECK_EQ(h.gw_wmask, 1u << ETR_SHC_W_DISPATCH);
+    }
+    // =2: a GPU-written block whose bytes stay the same: the page would be kept if they were trusted (counted), drawn all the same
+    reset(ETR_SHC_VERIFY);
+    f = 0;
+    for (int k = 0; k < 3; k++) {
+        g_emits = 0; frame_begin();
+        etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_COPY);
+        scene(100, 200, 0); frame_close(++f);
+    }
+    CHECK_EQ(g_emits, 4); CHECK_EQ(etr_vkn_shc_stat("lag_kept"), 4); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 2);   // (2 frames: A by lag only, B by both)
+    g_emits = 0; memcpy(g_mem[1], "changed", 7); frame_begin(); etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_COPY); scene(100, 200, 0); frame_close(++f);
+    CHECK_EQ(etr_vkn_shc_stat("lag_kept"), 5);   // (A's bytes changed: B only)
+}
+
 static void test_verify(void) {
     reset(ETR_SHC_VERIFY);
     uint64_t f = 0;
@@ -329,6 +465,33 @@ static void test_random(void) {   // (reset by main before the other threads sta
     CHECK(kept0 > 50);
 }
 
+// [Р10 3.12] a random walk with the restores: casters move, the static region is drawn again by our own later sequence or written by
+// another context, barriers after the copies; the picture must be the cache-free one every frame
+static void test_random_s(void) {
+    reset(ETR_SHC_ON); static_fill(500);
+    uint32_t s = 777; uint64_t f = 0; int da = 600, db = 700; uint64_t kept0 = 0;
+    static uint16_t snap[32][AW];
+    for (int k = 0; k < 400; k++) {
+        if (rnd(&s) % 3 == 0) { da = 300 + (int)(rnd(&s) % 500); memcpy(g_mem[1], &da, sizeof da); }
+        if (rnd(&s) % 4 == 0) { db = 300 + (int)(rnd(&s) % 500); memcpy(g_mem[2], &db, sizeof db); }
+        const int ev = (int)(rnd(&s) % 12);
+        memcpy(snap, g_atlas_px[32], sizeof snap);   // (the source as the copies read it this frame)
+        frame_begin();
+        scene_s(da, db, ev == 1);
+        if (ev == 3) {   // our static page drawn again (another sequence, after a compute)
+            etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_OUTSIDE);
+            const int v = 350 + (int)(rnd(&s) % 400), x = (int)(rnd(&s) % 56), y = 32 + (int)(rnd(&s) % 24);
+            const dr st = {1, v, x, y, 8, 8, 3, 0}; memcpy(g_mem[3], &v, sizeof v); draw(&st);
+        }
+        frame_close(++f);
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) { const uint16_t d = (uint16_t)(x < 32 ? da : db); g_ref_px[y][x] = d < snap[y][x] ? d : snap[y][x]; }
+        if (!same_picture()) { CHECK(!"picture differs (restores)"); break; }
+        if (ev == 2) { g_atlas.wseq++; const int y = 32 + (int)(rnd(&s) % 32); for (int x = 0; x < 64; x++) g_atlas_px[y][x] = (uint16_t)(200 + (rnd(&s) % 600)); }   // a foreign write of the source
+        kept0 = etr_vkn_shc_stat("samp_kept");
+    }
+    CHECK(kept0 > 50);
+}
+
 static atomic_int g_stop;
 static void *census(void *a) { (void)a; while (!atomic_load(&g_stop)) { etr_vkn_shc_census(); (void)etr_vkn_shc_stat("held"); } return NULL; }
 static void *writer(void *a) { (void)a; uint64_t n = 0; while (!atomic_load(&g_stop)) { etr_vkn_shc_gpu_wrote(0x10000000ull + (n++ % 512) * 4096, 64); usleep(20); } return NULL; }
@@ -340,6 +503,9 @@ int main(void) {
     test_registry();
     test_verify();
     test_clear();   // [Р10 2.12]
+    test_sample();       // [Р10 3.12]
+    test_gpuw_census();  // [Р10 3.12]
+    test_random_s();     // [Р10 3.12]
     reset(ETR_SHC_ON);
     pthread_t t1, t2; atomic_store(&g_stop, 0);
     pthread_create(&t1, NULL, census, NULL); pthread_create(&t2, NULL, writer, NULL);

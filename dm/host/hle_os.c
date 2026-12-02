@@ -4,6 +4,7 @@
 // (The former 136 HLE entries for nn::os/mem/lmem/C++ ABI have been deleted: the SDK brings its own nn::os, and at load time not one of these entries was resolved and used.)
 #include <pthread.h>
 #include "hle.h"
+#include "hle_ntime.h"
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 
@@ -60,8 +61,47 @@ static int detclock_cfg(void) {
     static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0; c = g_gdet_step > 0; }
     return c;
 }
-static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
+// [ETERNAL 6.3, 3.12] DM_NATIVE_TIME=1 (hle_ntime.c): the wall clock under the guest clock is the CPU counter in 19.2 MHz ticks (the
+// guest's own unit), g_gfrozen / g_glag are in ticks and the rewritten gate blocks compute "counter - g_glag" themselves from the state
+// word published below; guest_ns() = ticks x 625 / 12. =0: the wall clock is now_ns() and g_gfrozen / g_glag are in ns, as before.
+// The clock starts at now_ns() either way (g_glag set at the first use), so host code that mixes guest_ns() and now_ns() sees the same values.
+static pthread_once_t g_gclk_once = PTHREAD_ONCE_INIT; static int g_gnt;
+static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
+static void gclk_publish(void) {   // under g_gfz_mu (or at set-up): the blocks take the gate while frozen / held / deterministic / counting
+    if (g_gnt) dm_ntime_publish(atomic_load(&g_glag), atomic_load(&g_gfz) || g_gfz_reasons || detclock_cfg() || dm_ntime_census_on());
+}
+static void gclk_init(void) {
+    g_gnt = dm_ntime_on();
+    if (!g_gnt) return;
+    pthread_mutex_lock(&g_gfz_mu);
+    const uint64_t r = dm_ntime_raw(), n = dm_ntime_ns_to_tick(now_ns());
+    atomic_store(&g_glag, r > n ? r - n : 0);
+    gclk_publish();
+    pthread_mutex_unlock(&g_gfz_mu);
+}
+static inline int gclk_ticks(void) { pthread_once(&g_gclk_once, gclk_init); return g_gnt; }
+static inline uint64_t gclk_raw(void) { return gclk_ticks() ? dm_ntime_raw() : now_ns(); }   // ticks or ns, the unit of g_gfrozen / g_glag
+// [6.3] g_gseq (odd while a freeze / thaw rewrites g_gfz / g_gfrozen / g_glag, under g_gfz_mu): a read that overlapped one is retried. Without
+// it a reader preempted between loading g_gfz and g_glag across a freeze and a thaw paired the new offset with an old state and saw the
+// clock step back by up to the frozen span (host test, the old code too: 5.4 ms under ASan)
+static _Atomic unsigned g_gseq;
+static uint64_t wall_guest_raw(void) {
+    for (;;) {
+        const unsigned s = atomic_load_explicit(&g_gseq, memory_order_acquire);
+        if (s & 1) continue;
+        const uint64_t v = atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : gclk_raw() - atomic_load(&g_glag);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&g_gseq, memory_order_relaxed) == s) return v;
+    }
+}
+static uint64_t wall_guest_ns(void) { const uint64_t v = wall_guest_raw(); return g_gnt ? dm_ntime_tick_to_ns(v) : v; }
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
+// The 19.2 MHz system counter the guest reads (the cntpct gates, svc GetSystemTick): =1 the tick value itself (the same number the
+// rewritten blocks compute), =0 guest_ns() x 12 / 625 as before
+uint64_t dm_guest_tick(void) {
+    if (atomic_load(&g_gdet_on)) return atomic_load(&g_gdet) * 12 / 625;
+    const uint64_t v = wall_guest_raw(); return g_gnt ? v : v * 12 / 625;
+}
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 // 进局对齐：前端 / 选角阶段出图帧数随真实时间变（装载在后台线程按墙钟推进），首帧起累计的客体时钟值因此每局不同——
 // 依赖绝对时刻的画面（如生命 / 法力球液面）在同拍仍不同（实测拍 E + 2 帧两遍差约 1.8 万像素，集中在两侧球位）。
@@ -94,20 +134,30 @@ void dm_guest_frame_tick(void) {
     }
     if (!atomic_load(&g_gfz)) { atomic_fetch_add(&g_gdet, g_gdet_step); dm_guest_clock_advanced(); }
 }
-static void guest_clock_freeze_apply(int on) {
-    if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
-    else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
+static void guest_clock_freeze_apply(int on) {   // under g_gfz_mu
+    if (on && !atomic_load(&g_gfz)) {
+        if (gclk_ticks()) dm_ntime_publish(0, 1);   // [6.3] the blocks go to the gate first, then the value freezes
+        atomic_fetch_add_explicit(&g_gseq, 1, memory_order_acq_rel);
+        atomic_store(&g_gfrozen, gclk_raw() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1);
+        atomic_fetch_add_explicit(&g_gseq, 1, memory_order_release);
+    }
+    else if (!on && atomic_load(&g_gfz)) {
+        atomic_fetch_add_explicit(&g_gseq, 1, memory_order_acq_rel);
+        atomic_store(&g_glag, gclk_raw() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0);
+        atomic_fetch_add_explicit(&g_gseq, 1, memory_order_release);
+    }
 }
 // 冻结有几个互不相干的原因（0 测试用的冻结拍 / 读取画面，1 App 在后台，2 系统键盘弹着）：任一成立就冻结，全部解除才放行——
 // 否则「键盘弹着时切后台再回来」会被回前台那次解冻提前放开
 // Freezing has several unrelated reasons (0 freeze tick for testing / loading screen, 1 App in background, 2 system keyboard up): freeze if any holds, release only when all are lifted --
 // otherwise "switch to background and back while the keyboard is up" would be released early by the unfreeze on returning to foreground
-static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
 void guest_clock_freeze_for(int reason, int on) {
+    (void)gclk_ticks();   // set up outside the lock (gclk_init takes it)
     pthread_mutex_lock(&g_gfz_mu);
     if (on) g_gfz_reasons |= 1u << reason; else g_gfz_reasons &= ~(1u << reason);
     guest_clock_freeze_apply(g_gfz_reasons != 0);
     void gfz_hold_sync_(void); gfz_hold_sync_();   // [front] pause-menu read wait
+    gclk_publish();   // [6.3] thawed: the new offset and the fast state in one store
     pthread_mutex_unlock(&g_gfz_mu);
 }
 // [front] While the pause menu holds the game (reason 3, hle_hold.c) a guest read of the system counter (the cntpct gate, svc GetSystemTick) waits:
