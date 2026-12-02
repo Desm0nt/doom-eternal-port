@@ -52,6 +52,18 @@ int etr_vkn_draw_emit(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, int fir
     return 0;
 }
 void etr_vkn_draw_emit_end(int ctx) { (void)ctx; g_ends++; }
+// [Р10 2.12] held page clears: the recorder's command buffer, the clear's rectangle (the model scissor), the clear itself (overwrite)
+static VkRect2D g_sc = {{0, 0}, {64, 64}}; static int g_clears;
+VkCommandBuffer etr_vkn_rec_cb(etr_vkn_rec *r) { (void)r; return (VkCommandBuffer)(uintptr_t)0x2000; }
+VkRect2D vkn_rp_clear_area(const vkn_rp_rec *r, int *full) { (void)r; *full = g_sc.offset.x == 0 && g_sc.offset.y == 0 && g_sc.extent.width >= 4096 && g_sc.extent.height >= 2048; return g_sc; }
+static void model_clear(const VkRect2D *rc, float depth) {
+    for (uint32_t y = (uint32_t)rc->offset.y; y < (uint32_t)rc->offset.y + rc->extent.height && y < AH; y++)
+        for (uint32_t x = (uint32_t)rc->offset.x; x < (uint32_t)rc->offset.x + rc->extent.width && x < AW; x++) g_atlas_px[y][x] = (uint16_t)(depth * 1000.0f);
+}
+void vkn_rp_clear_ds_rect(vkn_rp_rec *r, int depth_on, float depth, int stencil_on, uint32_t stencil, const VkRect2D *rect) {
+    (void)r; (void)stencil_on; (void)stencil; if (!depth_on || !rect) return;
+    g_clears++; model_clear(rect, depth);
+}
 
 // ---- a draw as the draw path hands it over
 static uint8_t g_mem[4][256];   // game memory the draws read (index = which block)
@@ -230,6 +242,64 @@ static void test_registry(void) {
     CHECK_EQ(g_emits, 4); CHECK(etr_vkn_shc_stat("b_budget") >= 4);
 }
 
+// [Р10 2.12] the engine's page order: clear the page (its scissor), restore, casters. The clears are held as items of their pages: a page
+// whose clear and draws are the same as last frame is kept (nothing recorded); a moved caster redraws its page with its clear first;
+// a whole-atlas clear is not held (written outside the cache: everything drawn next frame); the picture is always the cache-free one.
+static void page_clear(int x, float depth) {
+    g_sc = (VkRect2D){{x, 0}, {32, 32}};
+    if (!etr_vkn_shc_clear_ds(ETR_SHC_CTX, R, 1, depth, 0)) model_clear(&g_sc, depth);
+}
+static void scene_c(int d_a, int d_b) {
+    const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0};
+    const dr ca = {2, d_a, 0, 0, 32, 32, 1, 0}, cb = {2, d_b, 32, 0, 32, 32, 2, 0};
+    page_clear(0, 1.0f); draw(&ca); draw(&ra);       // (page A: clear, a caster, then the restore overwrites: the clear must come first)
+    page_clear(32, 1.0f); draw(&rb); draw(&cb);
+}
+static void reference_c(int d_a, int d_b) {
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) g_ref_px[y][x] = 900;
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (d_b < g_ref_px[y][x + 32]) g_ref_px[y][x + 32] = (uint16_t)d_b;
+    (void)d_a;   // (page A: the restore overwrites its caster)
+}
+static void test_clear(void) {
+    reset(ETR_SHC_ON);
+    uint64_t f = 0; g_clears = 0;
+    frame_begin(); scene_c(100, 200); frame_close(++f);
+    reference_c(100, 200);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(g_clears, 2); CHECK_EQ(etr_vkn_shc_stat("clr_held"), 2);
+    CHECK_EQ(etr_vkn_shc_stat("dirty"), 0);   // (a held clear is no write outside the cache)
+    // the same frame again: both pages kept with their clears
+    g_emits = 0; g_clears = 0; g_begins = 0;
+    frame_begin(); scene_c(100, 200); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 0); CHECK_EQ(g_clears, 0); CHECK_EQ(g_begins, 0); CHECK_EQ(etr_vkn_shc_stat("kept_pages"), 2); CHECK_EQ(etr_vkn_shc_stat("clr_kept"), 2);
+    // page B's caster moves: B's clear + draws again (in order), A kept
+    g_emits = 0; g_clears = 0; memcpy(g_mem[2], "moved", 5);
+    frame_begin(); scene_c(100, 150); frame_close(++f);
+    reference_c(100, 150);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK_EQ(g_clears, 1);
+    // another clear value on A: A drawn again
+    g_emits = 0; g_clears = 0;
+    frame_begin();
+    { const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0}, ca = {2, 100, 0, 0, 32, 32, 1, 0}, cb = {2, 150, 32, 0, 32, 32, 2, 0};
+      page_clear(0, 0.5f); draw(&ca); draw(&ra); page_clear(32, 1.0f); draw(&rb); draw(&cb); }
+    frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 2); CHECK_EQ(g_clears, 1);
+    // a whole-atlas clear: not held, counted as a write outside the cache; next frame everything drawn
+    g_sc = (VkRect2D){{0, 0}, {4096, 2048}};
+    CHECK_EQ(etr_vkn_shc_clear_ds(ETR_SHC_CTX, R, 1, 0.0f, 0), 0); for (int y = 0; y < AH; y++) for (int x = 0; x < AW; x++) g_atlas_px[y][x] = 0;
+    CHECK_EQ(etr_vkn_shc_stat("clr_out"), 1); CHECK(etr_vkn_shc_stat("dirty") >= 1);
+    g_emits = 0; g_clears = 0;
+    frame_begin(); scene_c(100, 150); frame_close(++f);
+    CHECK(same_picture()); CHECK_EQ(g_emits, 4); CHECK_EQ(g_clears, 2);
+    // a clear with a colour target bound (no atlas): not held
+    g_target_is_atlas = 0; g_sc = (VkRect2D){{0, 0}, {32, 32}};
+    CHECK_EQ(etr_vkn_shc_clear_ds(ETR_SHC_CTX, R, 1, 1.0f, 0), 0);
+    g_target_is_atlas = 1;
+    // a stencil clear of a depth-only atlas (no stencil aspect): held like a depth clear; another context: never
+    CHECK_EQ(etr_vkn_shc_clear_ds(ETR_SHC_CTX, R, 1, 1.0f, 1), 1); etr_vkn_shc_event(ETR_SHC_CTX, ETR_SHC_EV_CLOSE);
+    CHECK_EQ(etr_vkn_shc_clear_ds(ETR_SHC_CTX + 1, R, 1, 1.0f, 0), 0);
+    g_sc = (VkRect2D){{0, 0}, {64, 64}};
+}
+
 static void test_verify(void) {
     reset(ETR_SHC_VERIFY);
     uint64_t f = 0;
@@ -269,6 +339,7 @@ int main(void) {
     test_lost();
     test_registry();
     test_verify();
+    test_clear();   // [Р10 2.12]
     reset(ETR_SHC_ON);
     pthread_t t1, t2; atomic_store(&g_stop, 0);
     pthread_create(&t1, NULL, census, NULL); pthread_create(&t2, NULL, writer, NULL);

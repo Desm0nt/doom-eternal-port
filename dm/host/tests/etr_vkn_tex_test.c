@@ -510,6 +510,7 @@ int main(void) {
     CHECK(run(run_rtalias_post, "run_rtalias_post", out, sizeof out) == 0);   // [4.3 29.11]
     HAS("placed 5 (groups made 3, joined 2), own memory 0 (none)");
     CHECK(run(run_bufwr, "run_bufwr", out, sizeof out) == 0);   // [bufwr 28.11]
+    HAS("[vkn] tex index/10s [Р8]: address index rebuilt "); HAS("DM_VK_NATIVE_TEXIX=1 (radix sort)");   // [Р8 2.12]
     HAS("[vkn] tex bufwrite [28.11]: ctx 11 ClearBuffer of"); HAS("whole + ClearBuffer 0 4 (cleared to zero), whole + ClearBuffer of a value 1, whole + copy 1, partial 1; of them filled from the storage (not GPU-written) 1");
     CHECK(run(run_samp_ghostfix, "run_samp_ghostfix", out, sizeof out) == 0);   // [ghostfix]
     HAS("DM_VK_NATIVE_COMPARE_BY_USE=1, DM_VK_NATIVE_SAMP_FIX=1"); HAS("min/max reduction 2 (ignored 1)"); HAS("compare-by-use stripped 1, forced 1)");

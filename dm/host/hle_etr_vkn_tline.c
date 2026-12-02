@@ -17,6 +17,9 @@
 #define ADD(p, v) __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)
 #pragma weak vkn_mtf_stamps_take
 uint64_t vkn_now_ns(void);
+// [Р7 2.12] hle_thread.c (weak: the host test links this file alone): a site's module name, every guest thread's CPU / run-queue time
+const char *dm_thread_site_mod(uint64_t site) __attribute__((weak));
+int dm_thread_cpu_snap(uint32_t *handle, char (*name)[16], uint64_t *run_ns, uint64_t *rq_ns, int cap) __attribute__((weak));
 
 enum { FR = 8, SUB = 6, NC = ETR_TL_CTX, TH = ETR_TL_TH, WN = ETR_TL_W_N, SAMPLE = 8 };
 static const uint64_t BUSY_GAP = 300000;   // sampled stamps closer than this = the thread was recording in between
@@ -25,6 +28,7 @@ typedef struct {
     uint64_t id, t0, beg[NC], end[NC], que[NC], last[NC], ser_lo, ser_hi;
     uint64_t qf, gate, sig, penq, pret, pcall, pdone, pser;
     uint64_t thf[TH], thl[TH], thb[TH], thw[TH][WN];
+    uint64_t mth1, gw[WN];   // [Р7] the frame thread (th + 1: it began MAIN) and its waits after the frame's QueueFlush
     uint64_t nsub; tl_sub sub[SUB];
     uint64_t fin;
 } tl_fr;
@@ -42,6 +46,7 @@ static struct {
     acc period, rec_end, last_cmd, end_first, end_last, qflush, gate, signal, pres_enter, pres_ret, pres_block, pres_call, pres_done;
     acc s1_cpu, s1_gb, s1_ge, s2_cpu, s2_gb, s2_ge, gpu_busy, gpu_span, gpu_idle_before, gpu_lat, overlap_next, wait_total;
     acc tail_idle, sig_vs_gpu, tail_lat;   // [pres 27.11]
+    acc gap, gapw[WN], gap_run; int mth;   // [Р7]
     acc thf[TH], thl[TH], thb[TH], thw[TH][WN];
     acc cb[NC], cl[NC], ce[NC];
 } W;
@@ -94,6 +99,15 @@ static void finalize_locked(tl_fr *f) {
     if (pe) { ac(&W.pres_enter, ms(pe, t0)); if (pr) { ac(&W.pres_ret, ms(pr, t0)); ac(&W.pres_block, (double)(pr - pe) / 1e6); } }
     if (pc) ac(&W.pres_call, ms(pc, t0));
     if (pd) ac(&W.pres_done, ms(pd, t0));
+    {   // [Р7] the gap of the frame thread: its QueueFlush .. the next frame's begin
+        const uint64_t m1 = LD(&f->mth1), n0 = n1 ? LD(&n1->t0) : 0;
+        if (m1 && qf && n0 > qf) {
+            const double g = (double)(n0 - qf) / 1e6; double wsum = 0;
+            ac(&W.gap, g); W.mth = (int)m1 - 1;
+            for (int k = 0; k < WN; k++) { const double w = LD(&f->gw[k]) / 1e6; ac(&W.gapw[k], w); wsum += w; }
+            ac(&W.gap_run, g > wsum ? g - wsum : 0.0);
+        }
+    }
     // submits in CPU order; the GPU on the CPU clock by the window's bound
     uint32_t ns = (uint32_t)LD(&f->nsub); if (ns > SUB) ns = SUB;
     tl_sub s[SUB]; for (uint32_t i = 0; i < ns; i++) { s[i].cpu = LD(&f->sub[i].cpu); s[i].last = LD(&f->sub[i].last); s[i].gb = LD(&f->sub[i].gb); s[i].ge = LD(&f->sub[i].ge); s[i].cause = LD(&f->sub[i].cause); }
@@ -165,6 +179,7 @@ void etr_tl_begin_at(int ctx, uint64_t t_enter, uint64_t t_exit) {
         pthread_mutex_unlock(&g_mu);
     }
     uint64_t id; tl_fr *f = cur_fr(&id); if (!f) return;
+    if (ctx == 0) STO(&f->mth1, (uint64_t)th + 1);   // [Р7]
     STO(&f->beg[ctx], t_enter);
     if (t_exit > t_enter) ADD(&f->thw[th][ETR_TL_W_BEGIN], t_exit - t_enter);
 }
@@ -182,11 +197,41 @@ void etr_tl_signal_at(uint64_t t) {
     uint64_t id; cur_fr(&id);
     for (uint64_t k = 0; k < 2 && id > k; k++) { tl_fr *f = fr_of(id - k); if (f && LD(&f->gate) && !LD(&f->sig) && t >= LD(&f->gate)) { STO(&f->sig, t); return; } }
 }
+static void gap_add(tl_fr *f, int th, int kind, uint64_t t0, uint64_t t1) {   // [Р7] a wait of the frame thread after the frame's QueueFlush
+    const uint64_t m1 = LD(&f->mth1), qf = LD(&f->qf);
+    if (!m1 || (uint64_t)th + 1 != m1 || !qf || t1 <= qf) return;
+    ADD(&f->gw[kind], t1 - (t0 > qf ? t0 : qf));
+}
 void etr_tl_wait_at(int kind, uint64_t t0, uint64_t t1) {
     if (!etr_tl_on || kind < 0 || kind >= WN) return;
     const int th = th_idx(); tl_fr *f = cur_fr(NULL); if (!f) return;
     if (t1 > t0) ADD(&f->thw[th][kind], t1 - t0);
-    if (kind == ETR_TL_W_FLUSH && !LD(&f->qf)) STO(&f->qf, t0);
+    if (kind == ETR_TL_W_FLUSH && !LD(&f->qf)) { STO(&f->qf, t0); return; }
+    gap_add(f, th, kind, t0, t1);   // [Р7]
+}
+// [Р7 2.12] the guest's waits: per thread a frame, the frame thread's gap, and by site (a lock-free table, emptied by the census)
+enum { SITES = 128 };
+typedef struct { _Atomic uint64_t key, ns, n, mx; } tl_site;   // key = site ^ (th, kind, sub) mixed; 0 = empty
+static tl_site g_site[SITES]; static uint64_t g_site_raw[SITES]; static uint8_t g_site_th[SITES], g_site_kind[SITES], g_site_sub[SITES];
+static _Atomic uint64_t g_site_lost;
+void etr_tl_guest_wait(int kind, int sub, uint64_t site, uint64_t t0, uint64_t t1) {
+    if (!etr_tl_on || kind < 0 || kind >= WN || t1 <= t0) return;
+    const int th = th_idx(); tl_fr *f = cur_fr(NULL);
+    if (f) { ADD(&f->thw[th][kind], t1 - t0); gap_add(f, th, kind, t0, t1); }
+    const uint64_t key = (site ^ ((uint64_t)th << 40 | (uint64_t)kind << 36 | (uint64_t)(sub & 15) << 32) * 0x9e3779b97f4a7c15ull) | 1;
+    for (uint32_t i = (uint32_t)(key >> 57), k = 0; k < SITES; k++, i = (i + 1) & (SITES - 1)) {
+        uint64_t cur = atomic_load_explicit(&g_site[i].key, memory_order_acquire);
+        if (!cur) {
+            if (!atomic_compare_exchange_strong(&g_site[i].key, &cur, key)) { if (cur != key) continue; }
+            else { STO(&g_site_raw[i], site); STO(&g_site_th[i], (uint8_t)th); STO(&g_site_kind[i], (uint8_t)kind); STO(&g_site_sub[i], (uint8_t)sub); }
+        } else if (cur != key) continue;
+        const uint64_t d = t1 - t0;
+        atomic_fetch_add_explicit(&g_site[i].ns, d, memory_order_relaxed); atomic_fetch_add_explicit(&g_site[i].n, 1, memory_order_relaxed);
+        uint64_t mx = atomic_load_explicit(&g_site[i].mx, memory_order_relaxed);
+        while (d > mx && !atomic_compare_exchange_weak_explicit(&g_site[i].mx, &mx, d, memory_order_relaxed, memory_order_relaxed)) {}
+        return;
+    }
+    atomic_fetch_add_explicit(&g_site_lost, 1, memory_order_relaxed);
 }
 void etr_tl_present_at(uint64_t serial, uint64_t t_enter, uint64_t t_ret) {
     if (!etr_tl_on) return;
@@ -200,6 +245,7 @@ void etr_tl_present_at(uint64_t serial, uint64_t t_enter, uint64_t t_ret) {
     if (serial > LD(&best->ser_hi)) STO(&best->ser_hi, serial);
     if (atomic_load(&g_pc_ser) == serial) { STO(&best->pcall, atomic_load(&g_pc_t)); STO(&best->pdone, atomic_load(&g_pd_t)); }
     if (t_ret > t_enter) ADD(&best->thw[th][ETR_TL_W_PRESENT], t_ret - t_enter);
+    gap_add(best, th, ETR_TL_W_PRESENT, t_enter, t_ret);   // [Р7] (the frame thread presenting in its gap)
 }
 void etr_tl_mtf(int ev, uint64_t a, uint64_t b, uint64_t t) {   // (vkn_mtf's hook: lock-free)
     if (!etr_tl_on) return;
@@ -237,6 +283,8 @@ void etr_tl_window(etr_tl_sum *o, int reset) {
     V(period); V(rec_end); V(last_cmd); V(end_first); V(end_last); V(qflush); V(gate); V(signal); V(pres_enter); V(pres_ret); V(pres_block); V(pres_call); V(pres_done);
     V(s1_cpu); V(s1_gb); V(s1_ge); V(s2_cpu); V(s2_gb); V(s2_ge); V(gpu_busy); V(gpu_span); V(gpu_idle_before); V(gpu_lat); V(overlap_next); V(wait_total);
     V(tail_idle); V(sig_vs_gpu); V(tail_lat);   // [pres 27.11]
+    V(gap); V(gap_run); for (int k = 0; k < WN; k++) o->gapw[k] = vo(&W.gapw[k]);   // [Р7]
+    if (W.gap.n && W.mth >= 0 && W.mth < TH) memcpy(o->mth, g_thname[W.mth], 16);
 #undef V
     int nt = atomic_load(&g_nth); if (nt > TH) nt = TH; o->nthreads = nt;
     for (int t = 0; t < nt; t++) {
@@ -252,6 +300,62 @@ void etr_tl_window(etr_tl_sum *o, int reset) {
 }
 static const char *const k_ctx[NC] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
                                       "OPAQUE", "GPU_PARTICLE_SIMULATE", "LIGHTATLAS_FOG_DEFERRED", "EMISSIVE_BLEND", "POST_PROCESS_GUI", "END_FRAME"};
+// [Р7 2.12] the guest waits by site (ms a frame, top 12) and every guest thread's CPU / run-queue time a frame (schedstat), then the window
+// restarts. A site: module+offset of the wait's caller (nn::os: the game's call; kernel / sleep: the SDK's SVC wrapper), the thread, the kind
+static void etr_tl_sites_census(uint64_t frames) {
+    static const char *const kn[WN] = {"SyncWait", "begin", "present", "acquire", "QueueFlush", "nn::os", "kernel", "sleep"};
+    static const char *const osk[8] = {"?", "mutex", "condition", "semaphore", "event", "rw read", "rw write", "?"};
+    static const char *const kk[8] = {"?", "lock", "condition", "address", "sync", "?", "?", "?"};
+    const double fr = frames ? (double)frames : 1.0;
+    char thn[TH][16]; pthread_mutex_lock(&g_mu); memcpy(thn, g_thname, sizeof thn); pthread_mutex_unlock(&g_mu);
+    int top[12], nt = 0;
+    for (int i = 0; i < SITES; i++) {
+        if (!atomic_load(&g_site[i].key)) continue;
+        const uint64_t v = atomic_load(&g_site[i].ns);
+        int at;
+        if (nt < 12) at = nt++;
+        else if (v > atomic_load(&g_site[top[11]].ns)) at = 11;
+        else continue;
+        top[at] = i;
+        for (int j = at; j > 0 && atomic_load(&g_site[top[j]].ns) > atomic_load(&g_site[top[j - 1]].ns); j--) { const int x = top[j]; top[j] = top[j - 1]; top[j - 1] = x; }
+    }
+    char b[1800]; int o = 0;
+    for (int k = 0; k < nt; k++) {
+        const int i = top[k]; const uint64_t site = LD(&g_site_raw[i]); const int kd = LD(&g_site_kind[i]), sb = LD(&g_site_sub[i]) & 7, th = LD(&g_site_th[i]);
+        const char *mod = site && dm_thread_site_mod ? dm_thread_site_mod(site) : "?";
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s%s+%#llx %s %s %s: %.2f ms (%.1f waits, max %.2f)", k ? "; " : "", mod, (unsigned long long)(site & 0x00ffffffffffffffull),
+                      th < TH && thn[th][0] ? thn[th] : "?", kd < WN ? kn[kd] : "?",
+                      kd == ETR_TL_W_OS ? osk[sb] : kd == ETR_TL_W_KERN ? kk[sb] : kd == ETR_TL_W_SLEEP ? (sb ? "sleep" : "yield") : "-",
+                      atomic_load(&g_site[i].ns) / 1e6 / fr, (double)atomic_load(&g_site[i].n) / fr, atomic_load(&g_site[i].mx) / 1e6);
+        if (o > (int)sizeof b - 200) break;
+    }
+    if (nt) LOG("[vkn] timeline/10s guest waits [Р7] (a frame, by caller; top %d of the window%s): %s", nt, atomic_load(&g_site_lost) ? ", table full: some lost" : "", b);
+    for (int i = 0; i < SITES; i++) { atomic_store(&g_site[i].key, 0); atomic_store(&g_site[i].ns, 0); atomic_store(&g_site[i].n, 0); atomic_store(&g_site[i].mx, 0); }
+    atomic_store(&g_site_lost, 0);
+    if (!dm_thread_cpu_snap) return;
+    enum { NT = 96 };
+    static uint32_t ph[NT]; static uint64_t prun[NT], prq[NT]; static int pn; static uint64_t pt;
+    uint32_t h[NT]; char nm[NT][16]; uint64_t run[NT], rq[NT];
+    const int n = dm_thread_cpu_snap(h, nm, run, rq, NT); const uint64_t now = vkn_now_ns();
+    if (pt && n > 0) {
+        int idx[NT], m = 0; double dr[NT], dq[NT];
+        for (int i = 0; i < n; i++) {
+            int j = 0; while (j < pn && ph[j] != h[i]) j++;
+            if (j == pn) continue;   // (new since the last window)
+            dr[i] = run[i] >= prun[j] ? (double)(run[i] - prun[j]) / 1e6 / fr : 0.0; dq[i] = rq[i] >= prq[j] ? (double)(rq[i] - prq[j]) / 1e6 / fr : 0.0;
+            if (dr[i] >= 0.05 || dq[i] >= 0.05) idx[m++] = i;
+        }
+        for (int a = 1; a < m; a++) for (int c = a; c > 0 && dr[idx[c]] > dr[idx[c - 1]]; c--) { const int x = idx[c]; idx[c] = idx[c - 1]; idx[c - 1] = x; }
+        o = 0; double sr = 0, sq = 0;
+        for (int k = 0; k < m; k++) { sr += dr[idx[k]]; sq += dq[idx[k]]; }
+        for (int k = 0; k < m && k < 16; k++)
+            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f (queued %.2f)", k ? ", " : "", nm[idx[k]][0] ? nm[idx[k]] : "?", dr[idx[k]], dq[idx[k]]);
+        LOG("[vkn] timeline/10s guest CPU [Р7] (ms a frame over %.1f s, %llu frames: on a CPU (runnable, waiting for one), schedstat): all guest threads %.2f (queued %.2f); %s",
+            (double)(now - pt) / 1e9, (unsigned long long)frames, sr, sq, o ? b : "none");
+    }
+    pn = n > 0 ? n : 0; pt = now;
+    for (int i = 0; i < pn; i++) { ph[i] = h[i]; prun[i] = run[i]; prq[i] = rq[i]; }
+}
 void etr_tl_census(void) {
     if (!etr_tl_on) return;
     etr_tl_sum s; etr_tl_window(&s, 1);
@@ -266,11 +370,20 @@ void etr_tl_census(void) {
         s.pres_enter.avg, s.pres_ret.avg, AM(s.pres_block), s.pres_call.avg, s.pres_done.avg, AM(s.wait_total),
         s.verdict == 0 ? "no GPU stamps" : s.verdict == 1 ? "CPU and GPU overlap (frame ~ max)" : "serial (frame ~ recording + GPU)", s.cal_ms);
     char b[1400]; int o = 0;
-    static const char *const wk[WN] = {"SyncWait", "begin", "present", "acquire", "QueueFlush"};
-    for (int t = 0; t < s.nthreads && o < (int)sizeof b - 200; t++) {
-        o += snprintf(b + o, sizeof b - (size_t)o, "%s#%d %s: records %.1f..%.1f busy %.1f/%.1f", t ? "; " : "", t, s.th[t].name[0] ? s.th[t].name : "?",
+    static const char *const wk[WN] = {"SyncWait", "begin", "present", "acquire", "QueueFlush", "nn::os", "kernel", "sleep"};
+    // [Р7 2.12] the frame thread's gap: from the frame's QueueFlush to the next frame's MAIN begin - what it waited in there, the rest it ran
+    if (s.gap.n) {
+        for (int k = 0; k < WN; k++) if (s.gapw[k].avg >= 0.005) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f/%.2f", o ? ", " : "", wk[k], AM(s.gapw[k]));
+        LOG("[vkn] timeline/10s gap [Р7]: frame thread %s, its QueueFlush -> the next frame's MAIN begin %.2f/%.2f ms (avg/worst, %llu frames): waits in it %s; "
+            "not waiting (it ran: the game's code or ours) %.2f/%.2f ms", s.mth[0] ? s.mth : "?", AM(s.gap), (unsigned long long)s.gap.n, o ? b : "none", AM(s.gap_run));
+        o = 0;
+    }
+    etr_tl_sites_census(s.frames);   // [Р7]
+    for (int t = 0; t < s.nthreads; t++) {   // [Р7] 8 threads a line (24 rows now)
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s#%d %s: records %.1f..%.1f busy %.1f/%.1f", o ? "; " : "", t, s.th[t].name[0] ? s.th[t].name : "?",
                       s.th[t].first.avg, s.th[t].last.avg, AM(s.th[t].busy));
         for (int k = 0; k < WN; k++) if (s.th[t].wait[k].n) o += snprintf(b + o, sizeof b - (size_t)o, ", %s %.2f/%.2f (%llu)", wk[k], AM(s.th[t].wait[k]), (unsigned long long)s.th[t].wait[k].n);
+        if (((t + 1) % 8 == 0 || o >= (int)sizeof b - 300) && t + 1 < s.nthreads) { LOG("[vkn] timeline/10s threads (ms, avg/worst; waits a frame, frames with any): %s", b); o = 0; }
     }
     // [pres 27.11] the GPU hole before END_FRAME and who made it (the job's signal late, or our submit of the tail after it)
     LOG("[vkn] timeline/10s tail [pres]: GPU idle before END_FRAME %.2f/%.2f ms; EventSignal against the GPU finishing the other 12 contexts %+.2f/%+.2f ms (> 0: the GPU "

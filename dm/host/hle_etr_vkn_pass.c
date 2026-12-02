@@ -28,6 +28,7 @@
 #pragma weak etr_vkn_shc_event
 #pragma weak etr_vkn_shc_targets
 #pragma weak etr_vkn_shc_clear
+#pragma weak etr_vkn_shc_clear_ds   // [Р10 2.12]
 #pragma weak etr_vkn_shc_frame_end
 #include "hle_etr_vkn_rtdump.h"   // [ghost 27.11] DM_VK_NATIVE_DRAWDUMP_RT (weak)
 // [ghost5 28.11] DM_VK_NATIVE_TEXSUM: ../gfx/nvn/nvn_texsum.c (weak: the host tests link without it; the header is not copied with them)
@@ -114,7 +115,9 @@ static void n_clearc(NVNcommandBuffer *c, int idx, const float *rgba, int mask) 
 static void n_cleards(NVNcommandBuffer *c, float depth, uint32_t dmask, int stencil, int smask) {
     etr_vkn_rec *r = etr_vkn_rec_cur(c);
     if (!r) { atomic_fetch_add_explicit(&c_clear_other, 1, memory_order_relaxed); fn_cleards o = (fn_cleards)etr_vkn_old("nvnCommandBufferClearDepthStencil"); if (o) o(c, depth, dmask, stencil, smask); return; }
-    if (etr_vkn_shc_clear) etr_vkn_shc_clear(etr_vkn_rec_ctx_index(r), r, 1);   // [4.6]
+    // [4.6] [Р10 2.12] a page clear of the shadow atlas may be held by the cache (recorded at its decision); else decided + counted as before
+    if (etr_vkn_shc_clear_ds) { if (etr_vkn_shc_clear_ds(etr_vkn_rec_ctx_index(r), r, (dmask & 0xff) != 0, depth, (smask & 0xff) != 0)) return; }
+    else if (etr_vkn_shc_clear) etr_vkn_shc_clear(etr_vkn_rec_ctx_index(r), r, 1);
     vkn_rp_clear_ds(etr_vkn_rec_rp(r), (dmask & 0xff) != 0, depth, (smask & 0xff) != 0, (uint32_t)stencil);
 }
 
