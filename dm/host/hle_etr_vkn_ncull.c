@@ -809,6 +809,7 @@ static void lost(int why, const etr_vkn_ncull_in *in, uint32_t slot) {
             k_why[why], slot, (unsigned long long)in->s0.addr, (unsigned long long)in->s0.size, (unsigned long long)in->s1.addr, (unsigned long long)in->s1.size, in->count);
 }
 void etr_vkn_shc_gpu_wrote(uint64_t addr, uint64_t n) __attribute__((weak));   // [4.6 27.11] hle_etr_vkn_shcache.c: game memory the GPU writes
+void etr_vkn_shc_gpu_wrote_k(uint64_t addr, uint64_t n, int kind) __attribute__((weak));   // [Р10 3.12] + who (5 = our cull)
 static void vsk_count(uint64_t key);
 static _Atomic uint32_t g_fmt_told[4];
 static void note_fmt(uint32_t nvn) {   // [3.15б finish] a position format the kernel does not fetch: named once (up to four)
@@ -1031,8 +1032,8 @@ void etr_vkn_ncull_note(int ctx, VkCommandBuffer cb, uint64_t serial, const etr_
     HI(c, H_NOTED, 1); HI(c, H_TRIS, tris);
     { const int b = tris < 64 ? 0 : tris < 256 ? 1 : tris < 1024 ? 2 : tris < 4096 ? 3 : 4; HI(c, H_B0 + b, 1); HI(c, H_BT0 + b, tris); }   // [cullperf] sizes
     if (etr_vkn_shc_gpu_wrote) {   // [4.6] the kernel writes the records and s1: the shadow cache never trusts them ([3.15б finish] whole ranges, once a recording)
-        if (c->shc_s0 != in->s0.addr) { etr_vkn_shc_gpu_wrote(in->s0.addr, in->s0.size); c->shc_s0 = in->s0.addr; }
-        if (c->shc_s1 != in->s1.addr) { etr_vkn_shc_gpu_wrote(in->s1.addr, in->s1.size); c->shc_s1 = in->s1.addr; }
+        if (c->shc_s0 != in->s0.addr) { if (etr_vkn_shc_gpu_wrote_k) etr_vkn_shc_gpu_wrote_k(in->s0.addr, in->s0.size, 5); else etr_vkn_shc_gpu_wrote(in->s0.addr, in->s0.size); c->shc_s0 = in->s0.addr; }
+        if (c->shc_s1 != in->s1.addr) { if (etr_vkn_shc_gpu_wrote_k) etr_vkn_shc_gpu_wrote_k(in->s1.addr, in->s1.size, 5); else etr_vkn_shc_gpu_wrote(in->s1.addr, in->s1.size); c->shc_s1 = in->s1.addr; }
     }
     etr_vkn_ncull_packet p; memset(&p, 0, sizeof p);
     p.tri_count = tris; p.cull_word = in->word; p.flags = in->isz == 4 ? 2u : in->isz == 2 ? 1u : 0u;   // [3.15б fix 27.11] 0 = u8 (the draw's own size, no longer read as u16)

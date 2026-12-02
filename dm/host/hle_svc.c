@@ -1464,6 +1464,7 @@ static void eternal_render_handoff_patch(module_t *m) {
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
+    { void dm_etr_jobs_patch(module_t *m); dm_etr_jobs_patch(m); }   // [6.7] job worker layout DM_JOB_THREADS (default 0 = Switch) + DM_JOB_CENSUS (hle_etr_jobs.c)
     { void dm_eternal_gprintf_patch(void); dm_eternal_gprintf_patch(); }   // [replay 27.11] console Printf anchors (hle_eternal_ui.c; only with DM_TOUCH_REPLAY / _RECORD / DM_ANCHORS / DM_GAME_LOG)
     eternal_render_handoff_patch(m);
     eternal_phase_completion_patch(m);

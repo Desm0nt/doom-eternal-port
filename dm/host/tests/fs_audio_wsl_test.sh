@@ -3,6 +3,7 @@
 # ownership and device recovery on a mock AAudio) with WSL gcc: plain, ASan + UBSan, TSan (audio only).
 #   t_fs_f345   - tests/t_fs_f345.c + t_fs_stub.c + t_clonefile_inj.c (clonefile.c with an injectable readdir)
 #   t_fs_f6a    - tests/t_fs_f6a.c + t_fs_stub.c + t_clonefile_inj.c ([5.5f.11]: RomFS name index, commit under its mount's lock)
+#   t_fs_s64    - tests/t_fs_s64.c + t_fs_stub.c + t_clonefile_inj.c ([6.4]: RomFS closes by a closer thread, opens without the mount's lock)
 #   t_aaudio    - tests/t_aaudio.c (includes hle_audio.c; aaudio_mock/aaudio/AAudio.h)
 # Run from Git Bash:  MSYS_NO_PATHCONV=1 wsl bash <port root>/dm/host/tests/fs_audio_wsl_test.sh
 # ONLY=t_fs_f345 / ONLY=t_aaudio runs one. Build output in $B (default <tree>/../work/hosttest-fsau); the file tests' scratch files in /dev/shm
@@ -36,6 +37,15 @@ if [ -z "${ONLY:-}" ] || [ "$ONLY" = t_fs_f6a ]; then   # [5.5f.11] RomFS name i
   for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     gcc $D $f -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -include $T/linux_compat/linux_compat.h -o $B/${t}_$v $T/t_fs_f6a.c $T/t_fs_stub.c $T/t_clonefile_inj.c -lpthread > $B/build_${t}_$v.txt 2>&1       || { echo "$t [$v]: BUILD FAILED"; grep -E "error" $B/build_${t}_$v.txt | head; rc=1; continue; }
+    grep -E "warning" $B/build_${t}_$v.txt | head -5
+    run $t $v env TMPDIR=$SHM ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v
+  done
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = t_fs_s64 ]; then   # [6.4] RomFS closes by the closer thread, opens without the mount's lock, the .holes probe, fadvise
+  t=t_fs_s64
+  for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    gcc $D $f -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -include $T/linux_compat/linux_compat.h -o $B/${t}_$v $T/t_fs_s64.c $T/t_fs_stub.c $T/t_clonefile_inj.c -lpthread > $B/build_${t}_$v.txt 2>&1       || { echo "$t [$v]: BUILD FAILED"; grep -E "error" $B/build_${t}_$v.txt | head; rc=1; continue; }
     grep -E "warning" $B/build_${t}_$v.txt | head -5
     run $t $v env TMPDIR=$SHM ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v
   done
