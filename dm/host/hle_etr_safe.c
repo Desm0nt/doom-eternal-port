@@ -156,6 +156,7 @@ int xbg_safe_mode_record(const char *why) {
 void dm_safe_crash_classify(int sig, uint64_t addr, uint64_t pc, uint64_t lr);
 void dm_safe_crash_classify(int sig, uint64_t addr, uint64_t pc, uint64_t lr) {
     (void)addr;
+    if (sig == SIGALRM) return;   // the test watchdog (DM_WATCH), whatever thread it lands on: never a graphics failure
     char thread[32] = "?"; prctl(PR_GET_NAME, (unsigned long)thread, 0, 0, 0); thread[31] = 0;
     Dl_info pi = {0}, li = {0};
     const char *pcl = pc && dladdr((void *)(uintptr_t)pc, &pi) ? pi.dli_fname : NULL, *lrl = lr && dladdr((void *)(uintptr_t)lr, &li) ? li.dli_fname : NULL;
