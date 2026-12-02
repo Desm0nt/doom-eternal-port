@@ -59,7 +59,22 @@ typedef struct vkn_hiz_view {
     float vp[4], dr[2];          // the draws' VkViewport: x, y, width, height (negative = flipped), minDepth, maxDepth
     int flip;                    // 1 = a LESS-class pass (the farthest depth is the largest): the pyramid and the test on 1 - d
     int verify;                  // this boundary verifies (mode 2, or the game side's spot check at mode 1): verdicts only + the check
+    int pctx;                    // [Р14 2.12] the profiler's context of the recording (vkn_mprof: the boundary's dispatches as a compute group); < 0 none
 } vkn_hiz_view;
+// [Р14 2.12] The view's matrix and the depth buffer in ONE convention. DOOM Eternal's frontend matrix (the one its own frustum test uses)
+// is a FORWARD one - z_clip = A w + B, B < 0: d = A + B / w, near 0, far 1 (s65: A 1.00001, B -0.06015: near 0.06, far 6015) - while its
+// pre-pass depth buffer is REVERSE (GREATER, near large: what the pyramid holds). The test then compared a box's d' ~ 0.94 .. 0.9999 with
+// tiles of 6e-5 .. 0.06: never hidden (s65: HIDDEN 0 of 2650 a frame, "nearest d' > 0.5" 98.5 %, "tiles > 0.5" 0 %).
+// The fit: the z row is checked to be A x the w row (+ B in its 4th column: a perspective projection - z a function of the depth alone);
+// a matrix of the buffer's own convention is kept (VKN_HIZ_FIT_SAME). A forward matrix with a reverse buffer (VKN_HIZ_FIT_REV): the z row
+// becomes (0, 0, 0, K), K = -B (1 + rel): the box's d = K / w. That is an UPPER bound (nearer) of the buffer's depth for a reverse
+// projection with the same near plane, finite far (d = -B / w - n / (f - n)) or infinite (d = n / w = -B / (A w), A >= 1); rel covers the
+// float rounding of A, B (from the game's float rows: 4.8e-7 (|z3| + |A w3|) / |B|) + 2e-3 (the GPU's own float arithmetic of w). A render
+// near plane LARGER than the frontend's would break the bound: the check (=2 / SPOT) then says BAD and the census gives the margin needed
+// (vkn_hiz.comp st[26]). VKN_HIZ_FIT_NO (-1): no w row / z not a function of the depth / a reverse matrix with a forward (LESS) buffer -
+// no boundary. a / b (may be NULL): A, B.
+enum { VKN_HIZ_FIT_NO = -1, VKN_HIZ_FIT_SAME = 0, VKN_HIZ_FIT_REV = 1 };
+int vkn_hiz_view_fit(vkn_hiz_view *v, double *a, double *b);
 // A boundary, outside any pass, after phase 1: the pyramid of `depth` (a sampled view of the depth aspect, single-sample, in layout `lay`;
 // w x h its texels) and the test dispatch for the runs taken until vkn_hiz_boundary_done. 0 = recorded (the caller's compute binds are
 // gone), -1 = not (no room for another boundary in this recording, not made, a size past VKN_HIZ_MAX_DIM): draw phase 2 as before.
@@ -88,6 +103,8 @@ typedef struct vkn_hiz_stats {
                                 // through [17] of them visible [18] level-0 pyramid tiles holding the far plane (nothing nearer drawn there) [19..22] tested
                                 // boxes by screen share < 1 %, < 10 %, < 50 %, >= 50 % [23] tested boxes whose rectangle touches a far-plane tile [24] tested
                                 // boxes whose nearest d' > 0.5 [25] whose rectangle's farthest d' > 0.5: one convention for both, or the matrix disagrees)
+                                // [Р14 2.12] [26] the largest q = occ / dn (float bits) of a BAD one (verify: how much nearer the box really was - the
+                                // margin K needed), [27..30] hidden boxes by q: <= 1.01, <= 1.05, <= 1.25, more (how many a larger margin would keep)
 } vkn_hiz_stats;
 void vkn_hiz_stats_get(vkn_hiz_stats *s);
 // [5.4д 2.12] every n-th recording of a recorder's ring slot is audited at the slot's next begin (its GPU work is done): every phase-2
@@ -106,6 +123,7 @@ uint32_t vkn_hiz_model_test(const uint32_t *ent8, const float *pyr, uint32_t w, 
 void vkn_hiz_model_boundary(uint32_t *words, uint32_t cap, uint32_t b, const float *pyr, uint32_t w, uint32_t hgt, const vkn_hiz_view *v, int compact);
 // host tests: the CPU words of the region of (rec, ring slot) and its capacity; the push constants of the last boundary recorded
 uint32_t *vkn_hiz_test_region(const vkn_hiz_rec *h, uint32_t slot, uint32_t *cap);
+void vkn_hiz_test_last_view(vkn_hiz_view *v);   // [Р14] host tests: the view (matrix, viewport, depth range, flip) of the last boundary recorded
 void vkn_hiz_reset_all(void);   // host tests: forget the global objects (the mock device is new)
 
 #ifdef __cplusplus

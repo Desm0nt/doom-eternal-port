@@ -15,6 +15,11 @@
 // frontend view's +0x13c (rows; clip = M (x, y, z, 1), z in [0, w]): the view is the backend view struct at arg[1] + 0x2d0 (the frontend
 // fills it: 0x32829c0; checked per loop call: its +0x30 = the world arg+0x18, its +0x250 = the list arg+0x68). The draw's own viewport
 // maps it to pixels (the port's vkn_rp_viewport).
+// [Р14 2.12] That matrix is a FORWARD one (z_clip = A w + B, s65: A 1.00001, B -0.06015 - near 0.06, far 6015) but the pre-pass buffer is
+// REVERSE (GREATER): until Р14 the test compared a box's forward depth (~0.94 .. 0.9999) with the reverse pyramid (6e-5 .. 0.06) and hid
+// nothing (s65: 0 of 2650 a frame). Each boundary now fits the matrix to the buffer (vkn_hiz_view_fit: the box's depth = K / w, an upper
+// bound for a reverse projection with the same near plane); a convention it cannot tell -> no boundary ("bnd_conv"). Census
+// "[vkn] pre2 hiz conv/10s [Р14]": remapped / refused boundaries, how far behind the pyramid the hidden boxes are, the margin a BAD needed.
 // Which box (the engine's own rule): the surface's box through the transform when the entity's flags have neither bit 0 nor bit 4 (the
 // frontend tests surfaces only then), else the entity's world box. Never culled: a skinned surface (record bit 30: joints), an entity
 // whose transform / world box changed in the last 2 frames (a moving one: the game updates the world while the backend records - the
