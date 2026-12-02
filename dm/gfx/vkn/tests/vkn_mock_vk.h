@@ -62,6 +62,7 @@ typedef struct mk_dw {   // one written descriptor (stage 3)
     uint32_t binding, elem; VkDescriptorType type;
     VkImageView view; VkSampler smp; VkImageLayout layout;
     VkBuffer buf; VkDeviceSize off, range;
+    uint64_t bser;   // [ETERNAL 5.4д] the buffer object's serial at the write (its handle may name a newer object: mk_buf_reuse)
 } mk_dw;
 enum { MK_DW_MAX = 128 };
 enum { MK_MAX_OBJ = 1 << 16 };
@@ -128,6 +129,10 @@ typedef struct mk_obj {
 static pthread_mutex_t mk_mu = PTHREAD_MUTEX_INITIALIZER;
 static mk_obj *mk_obj_tab[MK_MAX_OBJ]; static uint32_t mk_nobj;
 static uint64_t mk_created[MK_KINDS], mk_destroyed[MK_KINDS];
+// [ETERNAL 5.4д 2.12] mk_buf_reuse = 1: vkCreateBuffer hands out the handle of the buffer destroyed last (Turnip: a VkBuffer is the address of
+// the driver's object, and a freed one's address comes back for the next). A descriptor written before names the OLD object: the validator
+// says so at the use (mk_dw.bser) - fast63 lost the two-phase pre-pass's phase 2 that way (vkn_hiz.c set_of cached by the handle).
+static int mk_buf_reuse MK_U; static uint64_t mk_dead_buf;
 static int mk_errors;
 static void mk_err(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); printf("MOCK ERROR: "); vprintf(fmt, ap); printf("\n"); va_end(ap);
@@ -220,7 +225,8 @@ static void mk_del(uint64_t h, int kind) {
         mk_err("destroy of %s %#llx while a pending submission uses it", mk_kind_name[kind], (unsigned long long)h);
     if (!o) mk_err("destroy of %s %#llx that is not a live %s", mk_kind_name[kind], (unsigned long long)h, mk_kind_name[kind]);
     else {
-        o->live = 0; mk_destroyed[kind]++; if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; if (o->xfd1) close(o->xfd1 - 1); o->xfd1 = 0; }
+        o->live = 0; mk_destroyed[kind]++; if (kind == MK_BUFFER) mk_dead_buf = h;   // [5.4д] (mk_buf_reuse)
+        if (kind == MK_MEMORY) { if (o->mmap_len) munmap(o->cpu, (size_t)o->mmap_len); else free(o->cpu); o->cpu = NULL; if (o->xfd1) close(o->xfd1 - 1); o->xfd1 = 0; }
         if (kind == MK_IMAGE) { free(o->dpx); o->dpx = NULL; free(o->ipx); o->ipx = NULL; }   // [stage 5.1 A5]; [ETERNAL 2.12] ipx
         if (kind == MK_QPOOL) { free(o->qv); o->qv = NULL; free(o->qocc); o->qocc = NULL; free(o->qst); o->qst = NULL; free(o->qsv); o->qsv = NULL; }   // [2.8] [5.20 V0]
         if (kind == MK_DPOOL)   // its sets die with it
@@ -376,7 +382,13 @@ void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkForma
 VkResult vkCreateBuffer(VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
     (void)a; mk_dev_check(d, "vkCreateBuffer");
     if (ci->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO || !ci->size) mk_err("vkCreateBuffer: bad create info");
-    pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_BUFFER, &o); o->size = ci->size; o->usage = ci->usage; pthread_mutex_unlock(&mk_mu);
+    pthread_mutex_lock(&mk_mu); mk_obj *o; uint64_t h;
+    if (mk_buf_reuse && mk_dead_buf && mk_any(mk_dead_buf) && !mk_any(mk_dead_buf)->live) {   // [5.4д] the freed handle again: a new object behind it (the old one leaks: the log may point at it)
+        h = mk_dead_buf; mk_dead_buf = 0;
+        o = (mk_obj *)calloc(1, sizeof *o); o->kind = MK_BUFFER; o->live = 1; o->kser = mk_created[MK_BUFFER]++;
+        mk_obj_tab[(h - MK_BASE) / MK_STEP] = o;
+    } else h = mk_new(MK_BUFFER, &o);
+    o->size = ci->size; o->usage = ci->usage; pthread_mutex_unlock(&mk_mu);
     *out = (VkBuffer)(uintptr_t)h; return VK_SUCCESS;
 }
 void vkDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)a; mk_dev_check(d, "vkDestroyBuffer"); mk_del((uint64_t)(uintptr_t)b, MK_BUFFER); }
@@ -1515,6 +1527,7 @@ void vkUpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *
             } else if (mk_is_buf_desc(x.type)) {
                 const VkDescriptorBufferInfo *bi = &w[i].pBufferInfo[k]; x.buf = bi->buffer; x.off = bi->offset; x.range = bi->range;
                 mk_obj *b = mk_find(MK_H(x.buf), MK_BUFFER);
+                if (b) x.bser = b->kser;   // [5.4д]
                 if (!b) mk_err("descriptor write (binding %u): buffer is not live", x.binding);
                 else if (!x.range || (x.range != VK_WHOLE_SIZE && x.off + x.range > b->size)) mk_err("descriptor write (binding %u): range %llu at %llu of a %llu-byte buffer", x.binding, (unsigned long long)x.range, (unsigned long long)x.off, (unsigned long long)b->size);
                 if (x.off % 64) mk_err("descriptor write (binding %u): offset %llu not aligned to 64", x.binding, (unsigned long long)x.off);
@@ -1670,6 +1683,7 @@ static void mk_v_setk(mk_obj *cbo, mk_vstate *st, uint64_t set, uint64_t pl_draw
                 }
             } else if (mk_is_buf_desc(w->type)) {
                 mk_obj *b = mk_find(MK_H(w->buf), MK_BUFFER); if (!b) { MK_V("binding %u: buffer is dead", lb->binding); continue; }
+                if (b->kser != w->bser) { MK_V("binding %u: buffer %#llx was destroyed after the descriptor write - its handle names a newer buffer now (the set holds freed memory)", lb->binding, (unsigned long long)MK_H(w->buf)); continue; }   // [5.4д]
                 mk_use(cbo, MK_H(w->buf));
                 uint64_t d = 0;
                 if (mk_is_dyn_desc(w->type)) {
