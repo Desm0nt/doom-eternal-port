@@ -120,12 +120,14 @@ static void run_flag(void) {
         CHECK_EQ(set, 3); CHECK_EQ(loc, 7);
         CHECK(spirv_val_words(o, n, "flag"));
     }
-    CHECK_EQ(etr_vkn_mrg_flag_spv(3, 0, 0, o, 1024), 0); CHECK_EQ(etr_vkn_mrg_flag_spv(0, 0, 0, o, 8), 0);
+    CHECK_EQ(etr_vkn_mrg_flag_spv(6, 0, 0, o, 1024), 0); CHECK_EQ(etr_vkn_mrg_flag_spv(0, 0, 0, o, 8), 0);   // ([5.20 V0] kinds 3..5: the id writers)
 }
 
 // ---- the whole pack ----
 typedef struct { uint32_t binding, type, count, bytes, source, slot, sampler_slot, flags; } xb;
 static int g_bda;   // [5.15в 30.11] PACK_BDA=1: every block through its device address (two record words a block)
+static int g_pull;  // [5.15д 1.12] PACK_PULL=1 (with PACK_BDA=1): every vertex stage pulls its inputs (min(inputs, 4) stream slots after the deltas)
+static int g_pull_ok, g_pull_locs, g_pull_refused, g_pull_none;
 static void run_pack(const char *dir) {
     DIR *d = opendir(dir); if (!d) { printf("pack: %s absent - skipped\n", dir); return; }
     const int every = getenv("SPIRV_VAL_EVERY") ? atoi(getenv("SPIRV_VAL_EVERY")) : 1;
@@ -166,23 +168,27 @@ static void run_pack(const char *dir) {
         const uint32_t bw = g_bda ? 2 : 1, nd = (bw * p.nblk + 3) / 4; nblk_hist[nd > 5 ? 5 : nd]++;
         for (uint32_t q = 0; q < p.nblk; q++) { p.blk[q].vec = (uint8_t)(2 + bw * q / 4); p.blk[q].comp = (uint8_t)(bw * q % 4); }
         p.bda = (uint8_t)g_bda;
-        const uint32_t nvec = 2 + nd;
+        const uint32_t npl = st == 0 && g_pull ? (uint32_t)__builtin_popcount((uint32_t)(vs_in | s.in_locs)) : 0, pslots = npl > 4 ? 4 : npl;   // [5.15д]
+        const uint32_t npv = st == 0 && g_pull && pslots ? (pslots + 1 + 3) / 4 : 0;
+        const uint32_t nvec = 2 + nd + npv;
+        if (st == 0 && g_pull) { p.pull = 1; p.pull_n = (uint8_t)pslots; p.pull_vec = (uint8_t)(2 + nd); p.pull_comp = 0; p.pull_spec = 0x4400; }
         if (st == 0) {
-            p.pc_vec = 0; p.in_first = 0; p.in_n = nvec; uint32_t l = 0, used = vs_in | s.in_locs;
+            p.pc_vec = 0; p.in_first = 0; p.in_n = nvec; uint32_t l = 0, used = g_pull ? 0u : (uint32_t)(vs_in | s.in_locs);
             for (uint32_t v = 0; v < nvec; v++) { while (l < 16 && (used >> l & 1)) l++; p.in_loc[v] = l++; }
             if (l > 16) { noroom++; free(w); continue; }
             p.fwd_n = 1 + nd; for (uint32_t v = 0; v < p.fwd_n; v++) p.fwd_loc[v] = s.out_end + v;
-            if (s.builtins & ETR_MRG_B_VERTEX) { p.vid = 1; p.vid_vec = 1; p.vid_comp = 3; }
+            if ((s.builtins & ETR_MRG_B_VERTEX) && !g_pull) { p.vid = 1; p.vid_vec = 1; p.vid_comp = 3; }   // ([5.15д] a pulled VS: vertexOffset 0, no compensation)
         } else {
             p.pc_vec = 1; p.in_first = 1; p.in_n = nvec - 1; for (uint32_t v = 0; v < p.in_n; v++) p.in_loc[v] = s.in_end + v;
         }
         // [3.6б-2] the textures in vectors after the deltas (as many as fit), the condition in the VS (vector 1, z; set 3), heaps at sets 5 / 6
         etr_mrg_plan p0 = p;
-        const uint32_t tvec = nvec, room = tvec < ETR_MRG_VECS ? (ETR_MRG_VECS - tvec) * 4 : 0, nt = ntb < room ? ntb : room;
+        const uint32_t vcap = g_pull ? ETR_MRG_VECS : ETR_MRG_VECS_OLD;   // [5.15д] (12 record vectors for a pulled VS, else 8 as before)
+        const uint32_t tvec = nvec, room = tvec < vcap ? (vcap - tvec) * 4 : 0, nt = ntb < room ? ntb : room;
         for (uint32_t t = 0; t < nt; t++) p.tex[p.ntex++] = (etr_mrg_blk){0, tb[t], (uint8_t)(tvec + t / 4), (uint8_t)(t % 4), (uint8_t)t};
         if (nt) {
             p.in_n += (nt + 3) / 4;
-            if (st == 0) { uint32_t l = 0, used = vs_in | s.in_locs; for (uint32_t v = 0; v < p.in_n; v++) { while (l < 16 && (used >> l & 1)) l++; p.in_loc[v] = l++; } if (l > 16) { p = p0; nt_skip++; } }
+            if (st == 0) { uint32_t l = 0, used = g_pull ? 0u : (uint32_t)(vs_in | s.in_locs); for (uint32_t v = 0; v < p.in_n; v++) { while (l < 16 && (used >> l & 1)) l++; p.in_loc[v] = l++; } if (l > 16) { p = p0; nt_skip++; } }
             else for (uint32_t v = 0; v < p.in_n; v++) p.in_loc[v] = s.in_end + v;
         }
         p.tex_set = 5; p.samp_set = 6; p.tex_cap = 65536; p.samp_cap = 4096;
@@ -196,6 +202,10 @@ static void run_pack(const char *dir) {
             if (r.why == ETR_MRG_W_TEX && st == 0) { etr_mrg_plan pq = p0; pq.cond = 1; pq.cond_vec = 1; pq.cond_comp = 2; pq.cond_set = 3; p = pq; rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r); if (rc < 0 && r.why == ETR_MRG_W_POSITION) c_refused++; }
             if (rc < 0 && (r.why == ETR_MRG_W_TEX || r.why == ETR_MRG_W_POSITION)) { p = p0; rc = etr_vkn_mrg_rewrite(&w, &n, &p, &r); }
         }
+        if (rc == 1 && getenv("PACK_DUMP") && strstr(e->d_name, getenv("PACK_DUMP"))) {   // [5.15д] PACK_DUMP=<key>: the rewritten module to PACK_DUMP_TO
+            FILE *df = fopen(getenv("PACK_DUMP_TO") ? getenv("PACK_DUMP_TO") : "/tmp/pack_dump.spv", "wb"); if (df) { fwrite(w, 4, n, df); fclose(df); }
+        }
+        if (st == 0 && g_pull) { if (rc == 1 && r.pull_locs) { g_pull_ok++; g_pull_locs += __builtin_popcount(r.pull_locs); } else if (rc < 0 && r.why == ETR_MRG_W_PULL) g_pull_refused++; else if (rc >= 0) g_pull_none++; }   // [5.15д]
         if (rc == 1) {
             if (p.ntex && r.tex_loads) { t_ok++; tld += r.tex_loads; tpl += (uint64_t)__builtin_popcount(r.tex_used); }
             if (r.cond_kill) c_ok++;
@@ -223,6 +233,7 @@ static void run_pack(const char *dir) {
            nblk_hist[0], nblk_hist[1], nblk_hist[2], nblk_hist[3], nblk_hist[4], nblk_hist[5], chained);
     if (g_val) printf("; spirv-val: %d pairs, rewritten failing %d (originals failing %d)", vals, val_fail, val_orig_fail);
     if (g_bda) printf("; [5.15в] PACK_BDA=1: blocks through their device address");
+    if (g_pull) printf("; [5.15д] PACK_PULL=1: VS pulled %d (inputs pulled %d), without inputs %d, refused for the pulling %d", g_pull_ok, g_pull_locs, g_pull_none, g_pull_refused);
     printf("\n");
     printf("pack [3.6б-2]: stages with textures planned %d (no input room for them %d), rewritten with them %d (texture loads %llu, textures read %llu), refused for a texture use %d; "
            "VS with the condition %d, refused (no position) %d; delta blocks read at constant rows %d (rows <=4 / <=16 / <=64 / <=256 / more: %d / %d / %d / %d / %d), at a computed row %d\n",
@@ -237,6 +248,7 @@ int main(void) {
     etr_vkn_spv_test_cfg(128, 0x1f, 0xff, 0, 1, 0, "", 1, 1);
 #endif
     g_val = getenv("SPIRV_VAL"); g_bda = getenv("PACK_BDA") && atoi(getenv("PACK_BDA")); if (getenv("SPIRV_TMP")) g_tmp = getenv("SPIRV_TMP"); g_tmp_win = getenv("SPIRV_TMP_WIN");
+    g_pull = getenv("PACK_PULL") && atoi(getenv("PACK_PULL"));   // [5.15д]
     run_synth();
     run_flag();
     const char *p = getenv("PACK"); char def[512];

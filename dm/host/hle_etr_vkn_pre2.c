@@ -25,6 +25,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 #pragma weak etr_ctx_name
 
 static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1, g_t_noset;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
+static int g_fbmark = 1;   // [5.15з 2.12] DM_VK_NATIVE_PRE2_FBMARK (etr_vkn_pre2_feedback)
 int etr_vkn_pre2_mode(void) { return g_inst ? g_mode : 0; }
 int etr_vkn_pre2_min_mode(void) { return g_inst ? g_min : 0; }
 
@@ -77,13 +78,16 @@ void etr_vkn_pre2_note_min(int ctx, int what) { if (ctx >= 0 && ctx < CTX_N && w
 void etr_vkn_pre2_feedback(int vctx, uint32_t *w, uint32_t cap, int fold_mode) {
     (void)vctx;
     if (!g_inst || !g_mode || !w || !cap) return;
+    // [5.15з 2.12] read once by the header's mark (vkn_vis.h VKN_VIS_C_READ: a recording of this slot that is not armed leaves the region as it
+    // is), not by a store into every entry's tag (1400 lines dirtied a shading chunk); DM_VK_NATIVE_PRE2_FBMARK=0: the old way
+    if (g_fbmark && w[VKN_VIS_C_READ] == VKN_VIS_C_READ_MARK) return;
     const uint32_t n = w[3] < cap ? w[3] : cap;
     uint64_t f[F_N] = {0};
     for (uint32_t i = 0; i < n; i++) {
         uint32_t *e = w + VKN_VIS_C_HDR + 4ull * i;
         const uint32_t cw = e[0], tag = e[3];
         if (!cw || !tag) continue;
-        e[3] = 0;   // (read once: a recording of this slot that is not armed leaves the region as it is)
+        if (!g_fbmark) e[3] = 0;   // (read once: a recording of this slot that is not armed leaves the region as it is)
         const uint32_t *rc = w + VKN_VIS_C_HDR + 4ull * cap + 5ull * i;
         const int hidden = fold_mode == 2 ? w[VKN_VIS_C_HDR + 9ull * cap + i] == 0 : rc[1] == 0;
         const uint32_t slot = (cw & 0x7fffffffu) - 1u;
@@ -100,12 +104,16 @@ void etr_vkn_pre2_feedback(int vctx, uint32_t *w, uint32_t cap, int fold_mode) {
         atomic_store_explicit(te, (uint64_t)(tag | 1u) << 32 | (uint64_t)(((slot & 0xffff) + 1) & 0xffff) << 8 | streak, RLX);
         f[F_RECS]++;
     }
+    if (g_fbmark) w[VKN_VIS_C_READ] = VKN_VIS_C_READ_MARK;
     for (int k = 0; k < F_N; k++) if (f[k]) atomic_fetch_add_explicit(&g_f[k], f[k], RLX);
 }
 
 // ---------------------------------------------------------------- the held lists
-typedef struct { etr_vkn_pkt p; etr_vkn_mx x; etr_vkn_hzd hz; uint8_t ph; } hdraw;   // [5.4г] ph 2: a phase-2 draw (hz its box)
-typedef struct { VkCommandBuffer cb; hdraw *d; uint32_t n, cap; const etr_vkn_pkt **pp; const etr_vkn_mx **xp; uint32_t *ord; int cls; } __attribute__((aligned(64))) hlist;
+// [5.15з 2.12] key: the draw's group (etr_vkn_pre2_group2), taken at the take while the draw path's packet is hot - the flush's order reads
+// 8 bytes a draw, not its cold ~2 KB; p / x hold only their used parts (etr_vkn_pkt_copy / etr_vkn_mx_copy) and go to the series by reference
+typedef struct { etr_vkn_pkt p; etr_vkn_mx x; etr_vkn_hzd hz; uint8_t ph; uint64_t key; } hdraw;   // [5.4г] ph 2: a phase-2 draw (hz its box)
+// [5.15з] scr: the flush's working arrays (pointers, order, the sort's table), kept between flushes (scr_busy: a nested flush mallocs its own)
+typedef struct { VkCommandBuffer cb; hdraw *d; uint32_t n, cap; uint8_t *scr; size_t scap; int scr_busy; int cls; } __attribute__((aligned(64))) hlist;
 static hlist g_l[CTX_N];
 // [5.4г 1.12] the phase-2 draws kept for the loop's boundary: pointers into the held list's arrays, which a deferring flush RETAINS (the
 // list gets another array: nothing is copied); the arrays come back to the free list once the phase-2 draws are recorded
@@ -122,7 +130,8 @@ uint64_t etr_vkn_pre2_group(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
     h = mix(h, (uint64_t)(uintptr_t)p->pl); h = mix(h, (uint64_t)(uintptr_t)p->wpl); h = mix(h, p->si); h = mix(h, p->ndyn);
     h = mix(h, (uint64_t)(uintptr_t)p->hs[0]); h = mix(h, (uint64_t)(uintptr_t)p->hs[1]); h = mix(h, (uint64_t)(uintptr_t)x->cset);
     h = mix(h, (uint64_t)(uintptr_t)p->ib); h = mix(h, p->itype); h = mix(h, x->used); h = mix(h, (uint64_t)(uintptr_t)x->mp);
-    for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if (x->used >> s & 1) { h = mix(h, s < p->nvb ? (uint64_t)(uintptr_t)p->vb[s] : 0); h = mix(h, x->stride[s]); }
+    if (!x->mp || !x->mp->pull)   // ([5.15д] a pulled program binds no stream: its record carries their addresses)
+        for (uint32_t s = 0; s < ETR_SORT_NVB; s++) if (x->used >> s & 1) { h = mix(h, s < p->nvb ? (uint64_t)(uintptr_t)p->vb[s] : 0); h = mix(h, x->stride[s]); }
     for (uint32_t q = 0; q < p->ndyn && q < ETR_SORT_NDYN; q++) if (!x->mp || x->mp->dword[q] < 0) h = mix(h, p->dyn[q] | (uint64_t)q << 32);   // (a delta block may differ)
     const uint8_t *dv = (const uint8_t *)&p->dv;
     for (size_t k = 0; k + 8 <= sizeof p->dv; k += 8) { uint64_t v; memcpy(&v, dv + k, 8); h = mix(h, v); }
@@ -134,7 +143,7 @@ uint64_t etr_vkn_pre2_group(const etr_vkn_pkt *p, const etr_vkn_mx *x) {
 uint64_t etr_vkn_pre2_group2(const etr_vkn_pkt *p, const etr_vkn_mx *x, int min, int vb) {
     uint64_t h = etr_vkn_pre2_group(p, x);
     if (min) h = mix(h, 0x5a17ull << 32 | p->wdyn);
-    if (vb) {
+    if (vb && !(x->mp && x->mp->pull)) {   // ([5.15д] a pulled program: any streams join a series)
         uint64_t m = UINT64_MAX;
         for (uint32_t s = 0; s < ETR_SORT_NVB && s < p->nvb; s++) if ((x->used >> s & 1) && x->stride[s]) { const uint64_t f = p->vbo[s] / x->stride[s]; if (f < m) m = f; }
         if (m == UINT64_MAX) m = 0;
@@ -143,42 +152,67 @@ uint64_t etr_vkn_pre2_group2(const etr_vkn_pkt *p, const etr_vkn_mx *x, int min,
     return h ? h : 1;
 }
 // a stable counting sort by group (the groups in the order of their first draws) - O(n) over an open-addressing table
-void etr_vkn_pre2_order(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order) { etr_vkn_pre2_order2(p, x, n, order, 0, 0); }
-void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order, int min, int vb) {
+// [5.15з 2.12] the core over the draws' keys (key(i)); w: its working memory, order_words(n) 8-byte words (NULL: allocated here)
+static uint32_t order_hs(uint32_t n) { uint32_t hs = 16; while (hs < 2 * n) hs <<= 1; return hs; }
+static size_t order_words(uint32_t n) { const uint32_t hs = order_hs(n); return (size_t)hs + (hs + 2ull * n + 2) / 2 + 1; }   // hk[hs], hv[hs] + bid[n] + cnt[n + 1] (u32)
+static void order_core(hdraw *const *v, const uint64_t *keys, uint32_t n, uint32_t *order, uint64_t *w) {
     for (uint32_t i = 0; i < n; i++) order[i] = i;
     if (n < 3) return;
-    uint32_t hs = 16; while (hs < 2 * n) hs <<= 1;
-    uint64_t *hk = calloc(hs, sizeof *hk); uint32_t *hv = malloc(sizeof *hv * hs), *bid = malloc(sizeof *bid * n), *cnt = calloc(n + 1, sizeof *cnt);
-    if (hk && hv && bid && cnt) {
-        uint32_t nb = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            const uint64_t key = min || vb ? etr_vkn_pre2_group2(p[i], x[i], min, vb) : etr_vkn_pre2_group(p[i], x[i]);
-            uint32_t h = (uint32_t)(key >> 40) & (hs - 1);
-            while (hk[h] && hk[h] != key) h = (h + 1) & (hs - 1);
-            if (!hk[h]) { hk[h] = key; hv[h] = nb++; }
-            bid[i] = hv[h]; cnt[bid[i] + 1]++;
-        }
-        for (uint32_t b = 1; b <= nb; b++) cnt[b] += cnt[b - 1];
-        for (uint32_t i = 0; i < n; i++) order[cnt[bid[i]]++] = i;
+    const uint32_t hs = order_hs(n);
+    uint64_t *own = w ? NULL : malloc(sizeof *own * order_words(n)); if (!w) w = own;
+    if (!w) return;
+    uint64_t *hk = w; uint32_t *hv = (uint32_t *)(hk + hs), *bid = hv + hs, *cnt = bid + n;
+    memset(hk, 0, sizeof *hk * hs); memset(cnt, 0, sizeof *cnt * (n + 1));
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t key = v ? v[i]->key : keys[i];
+        uint32_t h = (uint32_t)(key >> 40) & (hs - 1);
+        while (hk[h] && hk[h] != key) h = (h + 1) & (hs - 1);
+        if (!hk[h]) { hk[h] = key; hv[h] = nb++; }
+        bid[i] = hv[h]; cnt[bid[i] + 1]++;
     }
-    free(hk); free(hv); free(bid); free(cnt);
+    for (uint32_t b = 1; b <= nb; b++) cnt[b] += cnt[b - 1];
+    for (uint32_t i = 0; i < n; i++) order[cnt[bid[i]]++] = i;
+    free(own);
 }
+void etr_vkn_pre2_order(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order) { etr_vkn_pre2_order2(p, x, n, order, 0, 0); }
+void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, uint32_t *order, int min, int vb) {
+    uint64_t *keys = n >= 3 ? malloc(sizeof *keys * n) : NULL;
+    if (!keys) { for (uint32_t i = 0; i < n; i++) order[i] = i; return; }
+    for (uint32_t i = 0; i < n; i++) keys[i] = min || vb ? etr_vkn_pre2_group2(p[i], x[i], min, vb) : etr_vkn_pre2_group(p[i], x[i]);
+    order_core(NULL, keys, n, order, NULL);
+    free(keys);
+}
+// [5.15з 2.12] the list's working memory for a flush of n draws (words 8-byte words): kept between flushes; a nested flush of the same context
+// (never seen, but the series records through the draw path) gets its own (*own: free it)
+static uint64_t *scr_get(hlist *l, size_t words, void **own) {
+    *own = NULL;
+    const size_t need = words * 8;
+    if (!l->scr_busy) {
+        if (l->scap < need) { size_t c = l->scap ? l->scap : 65536; while (c < need) c *= 2; uint8_t *m = realloc(l->scr, c); if (m) { l->scr = m; l->scap = c; } }
+        if (l->scap >= need) { l->scr_busy = 1; return (uint64_t *)(void *)l->scr; }
+    }
+    *own = malloc(need);
+    return (uint64_t *)*own;
+}
+static void scr_put(hlist *l, void *own) { if (own) free(own); else l->scr_busy = 0; }
 static uint64_t p2_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 // record n held draws (v: pointers, any order) grouped into series; cull: phase-2 draws through the boundary's region (their boxes)
+// [5.15з 2.12] the order from the keys taken at the take (mk / g_vb as then); the arrays in the list's working memory, the draws by reference
 static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int mk, int verify, int cull, etr_vkn_series_st *st) {
-    const etr_vkn_pkt **pp = (const etr_vkn_pkt **)calloc(n, sizeof *pp), **op = (const etr_vkn_pkt **)malloc(sizeof *op * n);
-    const etr_vkn_mx **xp = (const etr_vkn_mx **)calloc(n, sizeof *xp), **ox = (const etr_vkn_mx **)malloc(sizeof *ox * n);
-    const etr_vkn_hzd **oh = cull ? (const etr_vkn_hzd **)malloc(sizeof *oh * n) : NULL; uint32_t *ord = (uint32_t *)malloc(sizeof *ord * n);
-    if (pp && op && xp && ox && ord && (!cull || oh)) {
-        for (uint32_t i = 0; i < n; i++) { pp[i] = &v[i]->p; xp[i] = &v[i]->x; }
-        etr_vkn_pre2_order2(pp, xp, n, ord, mk, g_vb);
-        for (uint32_t i = 0; i < n; i++) { op[i] = pp[ord[i]]; ox[i] = xp[ord[i]]; if (oh) oh[i] = &v[ord[i]]->hz; }
-        etr_vkn_merge_series2(ctx, cb, op, ox, n, verify, st, oh);
-    } else if (pp && xp) {   // (no memory: arrival order, no test)
-        for (uint32_t i = 0; i < n; i++) { pp[i] = &v[i]->p; xp[i] = &v[i]->x; }
-        etr_vkn_merge_series(ctx, cb, pp, xp, n, verify, st);
+    (void)mk;
+    hlist *l = &g_l[ctx]; void *own = NULL;
+    uint64_t *w = scr_get(l, 3ull * n + ((size_t)n + 1) / 2 + order_words(n), &own);
+    if (!w) {   // (no memory: arrival order, one draw at a time, no test)
+        for (uint32_t i = 0; i < n; i++) { const etr_vkn_pkt *pp = &v[i]->p; const etr_vkn_mx *xp = &v[i]->x; etr_vkn_merge_series(ctx, cb, &pp, &xp, 1, verify, st); }
+        return;
     }
-    free(pp); free(op); free(xp); free(ox); free(oh); free(ord);
+    const etr_vkn_pkt **op = (const etr_vkn_pkt **)(void *)w; const etr_vkn_mx **ox = (const etr_vkn_mx **)(void *)(w + n);
+    const etr_vkn_hzd **oh = (const etr_vkn_hzd **)(void *)(w + 2ull * n); uint32_t *ord = (uint32_t *)(void *)(w + 3ull * n);
+    order_core(v, NULL, n, ord, w + 3ull * n + ((size_t)n + 1) / 2);
+    for (uint32_t i = 0; i < n; i++) { const hdraw *d = v[ord[i]]; op[i] = &d->p; ox[i] = &d->x; oh[i] = &d->hz; }
+    etr_vkn_merge_series2(ctx, cb, op, ox, n, verify, st, cull ? oh : NULL);
+    scr_put(l, own);
 }
 static void count(int ctx, int mk, int why, uint32_t n, const etr_vkn_series_st *st, uint64_t t0) {
     if (why >= 0 && why < ETR_PRE2_W_N) cinc2(ctx, mk, S_FL + why, 1);
@@ -269,13 +303,14 @@ static int take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn
     if (l->n && l->cb != cb) { cinc2(ctx, l->cls != ETR_SORT_C_EQUAL, S_LOST, l->n); l->n = 0; }   // (a recording that never ended: its pass ended through the hook otherwise)
     if (l->n && l->cls != cls) etr_vkn_pre2_flush(ctx, ETR_PRE2_W_KEEP);   // [5.4в] (one class a list; the draw path flushes first anyway)
     if (!l->cap) {
-        l->d = malloc(sizeof *l->d * ETR_PRE2_CAP); l->pp = malloc(sizeof *l->pp * ETR_PRE2_CAP); l->xp = malloc(sizeof *l->xp * ETR_PRE2_CAP); l->ord = malloc(sizeof *l->ord * ETR_PRE2_CAP);
-        if (!l->d || !l->pp || !l->xp || !l->ord) { free(l->d); free(l->pp); free(l->xp); free(l->ord); l->d = NULL; l->pp = NULL; l->xp = NULL; l->ord = NULL; return 0; }
+        l->d = malloc(sizeof *l->d * ETR_PRE2_CAP);
+        if (!l->d) return 0;
         l->cap = ETR_PRE2_CAP;
     }
     if (l->n >= l->cap) etr_vkn_pre2_flush(ctx, ETR_PRE2_W_FULL);
     hdraw *d = &l->d[l->n++];
-    d->p = *p; d->x = *x;
+    etr_vkn_pkt_copy(&d->p, p); etr_vkn_mx_copy(&d->x, x, p->ndyn);   // [5.15з 2.12] the used parts only
+    d->key = etr_vkn_pre2_group2(p, x, mk, g_vb);                        // [5.15з] (the flush's order: as etr_vkn_pre2_order2 with min = mk, vb = g_vb)
     if (mk && g_t_noset) d->p.set = VK_NULL_HANDLE;   // [5.4г] host tests: the phone's held MIN draw (5.15б: its full set deferred, never made)
     d->ph = 0;   // [5.4г 1.12] a phase-2 draw of the two-phase pre-pass: its box
     if (mk && etr_vkn_hiz_take && etr_vkn_hiz_take(ctx, &d->p, &d->hz)) d->ph = 2;
@@ -302,6 +337,7 @@ void etr_vkn_pre2_install(void) {
     g_key = env_int("DM_VK_NATIVE_PRE2_KEY", 0) != 0;
     g_min = env_int("DM_VK_NATIVE_PRE2_MIN", 1); if (g_min < 0 || g_min > 2) g_min = 1;   // [5.4в]
     g_vb = env_int("DM_VK_NATIVE_PRE2_VB", 1) != 0;
+    g_fbmark = env_int("DM_VK_NATIVE_PRE2_FBMARK", 1) != 0;   // [5.15з 2.12]
     g_inst = 1;
     if (g_mode) vkn_vis_c_host(1);
     static const char *const k_m[3] = {"off (every draw its own command, as before 5.4)", "series: shading draws hidden for a while held and recorded as indirect multi-draws",

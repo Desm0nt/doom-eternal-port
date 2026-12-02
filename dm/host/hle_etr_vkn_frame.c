@@ -99,12 +99,19 @@ struct etr_vkn_rec {
     sync_t *fs[FS_MAX]; uint32_t nfs;   // CommandBufferFenceSync of this recording: fenced with its serial at the queue
     sync_t *pm[FS_MAX]; uint32_t npm;   // [2.13] the ones fenced inside a render pass: marked at the end of the buffer
     uint64_t serial;                    // [С4/1 26.11] this recording's number (etr_vkn_rec_serial): the ring of 2 gives cb back every other one
+    uint8_t vis_pend;                   // [5.15з 2.12] a chunk recorder whose visibility begin waits for its own thread (etr_vkn_rec_chunk_start)
 };
 static _Atomic uint64_t g_rec_serial;   // [С4/1] numbers of the recordings of all contexts (the first is 1)
 static int g_recid = 1;                 // [С4/1] DM_VK_NATIVE_RECID: 1 = the caches of "what is bound in this recording" key on the serial too
 static etr_vkn_rec g_rec[ETR_CTX_REC];   // [P3] the 13 + the chunk recorders (hle_etr_vkn_parrec.c)
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static int g_nowait = 1;   // [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT
+// [5.15з 2.12] DM_VK_NATIVE_PARREC_VISBEGIN=1 (default): a chunk recorder's visibility begin (the counter's feedback of the slot's last
+// recording - hle_etr_vkn_pre2.c, ~1400 records a shading chunk - the HiZ flags, the counter's arm dispatch) runs on the chunk's own thread
+// at its start (etr_vkn_rec_chunk_start, hle_etr_vkn_parrec.c run_chunk), the chunks at once, instead of one after the other on the
+// engine's thread before any chunk may start (fast63: ~0.25 ms a shading chunk, x3 before the go). Nothing is recorded into a chunk's
+// buffer between its begin and its start (the forks copy state only), so the buffer's commands are the same. =0: at the begin (as before).
+static int g_chunk_vis = 1;
 static const uint8_t *g_base; static uint64_t g_size;
 static uint64_t g_cbaddr[ETR_CTX_REC][2]; static _Atomic int g_found;
 static _Atomic int g_nrec = CTX_N;   // [P3] contexts ctx_of looks at: 13, or all once a shadow is registered
@@ -202,15 +209,31 @@ static void ctx_scan(void) {
     atomic_store_explicit(&g_found, n, memory_order_release);
     pthread_mutex_unlock(&g_scan_mu);
 }
+// [5.15з 2.12] the answer by the address's hash: (context << 1 | slot) + 1 of the last address found in that slot (0 = none), checked against
+// g_cbaddr (an address once known stays: g_cbaddr entries are set once, never moved) - one byte and one word instead of the walk over all
+// 21 recorders (2 acquire loads each; the chunks, where the draws are, sit at the end): ~21 k walks a frame (Fable review 7, 0.78 %).
+// A stale or raced hint only falls back to the walk. DM_VK_NATIVE_RECCUR=0: the walk always.
+enum { CBH_BITS = 8 };
+static _Atomic uint8_t g_cbh[1u << CBH_BITS];
+static int g_cbh_on = 1;
+static inline uint32_t cbh_of(uint64_t a) { return (uint32_t)((a >> 4 ^ a >> 12 ^ a >> 20) & ((1u << CBH_BITS) - 1)); }
 // context << 1 | slot, -1 = not a context buffer
 static int ctx_of(const void *cb, int may_scan) {
     const uint64_t a = (uint64_t)(uintptr_t)cb;
+    if (g_cbh_on && a) {
+        const uint32_t v = atomic_load_explicit(&g_cbh[cbh_of(a)], memory_order_relaxed);
+        if (v && __atomic_load_n(&g_cbaddr[(v - 1) >> 1][(v - 1) & 1], __ATOMIC_ACQUIRE) == a) return (int)v - 1;
+    }
     const int nr = atomic_load_explicit(&g_nrec, memory_order_acquire);
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < nr; i++) {
             const uint64_t s0 = __atomic_load_n(&g_cbaddr[i][0], __ATOMIC_ACQUIRE);
-            if (a == s0 && s0) return i << 1;
-            if (s0 && a == __atomic_load_n(&g_cbaddr[i][1], __ATOMIC_RELAXED)) return i << 1 | 1;
+            int v = -1;
+            if (a == s0 && s0) v = i << 1;
+            else if (s0 && a == __atomic_load_n(&g_cbaddr[i][1], __ATOMIC_RELAXED)) v = i << 1 | 1;
+            if (v < 0) continue;
+            if (g_cbh_on) atomic_store_explicit(&g_cbh[cbh_of(a)], (uint8_t)(v + 1), memory_order_relaxed);
+            return v;
         }
         if (!may_scan || pass) break;
         ctx_scan();
@@ -247,8 +270,16 @@ etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i) {
     r->cb = cb; vkn_rp_rec_begin(r->rp, cb, p->slot); r->rec = 1;
     if (vkn_mprof_level() >= 1) vkn_mprof_rec_begin((uint32_t)i, p->slot, cb, atomic_load_explicit(&g_frames, RLX));   // [fps 29.11] (level 0: the parent covers it)
     vkn_rp_rec_inherit(r->rp, p->rp);   // [P3 fast36] the engine may skip SetRenderTargets in the chunk (its cache in the copied context)
-    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
+    r->vis_pend = 0;
+    if (g_chunk_vis) r->vis_pend = 1;   // [5.15з] (at its start, on its thread)
+    else if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, cb, p->slot);
     return r;
+}
+// [5.15з 2.12] the chunk's thread, right before the engine draws into it: its visibility begin (DM_VK_NATIVE_PARREC_VISBEGIN)
+void etr_vkn_rec_chunk_start(etr_vkn_rec *r) {
+    if (!r || !r->rec || !r->vis_pend) return;
+    r->vis_pend = 0;
+    if (etr_vkn_vis_rec_begin) etr_vkn_vis_rec_begin(r, r->cb, r->slot);
 }
 // Ends chunk recorder r (its buffer waits for the parent's split); its fenced syncs go to the parent (fenced at the parent's queue: later, never early).
 int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p) {
@@ -257,7 +288,8 @@ int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p) {
     vkn_rp_rec_close(r->rp);
     for (uint32_t j = 0; j < r->npm; j++) mark_sync(r, r->pm[j], 1);
     r->npm = 0;
-    if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);
+    if (r->vis_pend) r->vis_pend = 0;   // [5.15з] (never started: a split that gave up - its visibility never began)
+    else if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r);
     if (vkn_mprof_level() >= 1) vkn_mprof_rec_close((uint32_t)r->ctx, r->cb);   // [fps 29.11] its bottom stamp (no pass open)
     r->rec = 0;
     const int rc = vkn_mtf_end((uint32_t)r->ctx);
@@ -480,6 +512,8 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
     const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
     g_nowait = env_int("DM_VK_NATIVE_PRESENT_NOWAIT", 1) != 0;   // [pres 27.11]
+    g_chunk_vis = env_int("DM_VK_NATIVE_PARREC_VISBEGIN", 1) != 0;   // [5.15з 2.12]
+    g_cbh_on = env_int("DM_VK_NATIVE_RECCUR", 1) != 0;                // [5.15з 2.12]
     const vkn_mtf_cfg cfg = {.nctx = ETR_CTX_ALL, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
                              .gpu_gate = g_nowait};
     if (vkn_mtf_init(&cfg)) return -1;

@@ -29,7 +29,9 @@
 // DM_VK_NATIVE_PCEN 1: the pass census every 10 s (also on with DM_VK_NATIVE_PROF >= 3); default 0 (diagnostic).
 #ifndef DM_HLE_ETR_VKN_SORT_H
 #define DM_HLE_ETR_VKN_SORT_H
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 #include "hle_etr_vkn_state.h"
 
@@ -55,7 +57,18 @@ typedef struct etr_vkn_pkt {
     // with a stride (vst), vvid: the VS reads VertexIndex / BaseVertex (one draw keeps its exact binding; a merged run folds anyway - its VS
     // subtracts the record word)
     uint8_t vb1, vvid; uint16_t vdecl, vfold, vst[ETR_SORT_NVB];
+    uint16_t vpool;                                 // [5.15д 1.12] stream s resolved in our pools (a buffer with a device address: it can be pulled)
 } etr_vkn_pkt;
+// [5.15з 2.12] a packet's copy without its unused entries: dyn past ndyn and the streams past nvb are never read (the draw path leaves them
+// stale too); the rest - every field after the streams included - is copied whole
+static inline void etr_vkn_pkt_copy(etr_vkn_pkt *d, const etr_vkn_pkt *s) {
+    const uint32_t nd = s->ndyn < ETR_SORT_NDYN ? s->ndyn : ETR_SORT_NDYN, nv = s->nvb < ETR_SORT_NVB ? s->nvb : ETR_SORT_NVB;
+    memcpy(d, s, offsetof(etr_vkn_pkt, dyn));
+    memcpy(d->dyn, s->dyn, sizeof *s->dyn * nd);
+    memcpy(&d->wset, &s->wset, offsetof(etr_vkn_pkt, vb) - offsetof(etr_vkn_pkt, wset));
+    memcpy(d->vb, s->vb, sizeof *s->vb * nv); memcpy(d->vbo, s->vbo, sizeof *s->vbo * nv);
+    memcpy(&d->nullb, &s->nullb, sizeof *s - offsetof(etr_vkn_pkt, nullb));
+}
 
 // ---- the draw path (hle_etr_vkn_draw.c) ----
 int etr_vkn_sort_mode(void);       // DM_VK_NATIVE_SORT in effect (0 = never hand over a draw)

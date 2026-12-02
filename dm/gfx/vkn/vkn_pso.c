@@ -176,6 +176,12 @@ int vkn_pso_fill_ci(const vkn_pso_key *k, const vkn_pso_src *src, int non_solid,
         if (!src->mod[i]) continue;
         VkPipelineShaderStageCreateInfo *s = &o->st[ns++];
         s->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; s->stage = stage[i]; s->module = src->mod[i]; s->pName = "main";
+        if (i == 0 && src->spec_n) {   // [ETERNAL 5.15д] the vertex stage's specialization (the pulled formats)
+            if (src->spec_n > VKN_PSO_SPEC_MAX) return -1;
+            for (uint32_t j = 0; j < src->spec_n; j++) o->me[j] = (VkSpecializationMapEntry){src->spec_id + j, 4u * j, 4};
+            o->si.mapEntryCount = src->spec_n; o->si.pMapEntries = o->me; o->si.dataSize = 4u * src->spec_n; o->si.pData = src->spec;
+            s->pSpecializationInfo = &o->si;
+        }
     }
     if (!ns || !src->mod[0]) return -1;
     const int tess = src->mod[1] && src->mod[2];
@@ -183,10 +189,10 @@ int vkn_pso_fill_ci(const vkn_pso_key *k, const vkn_pso_src *src, int non_solid,
     const vkn_pso_vtx *v = vkn_pso_vtx_get(k->vtx);
     uint32_t used = 0, have = 0, na = 0, nb = 0, recm = 0;
     if (src->rec_n) {   // [ETERNAL 3.6б] the record attributes' locations (the layout's attributes there are not read by the merged module)
-        if (src->rec_n > 8 || !src->rec_stride) return -1;
+        if (src->rec_n > VKN_PSO_REC_MAX || !src->rec_stride) return -1;
         for (uint32_t r = 0; r < src->rec_n; r++) { if (src->rec_loc[r] >= VKN_PSO_LOCS || (recm >> src->rec_loc[r] & 1)) return -1; recm |= 1u << src->rec_loc[r]; }
     }
-    for (uint32_t i = 0; v && i < v->nattr; i++) {
+    for (uint32_t i = 0; v && !src->pull && i < v->nattr; i++) {   // [ETERNAL 5.15д] (a pulling vertex module: none of the layout's)
         if (!v->a[i].fmt || (recm >> i & 1)) continue;
         const VkFormat f = vkn_pso_vk_vertex_format(v->a[i].fmt);
         if (f == VK_FORMAT_UNDEFINED || v->a[i].stream >= VKN_PSO_STREAMS || v->a[i].stream >= v->nstream) { o->fixups |= VKN_PSO_FIX_VTX_FORMAT; continue; }
@@ -203,7 +209,7 @@ int vkn_pso_fill_ci(const vkn_pso_key *k, const vkn_pso_src *src, int non_solid,
         for (uint32_t r = 0; r < src->rec_n; r++) { o->va[na++] = (VkVertexInputAttributeDescription){src->rec_loc[r], VKN_PSO_REC_BINDING, VK_FORMAT_R32G32B32A32_UINT, 16u * r}; have |= 1u << src->rec_loc[r]; }
         o->vb[nb++] = (VkVertexInputBindingDescription){VKN_PSO_REC_BINDING, src->rec_stride, VK_VERTEX_INPUT_RATE_INSTANCE};
     }
-    const uint32_t need = src->vs_inputs & ~have;
+    const uint32_t need = src->pull ? 0u : src->vs_inputs & ~have;
     if (need) {
         if (used >> VKN_PSO_NULL_BINDING & 1) o->fixups |= VKN_PSO_FIX_VTX_FORMAT;   // a stream sits on the constant binding: not added
         else {

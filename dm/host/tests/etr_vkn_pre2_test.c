@@ -104,7 +104,7 @@ static void run_sig(void) {
         memset(t_reg, 0, sizeof t_reg); t_reg[3] = 1;
         ent(0)[0] = 8; ent(0)[3] = t; rcd(0)[1] = v == 3 ? 1 : 0;   // hidden, hidden, hidden, visible
         etr_vkn_pre2_feedback(7, t_reg, CAP, 1);
-        CHECK_EQ(ent(0)[3], 0);   // (read once)
+        CHECK_EQ(t_reg[VKN_VIS_C_READ], VKN_VIS_C_READ_MARK); CHECK_EQ(ent(0)[3], t);   // (read once: [5.15з] the header's mark, the entry as it was)
         CHECK_EQ(etr_vkn_pre2_want(t), v == 1 || v == 2);
         etr_vkn_pre2_feedback(7, t_reg, CAP, 1);   // (a second read changes nothing)
         CHECK_EQ(etr_vkn_pre2_want(t), v == 1 || v == 2);
