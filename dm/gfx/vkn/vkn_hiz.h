@@ -80,10 +80,20 @@ void vkn_hiz_boundary_done(vkn_hiz_rec *h);
 
 typedef struct vkn_hiz_stats {
     uint64_t boundaries, refused, runs, cmds, noroom, grown, checks_rec;
+    // [5.4д 2.12] the audit (vkn_hiz_audit_set): recordings audited, their phase-2 commands (in runs), drawn (verdict 1), hidden (verdict 0),
+    // LOST (no verdict: the test never reached them - must be 0), runs whose count / compacted commands differ from the verdicts (must be 0)
+    uint64_t a_recs, a_cmds, a_vis, a_hid, a_lost, a_cnt_bad, a_out_bad, pyr_tiles;
     uint32_t gpu[VKN_HIZ_ST];   // the GPU's counters since start (vkn_hiz.comp: [0] tested [1] hidden [2] checked [3] checked + hidden [4] BAD [5..12] first bad
-                                // entries [13] a corner behind / past the planes [14] the rectangle too big [15] no box)
+                                // entries [13] a corner behind / past the planes [14] the rectangle too big [15] no box; [5.4д] [16] commands the test went
+                                // through [17] of them visible [18] level-0 pyramid tiles holding the far plane (nothing nearer drawn there) [19..22] tested
+                                // boxes by screen share < 1 %, < 10 %, < 50 %, >= 50 % [23] tested boxes whose rectangle touches a far-plane tile [24] tested
+                                // boxes whose nearest d' > 0.5 [25] whose rectangle's farthest d' > 0.5: one convention for both, or the matrix disagrees)
 } vkn_hiz_stats;
 void vkn_hiz_stats_get(vkn_hiz_stats *s);
+// [5.4д 2.12] every n-th recording of a recorder's ring slot is audited at the slot's next begin (its GPU work is done): every phase-2
+// command of its runs has the test's verdict (a command the test never reached keeps the take's mark: LOST), the compacted count and
+// commands of each run match the verdicts. 0 = no audit. The audit reads the region back (host-visible memory: a CPU cost - sampled).
+void vkn_hiz_audit_set(uint32_t every);
 
 // ---- the C models (the shader's arithmetic; host tests play the GPU with them) ----
 // The pyramid of a w x h depth image (row-major floats): t0 = ceil(w / 8) x ceil(h / 8) tiles, then t1 = ceil(t0w / 8) x ceil(t0h / 8)

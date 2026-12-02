@@ -220,6 +220,20 @@ static uint64_t r1_dev_of(r1_bda_ent *cache, VkBuffer b) {
     return a;
 }
 static int mrg_want(void) { return etr_vkn_merge_mode() || pre2_on() || rec1_on(); }   // [5.15] the merged modules / the window's room are needed
+#include "hle_etr_vkn_vtx.h"     // [5.15д 1.12] vertex pulling in the merged VS (weak: a link without it never pulls)
+#pragma weak etr_vkn_vtx_mode
+#pragma weak etr_vkn_vtx_pass
+#pragma weak etr_vkn_vtx_install
+#pragma weak etr_vkn_vtx_layout
+#pragma weak etr_vkn_vtx_words
+#pragma weak etr_vkn_vtx_slot_addr
+#pragma weak etr_vkn_vtx_check_fmt
+#pragma weak etr_vkn_vtx_note_prog
+#pragma weak etr_vkn_vtx_note_draw
+#pragma weak etr_vkn_vtx_note_check
+#pragma weak etr_vkn_vtx_census
+// DM_VK_NATIVE_REC1_VTX in effect (0: the module is not linked)
+static int vtx_mode(void) { return etr_vkn_vtx_mode && etr_vkn_vtx_layout && etr_vkn_vtx_words && etr_vkn_vtx_slot_addr ? etr_vkn_vtx_mode() : 0; }
 #pragma weak etr_vkn_shc_mode
 #pragma weak etr_vkn_shc_atlas
 #pragma weak etr_vkn_shc_hold
@@ -791,22 +805,32 @@ static void mrg_build(gprog *g, uint32_t *vw, size_t vn, uint32_t *fw, size_t fn
     etr_mrg_res rf; memset(&rf, 0, sizeof rf);
     uint32_t *vw0 = vw, *fw0 = fw; const size_t vn0 = vn, fn0 = fn; vw = fw = NULL;
     const int wbda = r1_bda();   // [5.15в] each plan with the blocks through their addresses first, then through the window
+    // [5.15д 1.12] DM_VK_NATIVE_REC1_VTX=1: the plans with vertex pulling first (with the blocks through their addresses; the pass's programs of
+    // DM_VK_NATIVE_REC1_VTX_PASS), then without - as before 5.15д
+    const int vm = vtx_mode() == 1 && wbda, vwant = vm && etr_vkn_vtx_pass && (etr_vkn_vtx_pass() >> (g->mod[4] ? 1 : 0) & 1);
+    const uint32_t vin = (uint32_t)__builtin_popcount(sv.in_locs), vslots = vin > ETR_VTX_SLOTS ? ETR_VTX_SLOTS : vin;
+    int pwhy = vtx_mode() != 1 ? -1 : !wbda ? ETR_VTX_P_NOBDA : !vwant ? ETR_VTX_P_PASS : ETR_VTX_P_OTHER;   // (=2: never pulled, not counted)
+    for (int pl = vwant; pl >= 0; pl--) {
     for (int t2 = 0; t2 < 6; t2++) {
         const int t = t2 >> 1, bd = !(t2 & 1);
         if (bd && !wbda) continue;
+        if (pl && !bd) continue;   // [5.15д]
         const int ut = t == 0 && ntx, uc = t < 2 && cond;
         if (t > 0 && !(t == 1 ? ntx && cond : ntx || cond)) continue;   // (the same plan again)
         free(vw); free(fw); vw = wdup(vw0, vn0); fw = wdup(fw0, fn0); vn = vn0; fn = fn0;
         if (!vw || (fw0 && !fw)) { why = ETR_MRG_P_SPV; break; }
-        const etr_vkn_mplan_in in = {ut ? tx : NULL, ut ? ntx : 0, uc, si + 1, 0, 1, vkn_heap_cap(th), vkn_heap_cap(sh), bd};
+        const etr_vkn_mplan_in in = {ut ? tx : NULL, ut ? ntx : 0, uc, si + 1, 0, 1, vkn_heap_cap(th), vkn_heap_cap(sh), bd, pl, vslots};
         why = etr_vkn_merge_plan_prog2 ? etr_vkn_merge_plan_prog2(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &in, &mp, &pv, &pf)
                                        : etr_vkn_merge_plan_prog(md, nd, g->vs_inputs, &sv, fw ? &sf : NULL, etr_vkn_merge_max_locs(), &mp, &pv, &pf);
-        if (why) continue;
-        if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; continue; }
-        if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &rf)) < 0) { why = ETR_MRG_P_SPV; continue; }
+        if (why) { if (pl) pwhy = why == ETR_MRG_P_WORDS || why == ETR_MRG_P_NOROOM_IN || why == ETR_MRG_P_NOROOM_OUT ? ETR_VTX_P_WORDS : ETR_VTX_P_OTHER; continue; }
+        if (etr_vkn_mrg_rewrite(&vw, &vn, &pv, &r) != 1) { why = ETR_MRG_P_SPV; if (pl) pwhy = ETR_VTX_P_SPV; continue; }
+        if (fw && (frc = etr_vkn_mrg_rewrite(&fw, &fn, &pf, &rf)) < 0) { why = ETR_MRG_P_SPV; if (pl) pwhy = ETR_VTX_P_SPV; continue; }
         if (!t_regen) etr_vkn_merge_note_feat(ut ? (int)ntx : 0, uc, t);   // [1.3 27.11]
         break;
     }
+    if (!why) { if (pl) pwhy = ETR_VTX_P_OK; break; }
+    }
+    if (pwhy >= 0 && !t_regen && etr_vkn_vtx_note_prog) etr_vkn_vtx_note_prog(pwhy);   // [5.15д]
     free(vw0); free(fw0);
     if (!why && wbda && !t_regen) atomic_fetch_add_explicit(mp.bda ? &c_bda_prog : &c_bda_fell, 1, RLX);   // [5.15c]
     if (why) goto out;
@@ -1325,6 +1349,7 @@ typedef struct dctx {
     struct { int armed, pool, pw, rr; uint64_t lo, hi; } s0t;   // t_s0 [dl 28.11] SET0FAST: what resolve_one / buf_desc saw (the rebase's facts)
     int uw_quiet;                                               // t_uw_quiet: the word reads are not counted (the dump, a binding bin_of counted)
     r1_bda_ent bda_cache[32];                                   // r1_dev_of: device addresses of pool buffers (one map generation)
+    struct vlay *vly;                                           // [5.15д] the layout plans of (program, vertex layout) (made on first use, VLY_N)
     int draw_ctx;                                               // t_draw_ctx [pic29]: the context whose draw resolve() runs (set before every resolve)
     uint64_t k[K_N] __attribute__((aligned(64)));   // the per-draw counters of this context (one writer)
 } dctx;
@@ -1429,6 +1454,8 @@ typedef struct dtls {
     etr_vkn_mx smx;
     etr_vkn_mx mx;
     etr_vkn_pkt pn;
+    vkn_pso_src mx_src;           // [5.15д] mx_fill's merged source (with the specialization words)
+    uint32_t vtx_spec[ETR_VTX_SPEC_N];   // [5.15д] vtx_fill's =2 plan
 } dtls;
 static __thread dtls t_D;
 #define DTLS dtls *const D __attribute__((unused)) = &t_D
@@ -2158,7 +2185,8 @@ static int emit_run(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr
     dctx *c = &g_dc[ctx];
     if (c->cb != cb) return -1;
     vbplan vp;   // [1.4 27.11] (vb1 0: the path before 1.4 - every stream at the first draw's offset)
-    if (vb1) {
+    if (x->mp && x->mp->pull) memset(&vp, 0, sizeof vp);   // [5.15д] (a pulled program: no stream; its commands carry vertexOffset 0)
+    else if (vb1) {
         vb_pkt(c, p, 0, kmin, kmax, 1u << ETR_MRG_REC_BINDING, 1, &vp);
         if ((vp.fm ? (int64_t)vp.v : -1) != (int64_t)v0) return -1;   // (the records were made for another V0)
         if (vp.fm) KA(c, c_vb1_run, 1); else KA(c, c_vb1_run_no, 1);
@@ -2215,20 +2243,21 @@ static int fs_storage(const gprog *g) {
 }
 // a vertex stream's buffer: our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros (counted) - [3.8 26.11] out of the
 // bind loop of draw_body, so that a draw the sort takes resolves its streams the same way
-static void vb_get(dctx *c, const etr_vkn_range *v, VkBuffer *vbp, uint64_t *vop) {
+static int vb_get(dctx *c, const etr_vkn_range *v, VkBuffer *vbp, uint64_t *vop) {   // ([5.15д] 1 = in our pools: a buffer with a device address)
     VkBuffer vb = g_zero.buf; uint64_t vo = g_zero.off;
     const uint64_t vn = v->size ? v->size : 1;   // [2.13] our pools, virtual pools, a copy of the bound range (<= 256 KB), else zeros
     const int rv = v->addr ? etr_vkn_lk_resolve(LK(c), (const void *)(uintptr_t)v->addr, vn, &vb, &vo) : ETR_RES_NONE;   // [3.14] cached
     if (rv == ETR_RES_VIRT) KA(c, c_vb_virt, 1);
     if (rv == ETR_RES_VSPLIT && vn > (64u << 10)) {   // a big bound range over two physical pieces: its first piece when it holds 64 KB (the draw reads from the start; counted)
         uint64_t vl = 0;
-        if (etr_vkn_lk_piece(LK(c), (const void *)(uintptr_t)v->addr, vn, &vb, &vo, &vl) >= 0 && vl >= (64u << 10)) { KA(c, c_vb_cut, 1); *vbp = vb; *vop = vo; return; }
+        if (etr_vkn_lk_piece(LK(c), (const void *)(uintptr_t)v->addr, vn, &vb, &vo, &vl) >= 0 && vl >= (64u << 10)) { KA(c, c_vb_cut, 1); *vbp = vb; *vop = vo; return 0; }   // ([5.15д] its first piece only: not pulled)
     }
     if (rv < 0) {
         if (v->addr && !ring_copy(c, v->addr, vn, 16, &vb, &vo)) { KA(c, c_vb_copy, 1); KA(c, c_vb_copy_b, vn); }
         else { vb = g_zero.buf; vo = g_zero.off; KA(c, c_vb_zero, 1); }
     }
     *vbp = vb; *vop = vo;
+    return rv == ETR_RES_OURS || rv == ETR_RES_VIRT;
 }
 // [1.4 27.11] a packet's streams 0..ns-1 and its vertex layout (etr_vkn_pkt.vb1..vst); at VB1=1 a stream the pipeline does not declare is
 // neither resolved nor bound (VK_NULL_HANDLE, 0 in the packet)
@@ -2237,10 +2266,10 @@ static void vb_fill(dctx *c, const gprog *g, int gsback, const vkn_pso_key *pk, 
     uint32_t decl = (1u << NVB) - 1, fold = 0; uint16_t st[NVB]; memset(st, 0, sizeof st);
     if (m) vb_lay(c, pk, &decl, &fold, st);
     q->vb1 = m != 0; q->vvid = g->vb_vid || (gsback && g->vb_out); q->vdecl = (uint16_t)decl; q->vfold = (uint16_t)fold; memcpy(q->vst, st, sizeof q->vst);
-    q->nvb = (uint32_t)ns;
+    q->nvb = (uint32_t)ns; q->vpool = 0;
     for (int s = 0; s < ns; s++) {
         if (m == 1 && !(decl >> s & 1)) { q->vb[s] = VK_NULL_HANDLE; q->vbo[s] = 0; }
-        else vb_get(c, &c->vb[s], &q->vb[s], &q->vbo[s]);
+        else if (vb_get(c, &c->vb[s], &q->vb[s], &q->vbo[s])) q->vpool |= (uint16_t)(1u << s);   // [5.15д]
     }
 }
 // [3.7] the 16 bytes block 8 of NVN stage ns shows the shader now: the recording's last (0, 16) update of the address its slot 8 binds
@@ -2590,11 +2619,53 @@ static VkDescriptorSet r1_full_set(dctx *c, int i, const gprog *g) {
     if (etr_vkn_rec1_note) etr_vkn_rec1_note(i, ETR_R1_S_ENSURE, 1);
     return s;
 }
-// [5.15з 2.12] nd: the draw's dynamic offsets (its packet's ndyn): only the head and their entries are cleared (etr_vkn_mx_clear), not ~1.2 KB
+// ---------------------------------------------------------------- [5.15д 1.12] vertex pulling (hle_etr_vkn_vtx.h)
+// The layout plans of (program, vertex layout) of a context (64 a context, direct-mapped; chk: =2 checked the plan's formats / slots)
+typedef struct vlay { const void *g; uint32_t vtx, ns; uint8_t chk; etr_vtx_lay lay; } vlay;
+enum { VLY_N = 64 };
+static vlay *vly_get(dctx *c, const gprog *g, uint32_t vtx, uint32_t ns) {
+    if (!c->vly && !(c->vly = calloc(VLY_N, sizeof *c->vly))) return NULL;
+    vlay *e = &c->vly[(uint32_t)(((uintptr_t)g >> 4) ^ vtx * 0x9e3779b1u) & (VLY_N - 1)];
+    if (e->g != g || e->vtx != vtx + 1 || e->ns != ns) { e->g = g; e->vtx = vtx + 1; e->ns = ns; e->chk = 0; etr_vkn_vtx_layout(vkn_pso_vtx_get(vtx), g->mrg.vlocs, ns, &e->lay, NULL); }
+    return e;
+}
+// the stream slots of a draw of program g (mx x): =1 (a pulled program) - its addresses, x->vbad why it cannot pull; =2 (the merged modules as
+// before) - the plan =1 would make, decoded back against the bound streams and (once a program / layout) the format plan against the reference
+static void vtx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *pk, const etr_vkn_pkt *q) {
+    const etr_vkn_mprog *mp = &g->mrg; const int ctx = (int)(c - g_dc), m2 = !mp->pull;
+    const uint32_t nl = (uint32_t)__builtin_popcount(mp->vlocs), ns = m2 ? (nl > ETR_VTX_SLOTS ? ETR_VTX_SLOTS : nl) : mp->pull_n;
+    vlay *e = vly_get(c, g, pk->vtx, ns);
+    int why = e ? e->lay.why : ETR_VTX_L_FMT;
+    x->vn = 0;
+    if (!why) {
+        for (uint32_t k = 0; k < e->lay.nslot && !why; k++) {
+            const uint32_t s = e->lay.sstream[k];
+            const uint64_t dev = s < q->nvb && q->vb[s] && (q->vpool >> s & 1) ? r1_dev_of(c->bda_cache, q->vb[s]) : 0, a = dev + q->vbo[s];
+            if (!dev) why = ETR_VTX_D_NOADDR;
+            else if ((e->lay.alst >> s & 1) && (a & 3)) why = ETR_VTX_D_ALIGN;
+            else { x->vaddr[k] = a; x->vdev[k] = dev; x->vstr[k] = (uint8_t)s; }
+        }
+        if (!why) { uint32_t wd[ETR_VTX_SLOTS + 1]; x->vn = e->lay.nslot; if (etr_vkn_vtx_words(x->vaddr, x->vn, wd)) why = ETR_VTX_D_FAR; }
+    }
+    if (!m2) { x->vbad = (uint8_t)why; if (etr_vkn_vtx_note_draw) etr_vkn_vtx_note_draw(ctx, why, e ? &e->lay : NULL, q->count); return; }
+    if (why) return;   // (=2: what =1 could not pull is not checked)
+    int bad_a = 0, bad_f = 0;
+    uint32_t wd[ETR_VTX_SLOTS + 1] = {0}; (void)etr_vkn_vtx_words(x->vaddr, x->vn, wd);
+    for (uint32_t k = 0; k < x->vn; k++) if (etr_vkn_vtx_slot_addr(wd, x->vn, k) != x->vdev[k] + q->vbo[x->vstr[k]]) bad_a = 1;
+    if (!e->chk && etr_vkn_vtx_check_fmt) {   // the format plan of this (program, layout): against the reference conversion; each location's slot = its stream
+        DTLS; uint32_t *spec = D->vtx_spec; etr_vtx_lay l2; const vkn_pso_vtx *v = vkn_pso_vtx_get(pk->vtx);
+        etr_vkn_vtx_layout(v, mp->vlocs, ns, &l2, spec);
+        bad_f = etr_vkn_vtx_check_fmt(v, l2.locs, spec, 16, 2) != 0;
+        for (uint32_t l = 0; l < ETR_VTX_LOCS; l++) if ((l2.locs >> l & 1) && (!v || l2.sstream[spec[ETR_VTX_SPEC_PER * l + ETR_VTX_J_SLOT] & 3] != v->a[l].stream)) bad_f = 1;
+        e->chk = (uint8_t)(1 + bad_f);
+    } else bad_f = e->chk == 2;
+    if (etr_vkn_vtx_note_check) etr_vkn_vtx_note_check(ctx, bad_a, bad_f);
+}
+// [5.15з 2.12] only the head, the entries of q->ndyn dynamic offsets and the tail are cleared (etr_vkn_mx_clear), not ~1.2 KB
 static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *pk, const etr_vkn_state_bind *bnd, const vkn_rp_info *pi, VkDescriptorSet set,
-                    int wv, const etr_vkn_vis_writer *w, uint32_t si, uint32_t nd) {
+                    int wv, const etr_vkn_vis_writer *w, uint32_t si, const etr_vkn_pkt *q) {
     DTLS;   // [5.15е]
-    etr_vkn_mx_clear(x, nd);
+    etr_vkn_mx_clear(x, q ? q->ndyn : ETR_SORT_NDYN);
     x->mp = &g->mrg;
     const vkn_pso_vtx *v = vkn_pso_vtx_get(pk->vtx);
     for (uint32_t a = 0; v && a < v->nattr && a < VKN_PSO_LOCS; a++) if (v->a[a].fmt && v->a[a].stream < v->nstream && v->a[a].stream < ETR_SORT_NVB) x->used |= 1u << v->a[a].stream;
@@ -2639,6 +2710,7 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
         if (x->tbad) KA(c, c_mt_bad, 1); else KA(c, c_mt_ok, 1);
     }
     if (mp->ok && mp->cond_word >= 0) { x->cset = cond_set(); x->cpl = g->pl_c; }
+    if (mp->ok && q && (mp->pull || vtx_mode() == 2)) vtx_fill(x, c, g, pk, q);   // [5.15д]
     // [3.6б-2] the census: what made two sets differ (a hash of each kind of descriptor; a windowed block's range left out). [mrg3 27.11]
     // 64 draws of every 512 a context (the census line's finer "set" reasons are of those: both draws of a pair hashed, else x->shno)
     const int shs = !t_mx_r1 && !((c->mx_n++ >> 6) & 7); x->shno = !shs;
@@ -2658,12 +2730,16 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
         }
     }
     if (!x->wset || x->inst || !pi) return;
+    if (mp->ok && mp->pull && x->vbad) return;   // [5.15д] (the draw goes the old path: no pipeline for a layout that cannot be pulled)
+    // [5.15д] a pulled program's merged pipelines: the key + ETR_MRG_VARIANT_PULL (its source: no stream, the layout's formats specialized)
+    vkn_pso_key pkv; if (mp->ok && mp->pull) { pkv = *pk; pkv.variant |= ETR_MRG_VARIANT_PULL; pk = &pkv; }
     // [mrg3 27.11] the memo: the merged key is the draw's key + ETR_MRG_VARIANT (the program, the writer's kind and the formats are in the
     // key: the same key always asks the same source), a pipeline once made is never replaced - the memo returns what the table would
     const uint32_t mh = (uint32_t)((pk->word ^ pk->prog * 0x9e3779b97f4a7c15ull ^ (uint64_t)pk->vtx << 40 ^ (uint64_t)pk->variant << 32 ^ pk->pass) >> 58);
     const uint32_t pg = vkn_pso_gen();
     if (c->mpc[mh].p && c->mpc[mh].gen == pg && !memcmp(&c->mpc[mh].k, pk, sizeof *pk)) { x->mpipe = c->mpc[mh].p; KA(c, c_mp_memo, 1); fp_note(x->mpipe, g); return; }
-    vkn_pso_src ms; memset(&ms, 0, sizeof ms);
+#define ms (D->mx_src)   // ([5.15д] 700 bytes with the specialization words: in the thread's block, not on the stack of every draw)
+    memset(&ms, 0, sizeof ms);
     memcpy(ms.mod, bnd->mod, sizeof ms.mod); ms.mod[0] = g->mrg.vs;
     if (wv && (pk->variant & ETR_VISBUF_VARIANT)) ms.mod[4] = etr_vkn_visbuf_mwriter(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);   // [5.20 V0 1.12] the id writer
     else if (wv) ms.mod[4] = etr_vkn_merge_flag_module(w->variant ? w->variant - 1 : 0, si + 1, g->mrg.fwd_loc);
@@ -2671,7 +2747,12 @@ static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *p
     if (!ms.mod[0] || ((wv || g->mod[4]) && !ms.mod[4])) return;
     ms.layout = x->cpl ? x->cpl : bnd->layout; ms.pass = pi->rp; ms.vs_inputs = g->vs_inputs;
     ms.rec_n = g->mrg.nvec; memcpy(ms.rec_loc, g->mrg.loc, sizeof ms.rec_loc); ms.rec_stride = (uint16_t)(16u * g->mrg.nvec);
+    if (g->mrg.pull) {   // [5.15д] no stream, no null binding; the layout's formats as the vertex stage's specialization
+        etr_vtx_lay lay; ms.pull = 1; ms.vs_inputs = 0; ms.spec_n = ETR_VTX_SPEC_N; ms.spec_id = ETR_VTX_SPEC_BASE;
+        if (etr_vkn_vtx_layout(vkn_pso_vtx_get(pk->vtx), g->mrg.vlocs, g->mrg.pull_n, &lay, ms.spec)) return;
+    }
     x->mpipe = etr_vkn_merge_pipeline(pk, &ms);
+#undef ms
     if (x->mpipe) { c->mpc[mh].k = *pk; c->mpc[mh].p = x->mpipe; c->mpc[mh].gen = pg; fp_note(x->mpipe, g); }
 }
 // [mrg3 27.11] lone programs (hle_etr_vkn_merge.h): a program of this context whose last ETR_MRG_LONE_N runs were all of one draw skips the
@@ -2878,7 +2959,7 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
     if (m == 2) {   // verify: the shadow of =1 (its anchor, its chunk), the record decoded back; the old path draws
         if (bw) { r1_anchor(c, cb, &an, x); etr_vkn_rec1_note(i, ETR_R1_S_SHBINDS, 1); etr_vkn_rec1_note_bind(i, bw); }
         if (nch) { c->r1_rok = 1; c->r1_rcb = cb; c->r1_rrid = c->rid; c->r1_stride = stride; c->r1_j = 0; c->r1_cap = ncap; etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1); }
-        vbplan vp; vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 0, &vp);   // (a plan: nothing counted, nothing bound)
+        vbplan vp; if (mp->pull) memset(&vp, 0, sizeof vp); else vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 0, &vp);   // (a plan: nothing counted, nothing bound; [5.15д] pulled: none)
         uint64_t vbase[ETR_SORT_NVB];
         for (uint32_t s = 0; s < ETR_SORT_NVB; s++) vbase[s] = s < p->nvb ? (vp.fm >> s & 1 ? vp.base[s] : p->vbo[s]) : 0;
         uint32_t rec[4 * ETR_MRG_VECS], cmd[5];
@@ -2913,7 +2994,8 @@ static int rec1_draw(dctx *c, int i, VkCommandBuffer cb, etr_vkn_rec *r, const g
         etr_vkn_rec1_note(i, ETR_R1_S_CHUNKS, 1);
     }
     // [1.4] the streams' plan (a VS reading VertexIndex subtracts the record word) - before anything is bound: [5.16] the series decides by it
-    vbplan vp; vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 1, &vp);
+    // [5.15д] a pulled program: no stream at all (its record carries their addresses), vertexOffset 0
+    vbplan vp; if (mp->pull) memset(&vp, 0, sizeof vp); else vb_pkt(c, p, 0, 0, 0, 1u << ETR_MRG_REC_BINDING, 1, &vp);
     // [5.16 30.11] the open series: this draw joins it only when nothing at all would be recorded for it before its command; else it is drawn now
     int join = rm && c->rn_n ? rn_join(c, i, cb, p, x, bw, nch, vq, fw != NULL, frb, fro, &vp) : -2;
     if (join >= 0) { rn_close(c, i, join); join = -2; }
@@ -3594,7 +3676,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (g->pc_st & 1) pc_bytes(c, st, 0, q->pc + ETR_PC16_VS_OFF); else memset(q->pc + ETR_PC16_VS_OFF, 0, 16);
                 if (g->pc_st & 16) pc_bytes(c, st, 1, q->pc + ETR_PC16_FS_OFF); else memset(q->pc + ETR_PC16_FS_OFF, 0, 16);
             }
-            mx_fill(&p2mx, c, g, pk, &bnd, pi, set, 0, &w, si, q->ndyn);
+            mx_fill(&p2mx, c, g, pk, &bnd, pi, set, 0, &w, si, q);
             p2mx.cw = p2cw; p2mx.fold = 1; p2mx.tag = p2tag;
             if (etr_vkn_merge_alone(q, &p2mx)) etr_vkn_pre2_note(i, ETR_PRE2_K_ALONE);
             else taken = etr_vkn_pre2_take(i, cb, q, &p2mx);
@@ -3679,7 +3761,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
                 if (mcls != ETR_SORT_C_MIN && mcls != ETR_SORT_C_MAX) { mcls = ETR_SORT_C_KEEP; if (etr_vkn_sort_held(i) || etr_vkn_merge_held(i)) etr_vkn_sort_flush(i); }   // [5.16] (nothing held: the open series stays open)
 #define r1x (D->r1x)
                 /* [5.15е] -> t_D */
-                t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn); t_mx_r1 = 0;
+                t_mx_r1 = 1; mx_fill(&r1x, c, g, pk, &bnd, pi, set, wv, &w, si, q); t_mx_r1 = 0;
                 r1x.cw = cw; r1x.fold = (uint8_t)(cplain && fold1); r1x.tag = cplain && fold1 ? p2tag : 0;
                 int t1 = 0;
                 if (mcls != ETR_SORT_C_KEEP) {
@@ -3704,14 +3786,14 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
             else if (scls != ETR_SORT_C_KEEP) {   // [3.6б-2] with its merge facts: the sorted replay hands it to the merge's runs
 #define smx (D->smx)
                 /* [5.15е] -> t_D */
-                if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
+                if (mm && etr_vkn_sort_take_mx) { mx_fill(&smx, c, g, pk, &bnd, pi, set, wv, &w, si, q); taken = etr_vkn_sort_take_mx(i, cb, q, &smx); }
                 else { taken = etr_vkn_sort_take(i, cb, q); if (taken && mm) etr_vkn_merge_note_skip(i, ETR_MRG_K_SORT); }
             }
             else if (mm) {
                 etr_vkn_sort_flush_held(i);
 #define mx (D->mx)
                 /* [5.15е] -> t_D */
-                mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si, q->ndyn);
+                mx_fill(&mx, c, g, pk, &bnd, pi, set, wv, &w, si, q);
                 mx.cw = cw; mx.fold = (uint8_t)(cplain && fold1);   // [2.2 27.11]
                 mx.tag = cplain && fold1 ? p2tag : 0;   // [5.4 30.11] (the merge's run tags its records too)
                 taken = etr_vkn_merge_take(i, cb, q, &mx);
@@ -4141,6 +4223,7 @@ void etr_vkn_draw_census(void) {
     if (etr_vkn_vslite_census) etr_vkn_vslite_census();   // [5.4б 30.11]
     if (etr_vkn_rec1_census) etr_vkn_rec1_census();       // [5.15 30.11]
     if (etr_vkn_runs_census) etr_vkn_runs_census();       // [5.16 30.11]
+    if (etr_vkn_vtx_census) etr_vkn_vtx_census();         // [5.15д 1.12]
     if (!g_on) return;
     kfold();   // [3.14]
     static uint64_t last_d, last_k, last_drop;
@@ -4281,6 +4364,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_uboword = env_int("DM_VK_NATIVE_UBOWORD", 1) != 0;   // [fast32]
     g_ib1 = env_int("DM_VK_NATIVE_IB1", 1); if (g_ib1 < 0 || g_ib1 > 2) g_ib1 = 1;   // [5.12 30.11]
     if (etr_vkn_rec1_install) etr_vkn_rec1_install();   // [5.15 30.11] DM_VK_NATIVE_REC1 (hle_etr_vkn_rec1.c)
+    if (etr_vkn_vtx_install) etr_vkn_vtx_install();     // [5.15д 1.12] DM_VK_NATIVE_REC1_VTX (hle_etr_vkn_vtx.c)
     LOG("[vkn] ib1 [5.12]: DM_VK_NATIVE_IB1=%d (%s)", g_ib1, g_ib1 == 1 ? "direct draws: the index buffer bound from its start, firstIndex = the draw's offset / the index size"
         : g_ib1 == 2 ? "verify: bound at the draw's offset as 0, the binds =1 would make counted" : "the index buffer bound at each draw's offset (as before)");
     etr_vkn_prebig_install(); g_pb = etr_vkn_prebig_on();   // [2.6 count 27.11] DM_VK_NATIVE_PREBIG_COUNT (off by default)
@@ -4342,6 +4426,25 @@ int etr_vkn_draw_merged_src(const void *gp, uint8_t wvar, vkn_pso_src *src) {
     if (g->mrg.cond_word >= 0) { if (!g->pl_c) return -1; src->layout = g->pl_c; }
     src->vs_inputs = g->vs_inputs;
     src->rec_n = g->mrg.nvec; memcpy(src->rec_loc, g->mrg.loc, sizeof src->rec_loc); src->rec_stride = (uint16_t)(16u * g->mrg.nvec);
+    return g->mrg.pull ? -1 : 0;   // ([5.15д] a pulled program's pipelines: etr_vkn_draw_merged_src2 with the key's layout)
+}
+// [5.15д 1.12] the same for a key of variant `variant` (ETR_MRG_VARIANT_PULL: a pulled program's - its layout vtx specialized) - a key of the
+// other kind than the program has now (the list made at another DM_VK_NATIVE_REC1_VTX): -1
+int etr_vkn_draw_merged_src2(const void *gp, uint8_t variant, uint32_t vtx, vkn_pso_src *src) {
+    const gprog *g = gp; if (!g || !src || !g->mrg.ok) return -1;
+    const int pv = (variant & ETR_MRG_VARIANT_PULL) != 0;
+    if (pv != (g->mrg.pull != 0)) return -1;
+    if (!pv) return etr_vkn_draw_merged_src(gp, (uint8_t)(variant & 0x1f), src);
+    const uint32_t si = g->heaps ? 2 : 0; const uint8_t wvar = (uint8_t)(variant & 0x1f);
+    src->mod[0] = g->mrg.vs;
+    if (wvar) src->mod[4] = etr_vkn_merge_flag_module((wvar & 0x0f) - 1, si + 1, g->mrg.fwd_loc);
+    else if (g->mod[4]) src->mod[4] = g->mrg.fs;
+    if ((wvar || g->mod[4]) && !src->mod[4]) return -1;
+    if (g->mrg.cond_word >= 0) { if (!g->pl_c) return -1; src->layout = g->pl_c; }
+    src->vs_inputs = 0;
+    src->rec_n = g->mrg.nvec; memcpy(src->rec_loc, g->mrg.loc, sizeof src->rec_loc); src->rec_stride = (uint16_t)(16u * g->mrg.nvec);
+    etr_vtx_lay lay; src->pull = 1; src->spec_n = ETR_VTX_SPEC_N; src->spec_id = ETR_VTX_SPEC_BASE;
+    if (!etr_vkn_vtx_layout || etr_vkn_vtx_layout(vkn_pso_vtx_get(vtx), g->mrg.vlocs, g->mrg.pull_n, &lay, src->spec)) return -1;
     return 0;
 }
 // [5.13 30.11] hle_etr_vkn_vis.c: every graphics program layout carries the VS | FS push range 0..31 (package 3.7), so the "в" writer can

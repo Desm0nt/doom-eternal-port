@@ -57,6 +57,7 @@ typedef struct etr_vkn_pkt {
     // with a stride (vst), vvid: the VS reads VertexIndex / BaseVertex (one draw keeps its exact binding; a merged run folds anyway - its VS
     // subtracts the record word)
     uint8_t vb1, vvid; uint16_t vdecl, vfold, vst[ETR_SORT_NVB];
+    uint16_t vpool;                                 // [5.15д 1.12] stream s resolved in our pools (a buffer with a device address: it can be pulled)
 } etr_vkn_pkt;
 // [5.15з 2.12] a packet's copy without its unused entries: dyn past ndyn and the streams past nvb are never read (the draw path leaves them
 // stale too); the rest - every field after the streams included - is copied whole
