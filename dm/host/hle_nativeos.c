@@ -264,7 +264,10 @@ static void sem_revert_check(void *s, uint32_t tag, uint64_t lr) {
         if (e->op == OP_SLEEP || e->op == OP_WOKE) continue;
         if (e->op != OP_SEM_REL || e->v <= 0) return;
         static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) >= 32) return;
-        uint64_t now = nos_tick(), frq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
+        uint64_t now = nos_tick(), frq = 1000000000;   // [Р1 2.12] nos_tick is CLOCK_MONOTONIC ns off aarch64 (the x86-64 host test t_nativeos)
+#if defined(__aarch64__)
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
+#endif
         const uint32_t *w = (const uint32_t *)s;
         LOG("[nativeos] semaphore %p count reverted: released to %d by thread %#x (lr %#llx) %.3f ms ago, now 0 at acquire by %#x (lr %#llx); bytes %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
             s, e->v, e->tid, (unsigned long long)e->lr, (double)(now - e->tick) * 1000.0 / (double)frq, tag, (unsigned long long)lr, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);

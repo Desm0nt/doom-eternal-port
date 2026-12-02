@@ -25,6 +25,7 @@ void dm_nos_wait_end(void *tok) { if (tok != (void *)1) abort(); g_end++; g_inwa
 int dm_detclock_enabled(void) { return g_det; }
 static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 uint64_t guest_ns(void) { return mono_ns(); }
+void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) { (void)a; (void)n; (void)tick0; }   // [Р1 2.12] hle_svc.c's (the semaphore revert check)
 #include "../hle_nativeos.c"
 
 static int g_fail; static const char *g_test = "init";
