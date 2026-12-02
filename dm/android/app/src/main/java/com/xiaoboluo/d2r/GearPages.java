@@ -14,6 +14,7 @@ import java.util.ArrayList;
 // applyDoomSettings (same prefs, same environment, same texts), plus the generic parts other ports had (Switch mode, picture shape, menu
 // language: XC2 / Diablo III / XC3). A port lists the ones it wants in GearHost.gearSections, in its order, between its own sections:
 //   fpsLimit       frame rate limit 30 / 60 / 90 / 120 (GearDisplay; DM_PRESENT_MAX_HZ, + mirrors like DOOM's DM_DOOM_TICK_MAX)   next launch
+//                  ([fps-limit 3.12] 0 in the list = "No limit"; live where GearHost.fpsLimitLive: Save calls GearHost.setFpsLimit)  (both)
 //   renderScale    3D resolution as a fraction (pref "res"; DOOM / Eternal: DM_DOOM_RES)                                          next launch
 //   sharpen        FSR RCAS sharpening (DM_GFX_SHARPEN, vulkan_present.cpp)                                                       next launch
 //   upscale        FSR 1 upscale to the screen (DM_GFX_UPSCALE=fsr; only DOOM 2016's vulkan_present.cpp has it so far)              next launch
@@ -46,14 +47,20 @@ final class GearPages {
                 String[] labels = new String[lims.size()]; int at = 0, cur = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
                 for (int i = 0; i < labels.length; i++) {
                     int l = lims.get(i);
-                    labels[i] = GearDisplay.fpsLimitAvailable(s.a, l) ? String.valueOf(l) : s.s("gear_fps_uneven", l);
+                    labels[i] = l == 0 ? s.s("gear_fps_unlimited") : GearDisplay.fpsLimitAvailable(s.a, l) ? String.valueOf(l) : s.s("gear_fps_uneven", l);   // [fps-limit] 0 = no limit
                     if (l == cur) at = i;
                 }
-                s.heading(box, s.whenKey("gear_fps_limit", false));
+                s.heading(box, s.whenKey("gear_fps_limit", s.host.fpsLimitLive()));   // [fps-limit] "now" where the port applies it live
                 g = s.radios(box, labels, at, true);
                 if (!lims.isEmpty() && lims.get(lims.size() - 1) > 60) s.text(box, s.s("gear_fps_note"));
             }
             public void save(GearSettings s, SharedPreferences.Editor game, SharedPreferences.Editor pad) { if (!lims.isEmpty()) game.putInt("fps_limit", lims.get(GearSettings.picked(g))); }
+            // [fps-limit 3.12] a port that applies the limit live (GearHost.fpsLimitLive, DOOM Eternal) gets it at Save while the game runs
+            public void after(GearSettings s) {
+                if (lims.isEmpty() || !s.host.fpsLimitLive() || !s.host.libraryLoaded() || !s.host.started()) return;
+                int lim = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
+                s.host.setFpsLimit(lim); s.host.crumb("frame rate limit " + (lim == 0 ? "none" : lim + " Hz") + " (live)");
+            }
             public void env(GearSettings s) throws ErrnoException {
                 int lim = GearDisplay.fpsLimit(s.a, s.gamePrefs(), limits, def, uneven);
                 if (uneven > 0 && lim == uneven) Os.setenv("DM_PRESENT_UNEVEN", "1", true); else Os.unsetenv("DM_PRESENT_UNEVEN");   // also when the mode is refused

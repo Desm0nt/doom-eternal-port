@@ -22,9 +22,11 @@ import java.util.List;
 //   Turnip options      no row: TU_DM_OPT=occ,ccu,lrz (our Turnip's patch 0001, verified on the device) unless dm/env / the shell set it
 // Generic rows (GearPages): 3D resolution (DM_DOOM_RES), sharpening, Vulkan driver + the driver manager (the default is our turnip27-occ3:
 // DmActivity.defaultDriver), game language, vibration, Switch mode (the pause menu's mode row too), look, dead zone, FPS counter, menu button,
-// on-screen controls (opacity / size / the full layout editor / reset), menu language. Not listed: fpsLimit (Eternal's hle_nvn.c has no
-// DM_PRESENT_MAX_HZ), upscale (its vulkan_present.cpp has no DM_GFX_UPSCALE), safeMode (no native side), updates (no public releases),
-// localPlay (no local wireless in this port).
+// on-screen controls (opacity / size / the full layout editor / reset), menu language. Not listed: upscale (its vulkan_present.cpp has no
+// DM_GFX_UPSCALE), safeMode (no native side), updates (no public releases), localPlay (no local wireless in this port).
+//   [fps-limit 3.12] frame rate limit (owner 3.12): no limit (default, owner 26.11) / 30 / 45 / 60 / 90, pref fps_limit -> DM_PRESENT_MAX_HZ
+//   (0 = none) at the start and live on Save (DmActivity.setFpsLimit -> PaceVote.setCap -> route B's pacer, host/hle_etr_vkn_pace.c);
+//   45 / 90 are offered where the display has a mode at a multiple (90 Hz), which the window then asks for (PaceVote, perf_android.c vote).
 final class EternalGear {
     private EternalGear() {}
     static final float[] RES_FRACTIONS = {1.0f, 0.85f, 0.75f, 0.67f};
@@ -35,12 +37,15 @@ final class EternalGear {
     static final String[] LANG_LABELS = {null /* gear_lang_system */, "Русский", "English"};   // game languages keep their own names
     static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS)
     static final int DRS_FPS_DEFAULT = 45;       // hle_eternal_ui.c default too
+    static final int[] FPS_LIMITS = {0, 30, 45, 60, 90};   // [fps-limit 3.12] 0 = no limit (GearPages.fpsLimit, DM_PRESENT_MAX_HZ)
+    static final int FPS_LIMIT_DEFAULT = 0;                  // owner 26.11: route B runs without a frame cap unless the player picks one
     static final String DEFAULT_DRIVER = "turnip27-occ3", DEFAULT_TU_DM_OPT = "occ,ccu,lrz";
 
     // The dialog, top to bottom (and the start environment in the same order)
     static List<GearSettings.Section> sections(DmActivity a, GearSettings g) {
         List<GearSettings.Section> l = new ArrayList<>();
         l.add(new Drs(a));
+        l.add(GearPages.fpsLimit(FPS_LIMITS, FPS_LIMIT_DEFAULT));   // [fps-limit 3.12]
         l.add(GearPages.renderScale(RES_FRACTIONS, RES_LABELS, "DM_DOOM_RES", null));
         l.add(GearPages.sharpen());
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));

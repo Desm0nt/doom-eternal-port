@@ -325,6 +325,10 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     @Override public VkDrivers drivers() { return drivers; }
     @Override public java.util.List<GearSettings.Section> gearSections(GearSettings g) { return EternalGear.sections(this, g); }
     @Override public float[] frameStats() { try { nativeFrameStats(gearStats); } catch (Throwable t) { gearStats[0] = 0; } return gearStats; }
+    // [fps-limit 3.12] the gear's frame rate limit applies live (GearPages.fpsLimit after Save): route B's pacer through PaceVote's native
+    // (perf_android.c nativeSetCap -> host/hle_etr_vkn_pace.c nvn_present_cap_set); the window's display mode follows the vote (PaceVote)
+    @Override public boolean fpsLimitLive() { return true; }
+    @Override public void setFpsLimit(int hz) { if (libraryLoaded) PaceVote.setCap(hz); }
     // [ETERNAL drv] our patched Turnip (bundled turnip27-occ3) stays the default (owner rule); without its package the shared rule per GPU
     @Override public String defaultDriver(VkDrivers d) { return EternalGear.defaultDriver(d); }
     // no automatic background downloads from DOOM 2016's drivers/manifest.json (Eternal never had them; the APK bundles occ3); the manager's

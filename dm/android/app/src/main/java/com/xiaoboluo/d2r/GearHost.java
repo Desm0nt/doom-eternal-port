@@ -62,4 +62,9 @@ interface GearHost {
     default String safeModeEvent() { return null; }
     // the folder with the logs for a bug report (the safe-mode notice names it), null = not named
     default File logsDir() { return null; }
+    // ---- [fps-limit 3.12] the frame rate limit row (GearPages.fpsLimit) applied live: true = its label says "applies immediately" and Save calls
+    // setFpsLimit(hz) (0 = no limit) while the game runs (DOOM Eternal: PaceVote.setCap -> route B's pacer, host/hle_etr_vkn_pace.c). The
+    // defaults keep every other port exactly as before (next launch only, through DM_PRESENT_MAX_HZ).
+    default boolean fpsLimitLive() { return false; }
+    default void setFpsLimit(int hz) {}
 }
