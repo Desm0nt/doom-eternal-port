@@ -841,13 +841,19 @@ public class DoomPadView extends View implements FrontMenu.Pad, PadSurface.Paint
         float x = b[0], y = b[1], hw = b[2], hh = b[3];
         float bw = b[2];
         if (!k.win && (k.name.equals("l") || k.name.equals("r") || k.name.equals("zl") || k.name.equals("zr") || k.kind == K_MENU)) bw = b[2] * 1.6f;
+        // [r9b] DM_PAD_STABLE (default): a stick's box is its whole travel (the knob anywhere: moveStick keeps it within R), so the box does not move
+        // while the knob does and lockCanvas gets the same rect frame after frame: libgui then has nothing to copy back (PadSurface's comment)
+        boolean whole = k.kind == K_STICK && PadSurface.stableBoxes;
         if (k.kind == K_STICK) {
             float R = b[2], kr = R * 0.42f;
-            out[0] = Math.min(x - R, x + k.kx - kr); out[1] = Math.min(y - R, y + k.ky - kr); out[2] = Math.max(x + R, x + k.kx + kr); out[3] = Math.max(y + R, y + k.ky + kr);
+            if (whole) { out[0] = x - R - kr; out[1] = y - R - kr; out[2] = x + R + kr; out[3] = y + R + kr; }
+            else { out[0] = Math.min(x - R, x + k.kx - kr); out[1] = Math.min(y - R, y + k.ky - kr); out[2] = Math.max(x + R, x + k.kx + kr); out[3] = Math.max(y + R, y + k.ky + kr); }
         } else { out[0] = x - hw; out[1] = y - hh; out[2] = x + hw; out[3] = y + hh; }
         if (k.custom == null) {
             float R = b[2];
-            skin.bounds(k.name, b[0], b[1], bw, b[3], k.kind == K_STICK ? k.kx / R : 0, k.kind == K_STICK ? k.ky / R : 0, getHeight(), out);
+            if (whole) {   // the knob sprite moves linearly with knobX / knobY: its two far corners hold every place
+                skin.bounds(k.name, b[0], b[1], bw, b[3], -1, -1, getHeight(), out); skin.bounds(k.name, b[0], b[1], bw, b[3], 1, 1, getHeight(), out);
+            } else skin.bounds(k.name, b[0], b[1], bw, b[3], k.kind == K_STICK ? k.kx / R : 0, k.kind == K_STICK ? k.ky / R : 0, getHeight(), out);
         }
         float m = 3 * dp + 2;
         out[0] -= m; out[1] -= m; out[2] += m; out[3] += m;
