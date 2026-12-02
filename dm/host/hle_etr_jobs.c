@@ -57,7 +57,7 @@ static const etr_jobs_word k_group4 = {0x2d1be70, 0xb900610au, 0xb900611fu};   /
 static const etr_jobs_word k_mask0  = {0x2d1ba58, 0x528003e1u, 0x528007e1u};   // mov w1, #0x1f -> #0x3f (group 0 takes priority 5 too)
 
 int etr_jobs_effective(const char *env, char *why, size_t n) {
-    int req = env && *env ? atoi(env) : 0;
+    int req = env && *env ? atoi(env) : 5;   // [owner 3.12] default 5 (s70: C 20.3-20.8 -> 18.8 ms at the owner's spot); 0..3 = the Switch layout
     if (req <= 3) { if (why) snprintf(why, n, "%s", req == 3 || req <= 0 ? "the Switch layout: 3 workers for the game's jobs + 2 platform workers" : "fewer than 3 is not offered: the Switch layout"); return 3; }
     if (req == 4) { if (why) snprintf(why, n, "4 workers for the game's jobs (Platform Worker 5 moved to the Default group) + 1 platform worker"); return 4; }
     if (why) snprintf(why, n, "%s5 general workers (both Platform workers in the Default group, which also takes platform jobs)",
@@ -185,7 +185,7 @@ static int g_eff = 3;
 int dm_etr_job_threads(void) { return g_eff; }
 
 void dm_etr_jobs_patch(module_t *m) {
-    char why[256]; const int eff = etr_jobs_effective(getenv("DM_JOB_THREADS"), why, sizeof why);
+    char why[256]; const char *jt = getenv("DM_JOB_THREADS"); if (!jt || !*jt) jt = "5 (default)"; const int eff = etr_jobs_effective(getenv("DM_JOB_THREADS"), why, sizeof why);
     const char *jw = getenv("DM_JOB_WATCH");
     if (eff > 3) {
         uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t lo = 0x2d1ba58, hi = 0x2d1be74;
@@ -196,11 +196,11 @@ void dm_etr_jobs_patch(module_t *m) {
             uint64_t bad = 0; const int r = etr_jobs_apply(m->base, m->size, eff, &bad);
             if (mprotect((void *)a0, a1 - a0, PROT_READ | PROT_EXEC)) die("[jobs] RX restore failed: refusing to run non-executable guest text");
             sys_icache_invalidate(m->base + lo, hi + 4 - lo);
-            if (r > 0) { g_eff = eff; LOG("[jobs] DM_JOB_THREADS=%s: %s; %d words of the job manager Init patched (main+0x2d1ba58..0x2d1be70)", getenv("DM_JOB_THREADS"), why, r); }
-            else LOG("[jobs] DM_JOB_THREADS=%s: main+%#llx is not the expected build: not patched, Switch layout", getenv("DM_JOB_THREADS"), (unsigned long long)bad);
+            if (r > 0) { g_eff = eff; LOG("[jobs] DM_JOB_THREADS=%s: %s; %d words of the job manager Init patched (main+0x2d1ba58..0x2d1be70)", jt, why, r); }
+            else LOG("[jobs] DM_JOB_THREADS=%s: main+%#llx is not the expected build: not patched, Switch layout", jt, (unsigned long long)bad);
         }
         if (jw && atoi(jw) <= 0) LOG("[jobs] note: DM_JOB_WATCH=0 - the job watch is off while the worker layout is changed");
-    } else LOG("[jobs] DM_JOB_THREADS=%s: %s (default)", getenv("DM_JOB_THREADS") ? getenv("DM_JOB_THREADS") : "0", why);
+    } else LOG("[jobs] DM_JOB_THREADS=%s: %s", jt, why);
     const char *ce = getenv("DM_JOB_CENSUS");
     if (ce && atoi(ce) > 0) {
         if (m->size < ETR_JOBS_MG_OFF + ETR_JOBS_POOL_OFF + 0xb8) { LOG("[jobs] census: main image %#zx too small, off", m->size); return; }

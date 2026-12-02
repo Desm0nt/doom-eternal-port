@@ -23,7 +23,7 @@ static void fill(uint8_t *b) { for (size_t i = 0; i < sizeof k_img / sizeof *k_i
 static uint32_t rd(const uint8_t *b, uint64_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; }
 
 static void t_effective(void) {
-    char why[256]; const char *in[] = {NULL, "", "0", "1", "3", "4", "5", "6", "8", "-1", "x"}; const int want[] = {3, 3, 3, 3, 3, 4, 5, 5, 5, 3, 3};
+    char why[256]; const char *in[] = {NULL, "", "0", "1", "3", "4", "5", "6", "8", "-1", "x"}; const int want[] = {5, 5, 3, 3, 3, 4, 5, 5, 5, 3, 3};   /* [owner 3.12] unset = 5 */
     for (int i = 0; i < 11; i++) { int e = etr_jobs_effective(in[i], why, sizeof why); CHECK(e == want[i], "effective(%s) = %d, want %d (%s)", in[i] ? in[i] : "NULL", e, want[i], why); }
     etr_jobs_effective("7", why, sizeof why); CHECK(strstr(why, "6+") != NULL, "6+ explains: %s", why);
 }
