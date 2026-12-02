@@ -34,7 +34,14 @@
 //                bracket may then differ only where two surfaces have exactly the same depth (the SORT=3 rule: a visible surface keeps
 //                its flag). Each draw of a checked call reports its class from the draw path (etr_vkn_lpre_po_class); a kind (A / B / C)
 //                is grouped only after DM_VK_NATIVE_PREORDER_PROBE (30) clean checked calls in the engine's order, and goes back to the
-//                engine's order for good at the first call with a draw of another class (red line). A call where two records share an
+//                engine's order for good at the first call with a draw of another class (red line). [5.5f.12 2.12] (review 14) The
+//                class is decided BEFORE a call is recorded: pass 1 predicts every draw's class from what the draw path will see - the state
+//                word of the binding in force (W_VtxLayout writes ctx+0x128 = the bound program's word [P]; before the call's first bind:
+//                ctx+0x128 as it is) and the colour targets ctx+0x140 (etr_vkn_sort_class, mode 3) - and a call with a draw predicted not
+//                "min" / "max", or with both, is drawn in the engine's order (counted; the kind stays on). The draws still report their
+//                class: one predicted fine that is not (a fragment stage writing storage - not predicted -, a word other than the model's)
+//                turns the kind off for good as before (red: "mispredicted"); calls predicted bad whose draws all report fine (the model
+//                wrong the safe way) switch the prediction of that kind off after 16 (red line; then as before 5.5f.12). A call where two records share an
 //                occlusion slot and grouping would change which comes last (the later bracket decides the slot's predicate, as the
 //                Switch's last report) is drawn in the engine's order.
 //   2            verify: the engine's order, every draw's class checked, the grouping counted (pipeline-key changes engine -> grouped).
@@ -73,7 +80,9 @@ void etr_vkn_lpre_stats(uint64_t out[ETR_LP_N]);
 // [5.14 30.11] the grouping: checked calls, grouped calls, surfaces grouped, probation calls, pipeline-key changes in the engine's order /
 // grouped, draws checked, order-dependent draws, end rebinds, calls with too many groups (> 64: the engine's order), no memory, calls
 // left in the engine's order because a shared occlusion slot's last bracket would change (the later report decides the predicate)
-enum { ETR_PO_CALLS, ETR_PO_GROUPED, ETR_PO_SURF, ETR_PO_PROBE, ETR_PO_CH_ENG, ETR_PO_CH_GRP, ETR_PO_CHECKED, ETR_PO_BAD, ETR_PO_REBIND, ETR_PO_MANY, ETR_PO_NOMEM, ETR_PO_SLOT, ETR_PO_N };
+// [5.5f.12] calls kept in the engine's order by the class prediction, draws whose reported class differed from the prediction
+enum { ETR_PO_CALLS, ETR_PO_GROUPED, ETR_PO_SURF, ETR_PO_PROBE, ETR_PO_CH_ENG, ETR_PO_CH_GRP, ETR_PO_CHECKED, ETR_PO_BAD, ETR_PO_REBIND, ETR_PO_MANY, ETR_PO_NOMEM, ETR_PO_SLOT,
+       ETR_PO_PRED, ETR_PO_MISPRED, ETR_PO_N };
 void etr_vkn_lpre_po_stats(uint64_t out[ETR_PO_N]);
 int etr_vkn_lpre_po_on(void);            // hle_etr_vkn_draw.c: 1 = this thread draws a checked loop call now (report each draw's class)
 void etr_vkn_lpre_po_class(int cls);     // its ETR_SORT_C_* (hle_etr_vkn_sort.h etr_vkn_sort_class, mode 3)
