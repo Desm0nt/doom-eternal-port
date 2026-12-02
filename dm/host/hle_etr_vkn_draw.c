@@ -2406,7 +2406,7 @@ static void fb_break(dctx *c, etr_vkn_rec *r, const gprog *g, memo *m, int ctx) 
         rinfo *ri = &m->ri[k]; vkn_img *im = ri->im;
         if (!im || !ri->tex) continue;
         int asp = 0;
-        if (vkn_rp_fxpass() && vkn_rp_is_target(rp, im) == 2) {
+        if (vkn_rp_fxpass() && vkn_fmt_is_depth(im->d.format) && vkn_rp_is_target(rp, im) == 2) {   // (a depth image first: no target walk for the rest)
             if (!ri->asp) { vkn_view_desc vd; ri->asp = m->d[k].view && vkn_img_view_desc(im, m->d[k].view, &vd) ? (uint8_t)(((vd.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1 : 0) | ((vd.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2 : 0)) : 0;
                             if (!ri->asp) ri->asp = 3; }
             asp = ri->asp;
