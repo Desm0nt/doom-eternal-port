@@ -17,6 +17,8 @@
 //   [5.15 30.11] r1 first / second: DM_VK_NATIVE_REC1=1 with the merged program M (the draw test's pre-pass frame of the merge): the first
 //             launch builds M's pipeline and its MERGED pipeline (key variant 0x40) in frames, both listed; the second builds both at load
 //             (the merged one from M's merged modules, etr_vkn_draw_merged_src) - 0 builds in frames, every draw through its record.
+//             [Р11 3.12] pinned to DM_VK_NATIVE_PRE2_MIN=0 (the record path); r1min first / second: the default PRE2_MIN=1 (5.4в) holds
+//             the same draws as series - the same two pipelines listed, pre-built at load, 0 in frames.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #define main etr_vkn_draw_test_main
 #pragma GCC diagnostic push
@@ -174,8 +176,12 @@ static void run_torn(void) {
 }
 
 // [5.15 30.11] the merged pipelines of DM_VK_NATIVE_REC1 listed and pre-built
-static void r1_launch(void) {
-    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1);
+// [Р11 3.12] since 5.4в (DM_VK_NATIVE_PRE2_MIN=1 by default) frame_merge's draws (depth GEQUAL with a write: the pre-pass's MAX class) are held
+// by the PRE2 MIN list and drawn as its series, not through the record path: rec1 "draws" 0, the r1 cases failed ("rec1 draws = 0, want 14").
+// r1 = the record path itself (PRE2_MIN=0, as draw_test's run_rec1); r1min = today's default (PRE2_MIN=1): the series' merged pipeline listed
+// and pre-built the same way (the same pipelines as r1's).
+static void r1_launch(int min) {
+    setenv("DM_VK_NATIVE_SORT", "0", 1); setenv("DM_VK_NATIVE_PC16", "1", 1); setenv("DM_VK_NATIVE_PRE2_MIN", min ? "1" : "0", 1);
     setup(NULL); bundle_pc16();
     etr_vkn_merge_test_reset(0, 256); etr_vkn_merge_test_dev(1, 32); etr_vkn_rec1_test_set(1);
     const uint8_t *p[1] = {g_ctrl[7]}; set_shaders(g_progM, 1, p); etr_vkn_draw_drain(); etr_vkn_warm_drain();
@@ -183,7 +189,7 @@ static void r1_launch(void) {
     for (int k = 0; k < 16; k++) ((uint16_t *)(g_mem + 0x3000))[k] = (uint16_t)k;
 }
 static void run_r1_first(void) {
-    r1_launch();
+    r1_launch(0);
     g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
     etr_vkn_warm_drain();
     const etr_vkn_warm_stats s = W();
@@ -192,7 +198,7 @@ static void run_r1_first(void) {
     end_launch("r1_first");
 }
 static void run_r1_second(void) {
-    r1_launch();
+    r1_launch(0);
     etr_vkn_warm_stats s = W();
     CHECK(s.loaded >= 2); CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ(s.warm_fail, 0); CHECK_EQ(s.refused[ETR_WARM_R_MERGED], 0);
     g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
@@ -200,6 +206,26 @@ static void run_r1_second(void) {
     CHECK_EQ(s.frame_builds, 0);   // the merged pipeline too: built at load
     CHECK_EQ(etr_vkn_rec1_stat("draws"), 14); CHECK_EQ(etr_vkn_rec1_stat("old"), 0); CHECK_EQ(etr_vkn_merge_stat("built"), 0);
     end_launch("r1_second");
+}
+static void run_r1min_first(void) {   // [Р11]
+    r1_launch(1);
+    g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
+    etr_vkn_warm_drain();
+    const etr_vkn_warm_stats s = W();
+    CHECK(s.frame_builds >= 2); CHECK_EQ(s.appended, (uint32_t)s.frame_builds);
+    CHECK_EQ(etr_vkn_pre2_stat("min:held"), 14); CHECK_EQ(etr_vkn_pre2_stat("min:lost"), 0); CHECK_EQ(etr_vkn_rec1_stat("draws"), 0);
+    CHECK(etr_vkn_merge_stat("built") >= 1);
+    end_launch("r1min_first");
+}
+static void run_r1min_second(void) {   // [Р11]
+    r1_launch(1);
+    etr_vkn_warm_stats s = W();
+    CHECK(s.loaded >= 2); CHECK_EQ(s.warm_builds, s.loaded); CHECK_EQ(s.warm_fail, 0); CHECK_EQ(s.refused[ETR_WARM_R_MERGED], 0);
+    g_since = mk_seq; frame_merge(0, 7); g_since = mk_seq; frame_merge(1, 7);
+    etr_vkn_warm_drain(); s = W();
+    CHECK_EQ(s.frame_builds, 0);   // the series' merged pipeline: built at load
+    CHECK_EQ(etr_vkn_pre2_stat("min:held"), 14); CHECK_EQ(etr_vkn_pre2_stat("min:lost"), 0); CHECK_EQ(etr_vkn_merge_stat("built"), 0);
+    end_launch("r1min_second");
 }
 static void wipe(void) { char c[600]; snprintf(c, sizeof c, "rm -f %s/etr-vkn-*", g_wdir); if (system(c)) {} }
 static int copy_file(const char *from, const char *to, const char *magic) {   // (a seed = the list's records under the seed header, no device)
@@ -441,7 +467,15 @@ int main(void) {
       CHECK(run(run_r1_second, "run_r1_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");
       CHECK(!strcmp(r1, pipes_of(out, "r1_second")));
       if (strcmp(r1, pipes_of(out, "r1_second"))) printf("  r1_first: %s\n  r1_second: %s\n", r1, pipes_of(out, "r1_second"));
-      printf("REC1 pipelines (M + merged) %s\n", r1); }
+      printf("REC1 pipelines (M + merged) %s\n", r1);
+      // [Р11 3.12] the same frames at PRE2_MIN=1 (the default): held as series, the same pipelines listed and pre-built
+      char m1[4096]; wipe();
+      CHECK(run(run_r1min_first, "run_r1min_first", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(m1, sizeof m1, "%s", pipes_of(out, "r1min_first"));
+      CHECK(run(run_r1min_second, "run_r1min_second", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");
+      CHECK(!strcmp(m1, pipes_of(out, "r1min_second")));
+      if (strcmp(m1, pipes_of(out, "r1min_second"))) printf("  r1min_first: %s\n  r1min_second: %s\n", m1, pipes_of(out, "r1min_second"));
+      CHECK(!strcmp(r1, m1));
+      printf("PRE2_MIN series pipelines (M + merged) %s\n", m1); }
     // [3.15 26.11] the culling-GS pre-pass: a directory of its own
     { char g1[4096]; wipe();
       CHECK(run(run_gs_first, "run_gs_first", out, sizeof out) == 0); HAS("VAL 0 MK 0"); snprintf(g1, sizeof g1, "%s", pipes_of(out, "gs_first"));

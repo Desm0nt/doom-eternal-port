@@ -13,7 +13,8 @@
 //   gpugate   [pres 27.11] cfg.gpu_gate (DM_VK_NATIVE_PRESENT_NOWAIT=1): the flush submits the head and right after it the tail with its
 //             vkCmdWaitEvents buffer first; the mock GPU holds the tail and everything after it until the host sets the event; the present
 //             returns at once (no CPU wait), its submit queues behind; the poke with the word unchanged sets nothing, with the word set the
-//             event; a waiter on another thread is released by a signal from the main thread (TSan); a gate nobody opens is forced by a
+//             event; a waiter on another thread is released by a signal from the main thread (TSan; [Р15 3.12] signalled once it is
+//             inside its wait, opened by the poke or by the waiter's own poll of the word - never forced); a gate nobody opens is forced by a
 //             wait after gate_ms; the next begin of the buffer resets the event; the same buffers in the same order as the CPU gate;
 //   prologue  recorded from 5 threads at once while frames are submitted: always first in a submit;
 //   present   the image is TRANSFER_SRC when the presenter sees it, back in its resting layout after the next submit;
@@ -287,16 +288,30 @@ static void test_gpu_gate(void) {
         CHECK(vkn_now_ns() - t0 < 5000000ull);                                                    // no wait for the signal (gate_ms = 10)
         CHECK(ps > g_slot_serial[NCTX - 1][slot]); CHECK(!vkn_mtf_done(ps));                      // queued behind the tail
         vkn_mtf_poke(); CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][slot]));                      // the word unchanged: still closed
+        vkn_mtf_stats sr0, sr1; vkn_mtf_stats_get(&sr0);
         if (round == 2) {   // a waiter on another thread, the signal from this one
             gg_wait_arg w = {ps, 0}; pthread_t t; pthread_create(&t, NULL, gg_waiter, &w);
-            struct timespec d = {0, 2000000}; nanosleep(&d, NULL);
+            // [Р15 3.12] the signal goes once the waiter is inside its wait (the waits counter), not after a fixed 2 ms (under TSan the
+            // thread may not have started by then: the round tested nothing)
+            const uint64_t tw = vkn_now_ns(); vkn_mtf_stats sw;
+            for (;;) { vkn_mtf_stats_get(&sw); if (sw.waits > sr0.waits || vkn_now_ns() - tw > 5000000000ull) break; struct timespec d = {0, 100000}; nanosleep(&d, NULL); }
+            CHECK(sw.waits > sr0.waits);
             __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke();
             pthread_join(t, NULL); CHECK(w.ok);
         } else { __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke(); }
         CHECK(vkn_mtf_wait(ps, UINT64_MAX));
+        vkn_mtf_stats_get(&sr1);
+        CHECK_EQ(sr1.gg_forced - sr0.gg_forced, 0);
+        if (round == 2) {
+            // [Р15 3.12] the waiter polls the word between its 0.5 ms fence slices (gg_check_locked from its reap): when it sees the new
+            // word between this thread's store and its poke it opens the gate itself (gg_open_poll). Both are the signal opening it (the
+            // waiter released by the word, not forced): one of the two, exactly once. Before: "gg_open_poke == 4" failed 1 run in ~30 (TSan).
+            CHECK_EQ((sr1.gg_open_poke + sr1.gg_open_poll) - (sr0.gg_open_poke + sr0.gg_open_poll), 1);
+        } else { CHECK_EQ(sr1.gg_open_poke - sr0.gg_open_poke, 1); CHECK_EQ(sr1.gg_open_poll - sr0.gg_open_poll, 0); }   // nobody else waits: the poke
     }
     vkn_mtf_stats_get(&s1);
-    CHECK_EQ(s1.gg_gates - s0.gg_gates, 4); CHECK_EQ(s1.gg_open_poke - s0.gg_open_poke, 4); CHECK_EQ(s1.gg_forced - s0.gg_forced, 0);
+    CHECK_EQ(s1.gg_gates - s0.gg_gates, 4); CHECK_EQ((s1.gg_open_poke + s1.gg_open_poll) - (s0.gg_open_poke + s0.gg_open_poll), 4); CHECK(s1.gg_open_poke - s0.gg_open_poke >= 3);
+    CHECK_EQ(s1.gg_forced - s0.gg_forced, 0);
     CHECK_EQ(s1.presents_waited - s0.presents_waited, 0); CHECK_EQ(s1.gate_forced - s0.gate_forced, 0); CHECK_EQ(s1.gg_fallback - s0.gg_fallback, 0);
     CHECK_EQ(s1.submits_by[VKN_MTF_C_POKE] - s0.submits_by[VKN_MTF_C_POKE], 0);              // no submit at the signal any more
     // opened before the flush: no GPU wait at all (as the CPU gate: submitted at once)

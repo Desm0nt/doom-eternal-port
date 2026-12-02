@@ -14,7 +14,13 @@
 //   cbfence   CommandBufferFenceSync: pending until the buffer is queued, then its serial; SyncWait on it waits for that submit.
 //   paced     [pace 26.11] 12 frames paced at 60 Hz on the real clock (hle_etr_vkn_pace.c with a real sleep), the END_FRAME event signalled
 //             by another thread 3 ms after the flush, the acquire before the begins / before the present in turn: no deadlock (alarm),
-//             no forced gate, every frame shown, ~16.7 ms a frame.
+//             no forced gate, every frame shown, ~16.7 ms a frame. [Р15 3.12] it flaked under TSan ("gate_opens_poke == 12"): evsig
+//             stores the word, then pokes; the present waiting in its pump loop may see the word in between and submit the tail itself
+//             (not counted as opened by the poke) - the root of vkn_mtf_test's gg_open_poke flake too. Now: the other thread signals
+//             once the present waits for the gate (presents_waited 12 of 12; not after a fixed 3 ms), the gate limit of this case is
+//             2 s (an acquire's pace sleep of up to a period lies between the flush and the present), every gate held at the flush and
+//             opened by its word (gated_flushes 12, forced 0), whichever thread saw it; a lock cycle between the present's wait and the
+//             signal still forces the gate (counted) or trips the alarm.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -165,11 +171,12 @@ static void frame(int f, int gate) {
     g_submits_last = mk_submits - m0;
     if (f >= 1) CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);   // 0x3299054
 }
+static const char *g_gate_ms = "20";   // [Р15 3.12] DM_VK_NATIVE_GATE_MS of the case (each case is a child process)
 static void setup(const char *submit_mode) {
     setenv("DM_VK_NATIVE", "1", 1); setenv("DM_VK_NATIVE_POOL", "0", 1); setenv("DM_VK_NATIVE_TEXMEM_MB", "64", 1); setenv("DM_VK_NATIVE_PASSLOG", "2", 1);
     setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
     if (!getenv("ETR_TEST_NONVN")) setenv("DM_VK_NATIVE_NONVN", "0", 1);   // [3.4] the 2.1 checks count the fake HLE's Begin / End / submit; run_nonvn: 3.4 on
-    setenv("DM_VK_NATIVE_GATE_MS", "20", 1);
+    setenv("DM_VK_NATIVE_GATE_MS", g_gate_ms, 1);   // [Р15 3.12] (run_paced: 2000)
     if (submit_mode) setenv("DM_VK_NATIVE_SUBMIT", submit_mode, 1); else unsetenv("DM_VK_NATIVE_SUBMIT");
     fake_main();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
@@ -287,7 +294,7 @@ static void run_nowait(void) {
     CHECK(s.presents == 6 && s.presents_rest == 6 && s.submits_by[VKN_MTF_C_PRESENT_OWN] == 0 && s.submits_by[VKN_MTF_C_POKE] == 0 && s.submits_by[VKN_MTF_C_FLUSH] == 10);
     CHECK(s.gg_gates == 4 && s.gg_open_poke == 4 && s.gg_forced == 0 && s.gg_fallback == 0 && s.presents_waited == 0 && s.gate_forced == 0 && s.gate_opens_poke == 0);
     fprintf(stderr, "nowait: the present took %.2f ms at most (gate cap 20 ms)\n", g_nw_present_ms);
-    CHECK(g_nw_present_ms < 10.0);
+    CHECK(g_nw_present_ms < 20.0);   // [Р15 3.12] (was < 10: the gate cap is the bound - a present waiting for the gate takes >= 20 ms; presents_waited 0 above is exact)
     print_seq();
     etr_vkn_frame_census();
     CHECK(mk_val_errors == 0 && mk_errors == 0);
@@ -304,27 +311,36 @@ static void run_rest_order(void) {   // run_rest's frames in frame_nowait's orde
 static void run_nowait_forced(void) {   // the signal never comes: nothing waits for it at the present; the frame's SyncWait forces it (red)
     setup(NULL);
     frame_nowait(0, 0, 0);
+    const uint64_t t0 = nw_now();   // [Р15 3.12] before frame 1: its gate is closed from its flush on, forced 20 ms after that (taken after
+                                    // frame 1 it missed the recording / present time: < 15 ms under TSan with a loaded machine, 1 run in 60)
     frame_nowait(1, 1, 0);
-    CHECK(g_nw_present_ms < 10.0);
-    const uint64_t t0 = nw_now();
+    CHECK(g_nw_present_ms < 20.0);   // [Р15 3.12] (was < 10: 2 of 60 TSan runs on a loaded machine took longer; presents_waited 0 below is exact)
     CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
-    CHECK(nw_now() - t0 >= 15000000ull);   // DM_VK_NATIVE_GATE_MS = 20
-    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gg_forced == 1 && s.gate_forced == 0 && s.fence_timeouts == 0);
+    CHECK(nw_now() - t0 >= 20000000ull);   // DM_VK_NATIVE_GATE_MS = 20
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gg_forced == 1 && s.gate_forced == 0 && s.fence_timeouts == 0 && s.presents_waited == 0);
     etr_vkn_frame_census();
     CHECK(mk_val_errors == 0 && mk_errors == 0);
 }
 // ---- [2.13] fence marks: a CommandBufferFenceSync is done where it stands in the buffer, before the submit's fence ----
 // ---- [pace 26.11] paced at 60 Hz on the real clock; the END_FRAME gate opened by another thread while the present waits for it ----
 static uint64_t rc_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static int g_rc_early, g_rc_late, g_rc_free;   // [Р15 3.12] acquires before their slot (a sleep), at / after it, of a never-shown texture (at 0)
 static uint64_t rc_wait(win_t *o, uint64_t at, uint64_t now) {
-    (void)o; if (at <= now) return 0;
+    (void)o;
+    if (!at) g_rc_free++; else if (at <= now) g_rc_late++; else g_rc_early++;
+    if (at <= now) return 0;
     const struct timespec t = {(time_t)(at / 1000000000ull), (long)(at % 1000000000ull)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL)) {}
     return at - now;
 }
 static uint64_t rc_period(const win_t *o, int tick) { (void)o; (void)tick; return 16666667ull; }
-typedef struct { uint32_t v; } sigjob;
-static void *signaller(void *a) { const sigjob *j = a; usleep(3000); evsig(&g_event, j->v); return NULL; }
+typedef struct { uint32_t v; uint64_t waited0; } sigjob;
+static void *signaller(void *a) {   // [Р15 3.12] the signal once the present waits for the gate (5 s cap: the checks then fail, no hang)
+    const sigjob *j = a;
+    const uint64_t t0 = rc_now();
+    for (;;) { vkn_mtf_stats s; vkn_mtf_stats_get(&s); if (s.presents_waited > j->waited0 || rc_now() - t0 > 5000000000ull) break; usleep(200); }
+    evsig(&g_event, j->v); return NULL;
+}
 static void frame_paced(int f, int acq_first) {
     const int slot = f & 1;
     int idx = acq_first ? acquire(&g_win, &g_acq_sync) : -1;
@@ -335,7 +351,8 @@ static void frame_paced(int f, int acq_first) {
     waitev(cbuf(CTX_N - 1, slot), &g_event, ++g_event_n);
     for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
     qfence(&g_frame_sync[slot]); flush();
-    pthread_t st; sigjob sj = {g_event_n}; pthread_create(&st, NULL, signaller, &sj);   // the upload job, on its own thread
+    vkn_mtf_stats s0; vkn_mtf_stats_get(&s0);
+    pthread_t st; sigjob sj = {g_event_n, s0.presents_waited}; pthread_create(&st, NULL, signaller, &sj);   // the upload job, on its own thread
     if (!acq_first) idx = acquire(&g_win, &g_acq_sync);
     present(&g_win, idx);
     pthread_join(st, NULL);
@@ -344,6 +361,7 @@ static void frame_paced(int f, int acq_first) {
 static void run_paced(void) {
     setenv("DM_VK_NATIVE_PRESENT_NOWAIT", "0", 1);   // [pres 27.11] (the present waits for the other thread's signal: the CPU gate)
     setenv("DM_VK_NATIVE_PACE", "1", 1);   // [owner 26.11] the default is uncapped now: the paced mode is asked for
+    g_gate_ms = "2000";   // [Р15 3.12]
     setup(NULL);
     static const etr_vkn_pace_ops ops = {rc_now, rc_wait, rc_period};
     etr_vkn_pace_test_ops(&ops);
@@ -356,8 +374,21 @@ static void run_paced(void) {
     fprintf(stderr, "paced: 12 frames in %.1f ms\n", ms);
     CHECK(ms >= 140.0 && ms < 3000.0);   // 2 textures: the first two acquires do not wait, then one a period
     CHECK(g_presented_rest == 12);
-    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gate_forced == 0 && s.gate_opens_poke == 12 && s.presents == 12);
-    etr_vkn_pace_stats ps; etr_vkn_pace_stats_get(&ps); CHECK(ps.paced == 12 && ps.acquires == 12 && ps.sleeps >= 9 && ps.clamps == 0);
+    // [Р15 3.12] every frame's gate held at the flush (gated_flushes) and opened by its word, none forced. Which thread saw the word first is
+    // not fixed: evsig stores it, then pokes; the present waiting in its 0.2 ms pump loop may see it in between and submit the tail itself
+    // (not counted as gate_opens_poke) - the same race as vkn_mtf_test's gg_open_poke. Before: "gate_opens_poke == 12" failed 6 of 32 runs
+    // (TSan, 4 runs at once), and 19 of 52 once the signal always came while the present waited.
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.gate_forced == 0 && s.gated_flushes == 12 && s.gates == 12 && s.gate_opens_poke <= 12 && s.presents == 12);
+    if (s.gate_forced || s.gated_flushes != 12) fprintf(stderr, "gates %llu held %llu opened by the poke %llu forced %llu\n", (unsigned long long)s.gates,
+                                                        (unsigned long long)s.gated_flushes, (unsigned long long)s.gate_opens_poke, (unsigned long long)s.gate_forced);
+    CHECK(s.presents_waited == 12); if (s.presents_waited != 12) fprintf(stderr, "presents_waited %llu, want 12\n", (unsigned long long)s.presents_waited);   // [Р15 3.12] every signal came while the present waited for it
+    // [Р15 3.12] was "sleeps >= 9": a frame later than its slot (TSan, a loaded machine: misses 2-4) needs no sleep at its next acquire -
+    // sleeps 7 / 8 in 2 of 60 runs. Now: the pacer slept at every acquire that came before its slot and only there (sleeps = early), the
+    // two never-shown textures free, every other acquire had a slot (early + late 10; unloaded: all 10 early)
+    etr_vkn_pace_stats ps; etr_vkn_pace_stats_get(&ps); CHECK(ps.paced == 12 && ps.acquires == 12 && ps.clamps == 0);
+    CHECK(ps.sleeps == (uint64_t)g_rc_early && g_rc_free == 2 && g_rc_early + g_rc_late == 10);
+    fprintf(stderr, "paced acquires: before the slot %d (sleeps %llu), at / after it %d, free %d; misses %llu\n", g_rc_early, (unsigned long long)ps.sleeps, g_rc_late,
+            g_rc_free, (unsigned long long)ps.misses);
     etr_vkn_frame_census();
     CHECK(mk_val_errors == 0 && mk_errors == 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
