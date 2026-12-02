@@ -39,7 +39,10 @@ int etr_vkn_draw_merged_src(const void *gprog, uint8_t wvar, struct vkn_pso_src 
 
 // ---- host-test doors ----
 void etr_vkn_warm_drain(void);   // wait (<= 10 s) until the workers have nothing they could do now: list loaded, notes written, jobs done
-void etr_vkn_warm_save(void);    // write the driver cache file now (the worker does it on its own timer)
+void etr_vkn_warm_save(void);    // write the driver cache file now (the worker does it on its own timer); unchanged content is not rewritten
+// [Р12 2.12] hle_lifecycle.c dm_host_shutdown (the graceful exit: the pause menu's quit, SIGTERM): the warm-up's main worker writes the driver
+// cache file now if it changed; the caller waits at most budget_ms for it (the write itself never runs on the caller's thread)
+void etr_vkn_warm_exit(int budget_ms);
 enum { ETR_WARM_NL_PROG, ETR_WARM_NL_PASSID, ETR_WARM_NL_RP, ETR_WARM_NL_MSAA, ETR_WARM_NL_FMT, ETR_WARM_NL_QUEUE, ETR_WARM_NL_FULL, ETR_WARM_NL_N };
 enum { ETR_WARM_R_FMT, ETR_WARM_R_PASS, ETR_WARM_R_WRITER, ETR_WARM_R_VTX, ETR_WARM_R_PARTS, ETR_WARM_R_MERGED, ETR_WARM_R_N };   // [5.15] R_MERGED: no merged modules
 typedef struct etr_vkn_warm_stats {
@@ -65,6 +68,10 @@ typedef struct etr_vkn_warm_stats {
     // [Р6] the fallback: keys queued, draws left out, draws =2 would leave out, async builds (ns, max, failed), cold builds kept in the
     // frame by reason (ETR_WARM_A_*)
     uint64_t as_queued, as_skipped, as_would, as_built, as_ns, as_max, as_fail, as_no[6];
+    // [Р12 2.12] the driver cache file: attempts found unchanged (nothing written), saves made because the app went to the background / at
+    // the graceful exit, VK_INCOMPLETE re-asks, the longest vkGetPipelineCacheData (the driver cache's lock: a frame's build waits that long)
+    // and the longest write (tmp + fsync + rename, on the warm-up's main worker)
+    uint64_t sv_same, sv_away, sv_exit, sv_retry, sv_get_max_ns, sv_wr_max_ns;
 } etr_vkn_warm_stats;
 enum { ETR_WARM_A_OPAQUE, ETR_WARM_A_STENCIL, ETR_WARM_A_NOCOLOR, ETR_WARM_A_SMALL, ETR_WARM_A_OTHER, ETR_WARM_A_FULL };
 // [Р6] hle_etr_vkn_state.c, a miss about to be built in a frame: 1 = leave the draw out (DM_VK_NATIVE_ASYNC_PIPE: its key is built off the

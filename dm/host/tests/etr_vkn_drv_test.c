@@ -88,6 +88,10 @@ static void c_turnip(void) {
     const int lk = vkn_drvw_lock(); CHECK_EQ(lk, 0); vkn_drvw_unlock(lk);
     CHECK(vkn_drvw_bias() == 1.0f); vkn_drvw_cleared(2); CHECK_EQ(g_forget_n, 0);
     vkn_drv_stats s; vkn_drv_stats_get(&s); CHECK_EQ(s.locked, 0);
+    // [5.5f.10 / review 30] noout decided off: the module above was not parsed (no facts: with noout switched on now it is "unknown", kept)
+    CHECK_EQ(s.facts_skipped, 1);
+    { vkn_drv_cfg on = *c; on.noout = 1; vkn_drv_test_set(&on); CHECK_EQ(masked((VkShaderModule)(uintptr_t)0x100), 0); vkn_drv_stats_get(&s); CHECK_EQ(s.noout_unknown, 1);
+      CHECK_EQ(masked(fake(0x101, 4, -1)), 1); vkn_drv_stats_get(&s); CHECK_EQ(s.facts_skipped, 1); }   // (noout on: parsed as before)
 }
 static void c_mali(void) {
     CHECK(dev(VK_API_VERSION_1_3, 18, "mali") != NULL);

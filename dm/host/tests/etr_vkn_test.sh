@@ -431,11 +431,12 @@ for v in plain asan tsan; do
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt | head -30; }
 done
 # [5.4 30.11] etr_vkn_pre2_test.c: hle_etr_vkn_pre2.c + hle_etr_vkn_merge.c (the predictor, the grouping order, frames where a surface comes out
-# from behind a corner - exact every frame -, two programs, mode 2, two recording threads + a feedback thread). Plain, ASan + UBSan, TSan.
+# from behind a corner - exact every frame -, two programs, mode 2, two recording threads + a feedback thread; [5.5f.7] every allocation of a
+# frame failed in turn). Plain, ASan + UBSan, TSan.
 t=etr_vkn_pre2_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_vtx.c -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_pre2.c dm/host/hle_etr_vkn_merge.c dm/host/hle_etr_vkn_mrg_spv.c dm/host/hle_etr_vkn_vtx.c -Wl,--wrap=malloc,--wrap=realloc,--wrap=calloc -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then   # [5.5f.7] the failing allocator (dm/gfx/vkn/tests/vkn_fail_alloc.h) echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
     echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"

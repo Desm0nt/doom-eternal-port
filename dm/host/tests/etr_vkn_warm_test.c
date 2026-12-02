@@ -26,6 +26,7 @@
 #undef main
 #include "../hle_etr_vkn_warm.h"
 #include "../../gfx/vkn/vkn_pso.h"
+#include <stdatomic.h>   // [Р12]
 
 static char g_wdir[256];
 static void pipes_print(const char *tag) {   // the content hashes of the live graphics pipelines, sorted
@@ -313,6 +314,96 @@ static void run_as1(void) {
     CHECK_EQ(t.frame_builds, s.frame_builds);
     end_launch("as1");
 }
+// [Р12 2.12] when the driver cache file is written (hle_etr_vkn_warm.c "WHEN THE DRIVER CACHE FILE IS WRITTEN"): every case a launch of its own
+//   timer   new builds, the quiet time (100 ms here): written once, no .tmp left; the test door after it: unchanged, not rewritten;
+//   hits    the next launch: every pre-build a driver cache hit - the timer finds the size unchanged: nothing written (it used to rewrite all);
+//   fail    the write fails (the .tmp path is a directory): tried again after the pause and written once it can be (it used to give up until
+//           the next build);
+//   inc     VK_INCOMPLETE twice (the cache grew between the size and the copy): asked again, the file whole (the next launch loads it);
+//   away    no quiet time (60 s): the app goes to the background (FocusState 3) - written at once; nothing new: not again;
+//   exit    no quiet time: the graceful exit's door - written by the worker before it returns; again with nothing new: nothing.
+static _Atomic int g_focus_test = 1;
+int dm_focus_now(void) { return atomic_load(&g_focus_test); }   // (hle_oe.c's in the game)
+#define WAIT_UNTIL(expr, ms) do { for (int w_ = 0; w_ < (ms) && !(expr); w_ += 5) { struct timespec t_ = {0, 5000000}; nanosleep(&t_, NULL); } } while (0)
+static long cache_want(void) { return 32 + 8 * (long)mk_pc_misses; }
+static int tmp_left(void) { char p[400]; snprintf(p, sizeof p, "%s/etr-vkn-pipeline-cache.bin.tmp", g_wdir); struct stat st; return !stat(p, &st); }
+static void r12_print(const char *tag) { const etr_vkn_warm_stats s = W();
+    fprintf(stderr, "R12 %s saves %llu away %llu exit %llu same %llu fail %llu retry %llu\n", tag, (unsigned long long)s.saves, (unsigned long long)s.sv_away,
+            (unsigned long long)s.sv_exit, (unsigned long long)s.sv_same, (unsigned long long)s.save_fail, (unsigned long long)s.sv_retry); }
+static void r12_show(const char *out) { const char *q = strstr(out, "R12 "); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); }
+static void run_r12_timer(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "100", 1);
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    WAIT_UNTIL(W().saves >= 1, 3000);
+    etr_vkn_warm_stats s = W(); r12_print("timer");
+    CHECK_EQ(s.saves, 1); CHECK_EQ(s.save_fail, 0); CHECK_EQ(s.sv_away, 0); CHECK_EQ(s.sv_exit, 0);
+    CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), cache_want()); CHECK(!tmp_left());
+    etr_vkn_warm_save(); s = W();
+    CHECK_EQ(s.saves, 1); CHECK(s.sv_same >= 1);   // the same content: not written again
+    end_launch("r12_timer");
+}
+static void run_r12_hits(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "100", 1);
+    setup(NULL); etr_vkn_warm_drain();
+    etr_vkn_warm_stats s = W();
+    CHECK(s.warm_builds >= 3); CHECK_EQ(mk_pc_misses, 0);   // every pre-build a hit
+    WAIT_UNTIL(W().sv_same >= 1, 3000);
+    { struct timespec t = {0, 300000000}; nanosleep(&t, NULL); }
+    s = W(); r12_print("hits");
+    CHECK(s.sv_same >= 1); CHECK_EQ(s.saves, 0); CHECK_EQ(s.save_fail, 0);
+    end_launch("r12_hits");
+    CHECK_EQ(W().saves, 0);   // (the test door: the hash of the copy = the loaded file's)
+}
+static void run_r12_fail(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "100", 1);
+    char t[400]; snprintf(t, sizeof t, "%s/etr-vkn-pipeline-cache.bin.tmp", g_wdir); CHECK_EQ(mkdir(t, 0755), 0);
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    WAIT_UNTIL(W().save_fail >= 1, 3000);
+    etr_vkn_warm_stats s = W(); CHECK(s.save_fail >= 1); CHECK_EQ(s.saves, 0); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), -1);
+    CHECK_EQ(rmdir(t), 0);
+    WAIT_UNTIL(W().saves >= 1, 3000);   // no new build: the retry alone
+    s = W(); r12_print("fail");
+    CHECK_EQ(s.saves, 1); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), cache_want()); CHECK(!tmp_left());
+    end_launch("r12_fail");
+}
+static void run_r12_inc(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "60000", 1);
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    CHECK_EQ(W().saves, 0);
+    pthread_mutex_lock(&mk_mu); mk_pc_incomplete = 2; pthread_mutex_unlock(&mk_mu);
+    etr_vkn_warm_save();
+    const etr_vkn_warm_stats s = W(); r12_print("inc");
+    CHECK_EQ(s.saves, 1); CHECK_EQ(s.sv_retry, 2); CHECK_EQ(s.save_fail, 0); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), cache_want());
+    end_launch("r12_inc");
+}
+static void run_r12_away(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "60000", 1);
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    { struct timespec t = {0, 300000000}; nanosleep(&t, NULL); }
+    CHECK_EQ(W().saves, 0);   // the quiet time not over: nothing yet
+    atomic_store(&g_focus_test, 3);   // onStop
+    WAIT_UNTIL(W().saves >= 1, 2000);
+    etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.saves, 1); CHECK_EQ(s.sv_away, 1); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), cache_want()); CHECK(!tmp_left());
+    { struct timespec t = {0, 600000000}; nanosleep(&t, NULL); }
+    s = W(); r12_print("away");
+    CHECK_EQ(s.saves, 1);   // nothing new: not again
+    atomic_store(&g_focus_test, 1);
+    end_launch("r12_away");
+}
+static void run_r12_exit(void) {
+    setenv("DM_VK_NATIVE_WARM_QUIET_MS", "60000", 1);
+    setup(NULL); frames(); etr_vkn_warm_drain();
+    WAIT_UNTIL(0, 100);
+    CHECK_EQ(W().saves, 0);
+    etr_vkn_warm_exit(3000);
+    etr_vkn_warm_stats s = W();
+    CHECK_EQ(s.saves, 1); CHECK_EQ(s.sv_exit, 1); CHECK_EQ(fsize("etr-vkn-pipeline-cache.bin"), cache_want());
+    etr_vkn_warm_exit(3000);
+    s = W(); r12_print("exit");
+    CHECK_EQ(s.saves, 1); CHECK_EQ(s.sv_exit, 1); CHECK_EQ(s.save_fail, 0);
+    end_launch("r12_exit");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21]; char first[4096], v1[4096];
@@ -370,6 +461,15 @@ int main(void) {
       CHECK(run(run_pxoff, "run_pxoff", out, sizeof out) == 0); HAS("DM_VK_NATIVE_WARM_PROGS=0 (off)");
       wipe(); CHECK(run(run_as1, "run_as1", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("DM_VK_NATIVE_ASYNC_PIPE=1");
       { const char *q = strstr(out, "PX as1 next"); if (q) printf("%.*s\n", (int)strcspn(q, "\n"), q); } }
+    // [Р12 2.12] when the cache file is written: a directory of its own per case
+    { wipe(); CHECK(run(run_r12_timer, "run_r12_timer", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("[vkn] warm (Р12): cache file: saves 1");
+      CHECK(run(run_r12_hits, "run_r12_hits", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("saves 0 (in the background 0, at the exit 0), unchanged ");
+      wipe(); CHECK(run(run_r12_fail, "run_r12_fail", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("could not be written");
+      wipe(); CHECK(run(run_r12_inc, "run_r12_inc", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("re-asked (VK_INCOMPLETE) 2");
+      CHECK(run(run_second, "run_second (after r12_inc)", out, sizeof out) == 0); HAS("VAL 0 MK 0"); HAS("in frames: pipeline builds 0 (+0)");   // the file whole
+      wipe(); CHECK(run(run_r12_away, "run_r12_away", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("(in the background 1, at the exit 0)");
+      wipe(); CHECK(run(run_r12_exit, "run_r12_exit", out, sizeof out) == 0); r12_show(out); HAS("VAL 0 MK 0"); HAS("at the exit the pipeline cache file is current");
+    }
     printf("first launch pipelines %s\n", first);
     wipe(); rmdir(g_wdir);
     if (g_fails) { printf("etr_vkn_warm_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

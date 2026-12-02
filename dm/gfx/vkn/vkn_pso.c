@@ -262,8 +262,11 @@ int vkn_pso_fill_ci(const vkn_pso_key *k, const vkn_pso_src *src, int non_solid,
 
 // ---------------------------------------------------------------- the shared table
 enum { CAP_BITS = 14, CAP = 1 << CAP_BITS, MAX_FILL = CAP * 3 / 4 };
-enum { E_NEW = 0, E_BUILDING = 1, E_READY = 2, E_FAILED = 3 };
-typedef struct { _Atomic uint64_t tag; vkn_pso_key key; _Atomic uint64_t pipe; _Atomic int state; } ent;
+// [5.5f.6 / review 27] E_RETRY: the last build failed for a temporary reason (out of host / device memory, no device yet, a module of the
+// program could not be made again from the pack now): built again by the first lookup after `retry` (0.1 s, doubling up to 6.4 s while
+// it keeps failing), one builder (the same CAS as E_NEW); E_FAILED stays for good (the driver refused the stages, a bad key, lost device).
+enum { E_NEW = 0, E_BUILDING = 1, E_READY = 2, E_FAILED = 3, E_RETRY = 4 };
+typedef struct { _Atomic uint64_t tag; vkn_pso_key key; _Atomic uint64_t pipe; _Atomic int state; _Atomic uint64_t retry; uint8_t tries; } ent;
 static ent *_Atomic g_tab; static uint32_t g_fill;
 static pthread_mutex_t g_tab_mu = PTHREAD_MUTEX_INITIALIZER, g_wait_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wait_cv = PTHREAD_COND_INITIALIZER;
@@ -280,7 +283,7 @@ static inline void slot_add(int slot, int k) {
     else VKN_PCNT_ADD(c_lk, k, 1);
 }
 static uint64_t slot_sum(int k) { uint64_t n = VKN_PCNT_GET(c_lk, k); for (int i = 0; i < VKN_PSO_SLOTS; i++) n += __atomic_load_n(&g_slot[i].v[k], __ATOMIC_RELAXED); return n; }
-static _Atomic uint64_t c_builds, c_waits, c_build_ns, c_build_max, c_full, c_fix, c_pipes, c_failed;
+static _Atomic uint64_t c_builds, c_waits, c_build_ns, c_build_max, c_full, c_fix, c_pipes, c_failed, c_retries;
 
 static ent *tab(void) {
     ent *t = atomic_load_explicit(&g_tab, memory_order_acquire);
@@ -308,6 +311,7 @@ static ent *insert(ent *t, const vkn_pso_key *k, uint64_t h, int *fresh) {
         for (uint32_t i = (uint32_t)h & (CAP - 1);; i = (i + 1) & (CAP - 1))
             if (!atomic_load_explicit(&t[i].tag, memory_order_relaxed)) { e = &t[i]; break; }
         e->key = *k; atomic_store_explicit(&e->state, E_NEW, memory_order_relaxed); atomic_store_explicit(&e->pipe, 0, memory_order_relaxed);
+        atomic_store_explicit(&e->retry, 0, memory_order_relaxed); e->tries = 0;
         atomic_store_explicit(&e->tag, h, memory_order_release);
         g_fill++;
     } else if (!e) atomic_fetch_add(&c_full, 1);
@@ -335,19 +339,21 @@ static VkPipelineCache cache(VkDevice dev) {
     pthread_mutex_unlock(&g_cache_mu);
     return c;
 }
-static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns);
-// [1.3 27.11] the modules a token stands for (vkn_smod.h: a program's dropped module is made again from the pack), pinned while it builds
-static VkPipeline build(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns) {
-    if (!vkn_smod_acquire || !src) return build_real(k, src, ns);
+static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns, int *tmp);
+// [1.3 27.11] the modules a token stands for (vkn_smod.h: a program's dropped module is made again from the pack), pinned while it builds.
+// [5.5f.6] *tmp = 1: the failure is temporary (built again later), 0: for good
+static VkPipeline build(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns, int *tmp) {
+    *tmp = 0;
+    if (!vkn_smod_acquire || !src) return build_real(k, src, ns, tmp);
     vkn_pso_src r = *src;
-    if (vkn_smod_acquire(src->mod, r.mod, 5)) { if (ns) *ns = 0; return VK_NULL_HANDLE; }
-    const VkPipeline p = build_real(k, &r, ns);
+    if (vkn_smod_acquire(src->mod, r.mod, 5)) { if (ns) *ns = 0; *tmp = 1; return VK_NULL_HANDLE; }   // (the pack's read / the regen: temporary)
+    const VkPipeline p = build_real(k, &r, ns, tmp);
     vkn_smod_release(src->mod, 5);
     return p;
 }
-static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns) {
+static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *ns, int *tmp) {
     const vkn_dev *d = vkn_device();
-    if (!d) return VK_NULL_HANDLE;
+    if (!d) { *tmp = 1; return VK_NULL_HANDLE; }
     vkn_pso_ci ci;
     if (vkn_pso_fill_ci(k, src, d->feat.fillModeNonSolid, &ci)) return VK_NULL_HANDLE;
     if (ci.fixups) atomic_fetch_add(&c_fix, 1);
@@ -358,7 +364,8 @@ static VkPipeline build_real(const vkn_pso_key *k, const vkn_pso_src *src, uint6
     const uint64_t fl = atomic_fetch_add(&c_inflight, 1) + 1;   // [3.3 26.11] builds at the same time (the peak: Turnip lost a device with 4)
     for (uint64_t m = atomic_load(&c_inflight_peak); fl > m && !atomic_compare_exchange_weak(&c_inflight_peak, &m, fl);) {}
     const int lk = vkn_drvw_lock();   // [4.3 27.11] DM_GFX_PIPE_SERIAL (PowerVR)
-    if (vkCreateGraphicsPipelines(d->dev, pc, 1, &ci.gp, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    const VkResult vr = vkCreateGraphicsPipelines(d->dev, pc, 1, &ci.gp, NULL, &p);
+    if (vr != VK_SUCCESS) { p = VK_NULL_HANDLE; *tmp = vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_TIMEOUT; }
     vkn_drvw_unlock(lk);
     atomic_fetch_sub(&c_inflight, 1);
     const uint64_t dt = vkn_now_ns() - t0;
@@ -382,17 +389,20 @@ VkPipeline vkn_pso_get_at(int slot, const vkn_pso_key *k, const vkn_pso_src *src
     }
     if (!src) return VK_NULL_HANDLE;
     if (!e && !(e = insert(t, k, h, NULL))) return VK_NULL_HANDLE;
-    int st = E_NEW;
+    int st = atomic_load_explicit(&e->state, memory_order_acquire);
+    if (st == E_RETRY && vkn_now_ns() < atomic_load_explicit(&e->retry, memory_order_relaxed)) return VK_NULL_HANDLE;   // [5.5f.6] not yet
+    if (st != E_RETRY) st = E_NEW;
     if (atomic_compare_exchange_strong_explicit(&e->state, &st, E_BUILDING, memory_order_acq_rel, memory_order_acquire)) {
-        uint64_t bns = 0; const VkPipeline p = build(k, src, &bns);   // [3.3 26.11] (the build hook gets the time too)
+        uint64_t bns = 0; int tmp = 0; const VkPipeline p = build(k, src, &bns, &tmp);   // [3.3 26.11] (the build hook gets the time too)
         if (ns) *ns = bns;
         atomic_store_explicit(&e->pipe, (uint64_t)(uintptr_t)p, memory_order_relaxed);
+        if (!p && tmp) { atomic_store_explicit(&e->retry, vkn_now_ns() + (100000000ull << (e->tries < 6 ? e->tries++ : 6)), memory_order_relaxed); }   // [5.5f.6] (the builder alone writes tries)
         pthread_mutex_lock(&g_wait_mu);
-        atomic_store_explicit(&e->state, p ? E_READY : E_FAILED, memory_order_release);
+        atomic_store_explicit(&e->state, p ? E_READY : tmp ? E_RETRY : E_FAILED, memory_order_release);
         pthread_cond_broadcast(&g_wait_cv);
         pthread_mutex_unlock(&g_wait_mu);
         atomic_fetch_add(&c_builds, 1);
-        atomic_fetch_add(p ? &c_pipes : &c_failed, 1);
+        atomic_fetch_add(p ? &c_pipes : tmp ? &c_retries : &c_failed, 1);
         if (built) *built = 1;
         const vkn_pso_build_fn hook = atomic_load(&g_build_hook);   // [3.3 26.11] after the publish (the waiters run on)
         if (hook) hook(k, src, p, bns);
@@ -413,7 +423,7 @@ int vkn_pso_build_once(const vkn_pso_key *k, const vkn_pso_src *src, uint64_t *n
     if (ns) *ns = 0;
     const vkn_dev *d = vkn_device();
     if (!d || !k || !src) return -1;
-    const VkPipeline p = build(k, src, ns);
+    int tmp = 0; const VkPipeline p = build(k, src, ns, &tmp);
     if (!p) return -1;
     vkDestroyPipeline(d->dev, p, NULL);
     return 0;
@@ -434,7 +444,7 @@ int vkn_pso_touch(const vkn_pso_key *k) {
 void vkn_pso_stats_get(vkn_pso_stats *s) {
     memset(s, 0, sizeof *s);
     pthread_mutex_lock(&g_tab_mu); s->entries = g_fill; pthread_mutex_unlock(&g_tab_mu);
-    s->pipelines = (uint32_t)atomic_load(&c_pipes); s->failed = (uint32_t)atomic_load(&c_failed);
+    s->pipelines = (uint32_t)atomic_load(&c_pipes); s->failed = (uint32_t)atomic_load(&c_failed); s->retries = (uint32_t)atomic_load(&c_retries);
     pthread_mutex_lock(&g_vtx_mu); s->vtx_ids = g_nvtx; pthread_mutex_unlock(&g_vtx_mu);
     s->lookups = slot_sum(P_LOOKUPS); s->hits = slot_sum(P_HITS); s->builds = atomic_load(&c_builds); s->waits = atomic_load(&c_waits);
     s->build_ns = atomic_load(&c_build_ns); s->build_max_ns = atomic_load(&c_build_max); s->table_full = atomic_load(&c_full);
@@ -449,6 +459,6 @@ void vkn_pso_reset(void) {
     pthread_mutex_lock(&g_cache_mu); g_cache = VK_NULL_HANDLE; pthread_mutex_unlock(&g_cache_mu);
     VKN_PCNT_CLEAR(c_lk, P_N); for (int i = 0; i < VKN_PSO_SLOTS; i++) for (int k = 0; k < P_N; k++) __atomic_store_n(&g_slot[i].v[k], 0, __ATOMIC_RELAXED);
     atomic_fetch_add(&g_gen, 1); atomic_store(&c_builds, 0); atomic_store(&c_waits, 0); atomic_store(&c_build_ns, 0);
-    atomic_store(&c_build_max, 0); atomic_store(&c_full, 0); atomic_store(&c_fix, 0); atomic_store(&c_pipes, 0); atomic_store(&c_failed, 0); atomic_store(&c_vtx_full, 0);
+    atomic_store(&c_build_max, 0); atomic_store(&c_full, 0); atomic_store(&c_fix, 0); atomic_store(&c_pipes, 0); atomic_store(&c_failed, 0); atomic_store(&c_retries, 0); atomic_store(&c_vtx_full, 0);
 }
 #endif

@@ -591,6 +591,8 @@ static int mk_pc_hits MK_U, mk_pc_misses MK_U, mk_pc_bad_data MK_U, mk_pc_loaded
 // [ETERNAL Р6 2.12] mk_pc_shader = 1: the cache also keeps the compiled STAGES as Turnip does (their code hashes only: no fixed-function state,
 // no vertex input, no pass), as entries with bit 63; mk_pc_sh_hits / _misses: graphics builds whose stage set the cache had / lacked
 static int mk_pc_shader MK_U, mk_pc_sh_hits MK_U, mk_pc_sh_misses MK_U;
+// [ETERNAL Р12 2.12] mk_pc_incomplete = N: the next N copies of a cache's data return VK_INCOMPLETE with half of it written (the cache "grew")
+static int mk_pc_incomplete MK_U;
 static int mk_pc_of(uint64_t h) { for (uint32_t i = 0; i < mk_npc; i++) if (mk_pc[i].h == h) return (int)i; return -1; }   // under mk_mu
 static int mk_pc_add(int c, uint64_t v) {   // under mk_mu: 1 = it was there
     for (uint32_t i = 0; i < mk_pc[c].n; i++) if (mk_pc[c].v[i] == v) return 1;
@@ -612,10 +614,12 @@ VkResult vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, 
     *out = (VkPipelineCache)(uintptr_t)h; return VK_SUCCESS;
 }
 static int mk_pipe_fail_calls;
+static int mk_fail_pipe MK_U;   // [ETERNAL 5.5f.6] the next N vkCreateGraphicsPipelines fail with VK_ERROR_OUT_OF_HOST_MEMORY (a temporary failure)
 static int mk_smod_check;   // [ETERNAL 1.3] 1 = a graphics pipeline's stage modules must be live mock modules (tests of real modules only)
 VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
     (void)a; mk_dev_check(d, "vkCreateGraphicsPipelines");
     if (n != 1) mk_err("vkCreateGraphicsPipelines: %u at once", n);
+    if (__atomic_load_n(&mk_fail_pipe, __ATOMIC_RELAXED) > 0 && __atomic_sub_fetch(&mk_fail_pipe, 1, __ATOMIC_RELAXED) >= 0) { __atomic_add_fetch(&mk_pipe_fail_calls, 1, __ATOMIC_RELAXED); *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY; }
     for (uint32_t i = 0; i < ci->stageCount; i++) if (ci->pStages[i].module == MK_BAD_MODULE) { mk_pipe_fail_calls++; *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
     pthread_mutex_lock(&mk_mu);
     if (!mk_find((uint64_t)(uintptr_t)ci->layout, MK_PL)) mk_err("graphics pipeline with a dead layout");
@@ -1002,6 +1006,7 @@ VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *n, void *
     const int i = mk_pc_of((uint64_t)(uintptr_t)c);
     const size_t need = i < 0 ? 0 : 32 + 8 * (size_t)mk_pc[i].n; VkResult r = VK_SUCCESS;
     if (!data) { if (n) *n = need; }
+    else if (i >= 0 && n && mk_pc_incomplete > 0) { mk_pc_incomplete--; *n = *n < need / 2 ? *n : need / 2; memset(data, 0, *n); r = VK_INCOMPLETE; }   // [Р12]
     else if (i >= 0 && n) {
         if (*n < need) r = VK_INCOMPLETE;
         else { uint8_t *b = (uint8_t *)data; const uint32_t hd[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0x5143, 0}; memcpy(b, hd, 16); memset(b + 16, 0, 16); b[16] = mk_uuid0;
