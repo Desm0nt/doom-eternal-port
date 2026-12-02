@@ -27,11 +27,14 @@ vec4 vbr_fcdy;
 void vbr_a() {
     const uint id = texelFetch(vbr_id, ivec2(gl_FragCoord.xy), 0).x;
     if (id == 0xffffffffu) discard;
-    const uint slot = id >> 18, tri = id & 0x3ffffu;
+    const uint st = id >> 17, tri = id & 0x1ffffu;   // the pre-pass bracket's stamp (15 bits), the triangle
     VbrW t = VbrW(vbr_pc.tab);
-    const uint s = t.w[slot];
+    VbrW mp = VbrW(uvec2(t.w[0], t.w[1]));            // stamp -> its occlusion slot + 1 (written when the bracket was listed; 0 = none)
+    const uint sl = mp.w[st];
+    if (sl == 0u) discard;
+    const uint s = t.w[16u + sl - 1u];
     if ((s >> 16) != vbr_pc.bucket || (s & 0xffffu) == 0u) discard;
-    const uint e = 16384u + ((s & 0xffffu) - 1u) * 64u;
+    const uint e = 16u + 16384u + ((s & 0xffffu) - 1u) * 64u;
     const uint cnt = t.w[e + 1u], first = t.w[e + 2u], wide = t.w[e + 3u];
     if (tri * 3u + 3u > cnt) discard;
     VbrW ib = VbrW(uvec2(t.w[e + 4u], t.w[e + 5u]));

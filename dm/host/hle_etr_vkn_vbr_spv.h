@@ -2,8 +2,8 @@
 // one fragment module made automatically from a program's MERGED vertex and fragment modules (package 3.6б / 5.15 / 5.15в / 5.15д:
 // everything a draw reads is in its record - push constants, delta blocks by device address, bindless texture handles, the vertex
 // streams by device address, so a vertex stage can run anywhere) and a fixed glue (hle_etr_vkn_vbr_glue.frag). Per pixel:
-//   1. glue A: the id the pre-pass wrote (the R32UI image at our set's binding 1: occlusion slot << 18 | triangle) -> the frame's table
-//      (push constants: its device address, the bucket) -> this draw's entry (bucket, index count, firstIndex, index size, index buffer
+//   1. glue A: the id the pre-pass wrote (the R32UI image at our set's binding 1: the bracket's stamp << 17 | triangle) -> its occlusion
+//      slot (the stamp map) -> the frame's table (push constants: its device address, the bucket) -> this draw's entry (bucket, index count, firstIndex, index size, index buffer
 //      address, its record) -> the triangle's 3 indices; no id / another bucket / no entry: the fragment is killed;
 //   2. the program's VERTEX STAGE three times as a function (its inputs: the record vectors and VertexIndex as Private variables, its
 //      outputs read back: gl_Position and the varyings by location);
@@ -29,10 +29,12 @@ extern "C" {
 #endif
 
 enum { ETR_VBR_SLOTS = 8, ETR_VBR_RECV = 12 };   // varying slots (the glue's arrays), record vectors (= ETR_MRG_VECS)
-// The table the glue reads (one per frame of OPAQUE, host-visible, by device address): ETR_VBR_SLOTN words "slot -> entry" (bucket << 16 |
-// entry + 1; 0 = none), then the entries of ETR_VBR_ENT_W words: [0] bucket, [1] index count, [2] firstIndex (in indices from the address,
-// which is 4-aligned), [3] 1 = 32-bit indices, [4] / [5] the index buffer's address, [6] vertexOffset, [7] 0, [8..] the record (4 words a vector).
-enum { ETR_VBR_SLOTN = 16384, ETR_VBR_ENT_W = 64, ETR_VBR_ENT_REC = 8, ETR_VBR_PC_BYTES = 32 };
+// The table the glue reads (one per frame of OPAQUE, host-visible, by device address): ETR_VBR_HDR words of header ([0] / [1] the address of
+// the stamp map: 32768 words, the pre-pass bracket of stamp s (s & 32767) -> its occlusion slot + 1, 0 = none), then ETR_VBR_SLOTN words
+// "slot -> entry" (bucket << 16 | entry + 1; 0 = none), then the entries of ETR_VBR_ENT_W words: [0] bucket, [1] index count, [2] firstIndex
+// (in indices from the address, which is 4-aligned), [3] 1 = 32-bit indices, [4] / [5] the index buffer's address, [6] vertexOffset, [7] 0,
+// [8..] the record (4 words a vector). The pre-pass id: (stamp & 0x7fff) << 17 | triangle & 0x1ffff (0xffffffff = none).
+enum { ETR_VBR_HDR = 16, ETR_VBR_SLOTN = 16384, ETR_VBR_ENT_W = 64, ETR_VBR_ENT_REC = 8, ETR_VBR_PC_BYTES = 32, ETR_VBR_MAPN = 32768, ETR_VBR_TRI_BITS = 17 };
 typedef struct {
     uint32_t nvec;                    // the program's record vectors (<= ETR_VBR_RECV)
     uint8_t vs_loc[ETR_VBR_RECV];     // the merged VS's input location of record vector v (0xff: the VS does not read it)

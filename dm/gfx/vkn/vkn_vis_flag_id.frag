@@ -41,5 +41,5 @@ void main() {
     const uvec4 b = subgroupBallot(live);
     if (live && gl_SubgroupInvocationID == subgroupBallotFindLSB(b)) f[stamp & ring_mask] = stamp;
 #endif
-    o_id = stamp << 18 | (uint(gl_PrimitiveID) & 0x3ffffu);
+    o_id = (stamp & 0x7fffu) << 17 | (uint(gl_PrimitiveID) & 0x1ffffu);   // [5.20 V1 2.12] 15 bits of the stamp (the flag ring's index), 17 of the triangle
 }

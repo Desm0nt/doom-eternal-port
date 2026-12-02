@@ -44,12 +44,13 @@ static int g_mode; static uint32_t g_vid; static uint32_t g_qbits = 20;   // VBR
 static uint32_t g_rec[48]; static uint8_t g_vsloc[12], g_fsloc[12]; static uint32_t g_nvec;
 static float g_px, g_py, g_fz, g_fw; static const float g_vp[4] = {0.0f, 0.0f, 1280.0f, 720.0f};
 static std::map<uint32_t, std::vector<float>> g_var_in;   // FS reference: a varying location's interpolated value
-static std::vector<uint32_t> g_table; static const uint64_t TAB = 0x100000000ull, IB = 0x200000000ull; static uint32_t g_ib[64], g_id;
+static std::vector<uint32_t> g_table, g_map; static const uint64_t TAB = 0x100000000ull, IB = 0x200000000ull, MAP = 0x300000000ull; static uint32_t g_ib[64], g_id;
 static uint32_t U(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
 static float Fl(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
 static uint32_t psb(uint64_t a) {
     if (a >= TAB && a < TAB + 4ull * g_table.size()) return g_table[(a - TAB) / 4];
     if (a >= IB && a < IB + sizeof g_ib) return g_ib[(a - IB) / 4];
+    if (a >= MAP && a < MAP + 4ull * g_map.size()) return g_map[(a - MAP) / 4];
     const uint32_t h = hsh((uint32_t)a, (uint32_t)(a >> 32), 0x5B5Bu);
     return U(-1.5f + 3.0f * unit(h));
 }
@@ -109,12 +110,13 @@ static void run_prog(const std::string &dir, const std::string &fk, int ncases) 
         g_rec[cw] = 0;   // (no condition)
         if (pn) { g_rec[pw] = 0x40000000u + 0x10000u * (uint32_t)cs; g_rec[pw + 1] = 0; for (uint32_t k = 1; k < pn; k++) g_rec[pw + 1 + k] = 0x2000u * k; }
         const uint32_t slot = 5 + (uint32_t)cs * 7, tri = (uint32_t)cs % 4;
-        g_table.assign(16384 + 64, 0);
-        g_table[slot] = 7u << 16 | 1u;
-        uint32_t *e = &g_table[16384]; e[0] = 7; e[1] = 30; e[2] = 0; e[3] = 1; e[4] = (uint32_t)IB; e[5] = (uint32_t)(IB >> 32); e[6] = 0;
+        g_table.assign(16 + 16384 + 64, 0); g_map.assign(32768, 0);
+        const uint32_t stamp = 1000u + 77u * (uint32_t)cs; g_map[stamp & 0x7fff] = slot + 1;
+        g_table[0] = (uint32_t)MAP; g_table[1] = (uint32_t)(MAP >> 32); g_table[16 + slot] = 7u << 16 | 1u;
+        uint32_t *e = &g_table[16 + 16384]; e[0] = 7; e[1] = 30; e[2] = 0; e[3] = 1; e[4] = (uint32_t)IB; e[5] = (uint32_t)(IB >> 32); e[6] = 0;
         for (uint32_t k = 0; k < 4 * g_nvec; k++) e[8 + k] = g_rec[k];
         uint32_t idx[3]; for (int k = 0; k < 3; k++) { idx[k] = 3u * (uint32_t)cs + 11u * (uint32_t)k + 1u; g_ib[tri * 3 + (uint32_t)k] = idx[k]; }
-        g_id = slot << 18 | tri;
+        g_id = (stamp & 0x7fff) << 17 | tri;
         g_px = 100.5f + 37.0f * (float)cs; g_py = 200.5f + 11.0f * (float)cs;
         // reference: the vertex stage three times
         double P[3][4]; std::map<uint32_t, std::vector<float>> vout[3];
