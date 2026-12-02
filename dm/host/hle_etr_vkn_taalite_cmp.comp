@@ -1,0 +1,37 @@
+#version 450
+// [ETERNAL route B, roadmap 5.7 2.12] DM_VK_NATIVE_TAALITE=2: the target of the pass after the recorded draw (A, the translated module)
+// against the scratch image our module's compute form wrote from the same inputs (B), texel by texel: the size of the difference in
+// 8-bit display steps. kind 0 (TAA, HDR): x / (1 + x), then sRGB; kind 1 (the last pass): the value itself (it is the display value).
+// r: 0 texels compared, 1 texels whose bits differ, 2 the largest difference (steps x 1024), 3 the sum of the differences (steps x 16),
+// 4 texels over 1 step, 5 texels over 4 steps, 6 texels with a NaN / infinity on one side only.
+// Regenerate hle_etr_vkn_taalite_cmp.inc: python dm/host/tests/taalite/gen.py.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D A;
+layout(set = 0, binding = 1) uniform sampler2D B;
+layout(set = 0, binding = 2, std430) buffer R { uint r[8]; };
+layout(push_constant) uniform P { uint kind; uint channels; };
+float disp(float v) {
+    if (kind == 0u) { v = max(v, 0.0); v = v / (1.0 + v); v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
+    return 255.0 * clamp(v, 0.0, 1.0);
+}
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy), sz = textureSize(B, 0);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    const vec4 a = texelFetch(A, p, 0), b = texelFetch(B, p, 0);
+    atomicAdd(r[0], 1u);
+    bool ne = false, nf = false; float m = 0.0;
+    for (uint c = 0u; c < channels && c < 4u; c++) {
+        if (floatBitsToUint(a[c]) == floatBitsToUint(b[c])) continue;
+        ne = true;
+        if (isnan(a[c]) || isnan(b[c]) || isinf(a[c]) || isinf(b[c])) { nf = true; continue; }
+        m = max(m, abs(disp(a[c]) - disp(b[c])));
+    }
+    if (ne) atomicAdd(r[1], 1u);
+    if (nf) atomicAdd(r[6], 1u);
+    if (m > 0.0) {
+        atomicMax(r[2], uint(m * 1024.0));
+        atomicAdd(r[3], uint(m * 16.0 + 0.5));
+        if (m > 1.0) atomicAdd(r[4], 1u);
+        if (m > 4.0) atomicAdd(r[5], 1u);
+    }
+}

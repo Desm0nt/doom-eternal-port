@@ -88,6 +88,7 @@ struct Run;
 // read of variable var, opcode op, coordinate co, component k) - return true with *out set to take it; a uniform / storage / push word
 static bool (*g_img_hook)(const Run &R, uint32_t var, uint32_t op, const struct V &co, uint32_t k, bool fl, uint32_t *out);
 static bool (*g_word_hook)(const Mod &m, uint32_t var, uint32_t off, uint32_t *out);
+static const uint32_t *g_img_x; static uint32_t g_img_c;   // [5.7 2.12] the image instruction an image hook is called for (its operands: offsets, component)
 inline uint32_t hsh(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t h = 0x811c9dc5u; const uint32_t v[3] = {a, b, c};
     for (uint32_t x : v) for (int k = 0; k < 4; k++) { h ^= (x >> (8 * k)) & 0xff; h *= 0x01000193u; }
@@ -174,7 +175,7 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
         };
         bool advance = true;
         switch (o) {
-        case 248: prev = cur; cur = x[1]; break;
+        case 248: if (cur != x[1]) { prev = cur; cur = x[1]; } break;   // [5.7 2.12] reached by a branch (cur already this block): the branch's prev stays (OpPhi)
         case 59: case 55: break;   // variables: allocated at entry; parameters: bound at the call
         case 246: case 247: break;
         case 249: prev = cur; pc = fn.label.at(x[1]); cur = x[1]; advance = false; break;   // (the label instruction sets cur again: keep prev)
@@ -219,6 +220,7 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
             const uint32_t img = G(x[3]).w[0]; const V &co = G(x[4]); uint32_t hc = 0;
             for (uint32_t k = 0; k < co.n; k++) { tr(0x1000u ^ co.w[k]); hc = hc * 31 + (co.w[k] >> 10); }
             for (uint32_t k = 5; k < c; k++) if (m.def[x[k]] >= 0 || m.isconst[x[k]]) { const V &q = G(x[k]); for (uint32_t z = 0; z < q.n; z++) tr(0x1100u ^ q.w[z]); }
+            g_img_x = x; g_img_c = c;   // [5.7]
             bool took = g_img_hook != nullptr;   // [5.3а] the test's model of the texels
             for (uint32_t k = 0; k < r.n && took; k++) took = g_img_hook(*this, img, o, co, k, isf(rt), &r.w[k]);
             if (!took) for (uint32_t k = 0; k < r.n; k++) { if (isf(rt)) r.w[k] = U(rnd_src(img, hc + 977 * k, 0)); else r.w[k] = hsh(img, hc, k) & 255; }

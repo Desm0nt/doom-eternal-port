@@ -128,6 +128,7 @@
 #include "hle_etr_vkn_warm.h"    // [3.3] the warm-up: a program is ready, the doors its replay builds through (end of this file)
 #include "hle_etr_vkn_shcache.h" // [4.6 27.11] the shadow cache (weak: a link without it never holds a draw)
 #include "hle_etr_vkn_post.h"    // [4.3 28.11] the reduction chains as compute (weak: a link without it draws every pass)
+#include "hle_etr_vkn_taalite.h" // [5.7 2.12] DM_VK_NATIVE_TAALITE: our fragment stages of the TAA resolve and the last pass (weak: a link without it keeps the translated ones)
 #include "hle_etr_vkn_merge.h"   // [3.6б 27.11] runs merged into indirect multi-draws (weak: a link without it never holds a draw)
 #include "hle_etr_vkn_vb1.h"     // [1.4 27.11] a vertex stream bound once per buffer, vertexOffset for the draw
 #include "hle_etr_vkn_vslite.h"  // [5.4б 30.11] light vertex modules (weak: a link without it keeps every module whole)
@@ -542,6 +543,7 @@ typedef struct gprog {
     uint32_t spv_words;                                              // [3.3 26.11] the SPIR-V words of its modules (the warm-up builds small ones first)
     etr_vkn_mprog mrg;                                               // [3.6б 27.11] its merge facts (hle_etr_vkn_merge.h; ok 0 = never merged)
     VkPipelineLayout pl_c;                                           // [3.6б-2] mrg.cond_word >= 0: the merged pipelines' layout (pl + the predicate set)
+    uint8_t tlv;                                                     // [5.7 2.12] a candidate of DM_VK_NATIVE_TAALITE=2 (its draws: ours as a dispatch into a scratch image, compared)
     uint8_t post;                                                    // [4.3 28.11] a candidate of hle_etr_vkn_post.c (its one-draw full-target passes may go as a dispatch)
     uint32_t fs_outs;                                                // [5.3 30.11] the fragment module's colour output locations (etr_vkn_fsout_mask)
     uint8_t vb_vid, vb_out;                                          // [1.4 27.11] a later stage can see its VertexIndex / BaseVertex (or unknown): never folded;
@@ -870,6 +872,7 @@ static int gbuild(gprog *g) {
     if (!g->nkeys) return gfail(g, GW_NOKEYS);
     uint32_t *words[5] = {0}; size_t nw[5] = {0}; uint32_t sbytes[5] = {0}; uint32_t pbind[5][3], pset[5][3], fitb[5][3], fitc[5][3]; int npool[5] = {0}, nfit[5] = {0}; int rc = 0;
     uint32_t rfb[NBG]; uint8_t rff[NBG]; int nrf = 0;   // [С4/1 fast28] declared storage formats of every stage (bindings are disjoint across stages)
+    uint32_t *tl_alt = NULL; size_t tl_nalt = 0;   // [5.7 2.12] DM_VK_NATIVE_TAALITE=2: our fragment module beside the translated one (the verify form)
     for (int k = 0; k < g->nkeys && !rc; k++) {
         size_t len = 0; uint8_t *bytes = read_bundle(g->key[k], &len);
         if (!bytes) { g->bad_key = g->key[k]; rc = gfail(g, len ? GW_BADHDR : GW_MISSING); break; }   // [3.2] the library refuses a bad header itself (len > 0)
@@ -916,6 +919,10 @@ static int gbuild(gprog *g) {
             else { memset(g->c1[st].cpu, 0, room); memcpy(g->c1[st].cpu, bytes + sizeof h + 32ull * h.binding_count + 4ull * h.input_count, h.c1_bytes); }
         }
         if (!rc) { nw[st] = h.spirv_bytes / 4; sbytes[st] = h.spirv_bytes; words[st] = malloc(h.spirv_bytes); if (words[st]) memcpy(words[st], bytes + off, h.spirv_bytes); else rc = gfail(g, GW_SPV); }
+        if (!rc && st == 4 && etr_vkn_taalite_swap) {   // [5.7 2.12] DM_VK_NATIVE_TAALITE: =1 our module in place of the bundle's (its binding table fits), =2 beside it
+            free(tl_alt); tl_alt = NULL; tl_nalt = 0;
+            etr_vkn_taalite_swap(g->skey[4], bytes + sizeof h, h.binding_count, &words[4], &nw[4], &tl_alt, &tl_nalt, t_regen);
+        }
         if (!rc && etr_vkn_view_spv_formats && nrf < NBG) nrf += etr_vkn_view_spv_formats(words[st], nw[st], rfb + nrf, rff + nrf, NBG - nrf);   // [С4/1 fast28] (set 0, before the set rewrite)
         for (int q = 0; !rc && q < nfit[st]; q++) {   // [2.13] before the set rewrite: the decorations are still the bundle's (set 0, its binding)
             const int f = etr_vkn_spv_fit_array(&words[st], &nw[st], fitb[st][q], fitc[st][q]);
@@ -940,6 +947,11 @@ static int gbuild(gprog *g) {
             if (k && o) { free(words[st]); words[st] = o; nw[st] = k; g->applied |= a; if (!t_regen) atomic_fetch_add_explicit(&c_spv_rw, 1, RLX); }
         }
         pc16_stage(g, st, &words[st], &nw[st]);   // [3.7] block 8 -> push constants (after the chain: its final form)
+        if (st == 4 && tl_alt) {   // [5.7 2.12] =2: our module through the same set rewrite and chain (it has no block 8); a failure: no verify
+            uint32_t *o = NULL, a = 0;
+            if (etr_vkn_draw_spv_sets(tl_alt, tl_nalt, pbind[4], pset[4], npool[4], g->heaps ? 2 : 0) < 0) { free(tl_alt); tl_alt = NULL; }
+            else if (etr_vkn_spv_graphics_key) { const size_t k = etr_vkn_spv_graphics_key(tl_alt, tl_nalt, 4, g->skey[4], sbytes[4], &a, &o); if (k && o) { free(tl_alt); tl_alt = o; tl_nalt = k; } }
+        }
         if (st == 4 && (etr_vkn_fsout_on() || etr_vkn_gbuf_on() || vkn_rp_wstore())) g->fs_outs = etr_vkn_fsout_mask(words[4], nw[4]);   // [5.3 30.11] DM_VK_NATIVE_FSOUT; [5.3b] DM_VK_NATIVE_GBUF; [5.3а] DM_VK_NATIVE_ONCHIP
         if ((st == 0 || st == 4) && etr_vkn_fsprog_on()) g->pf[st ? 1 : 0] = etr_vkn_fsprog_scan(words[st], nw[st]);   // [5.20 V0 1.12] (the module as it is made)
         g->mod[st] = vkn_module_create(words[st], nw[st]); g->spv_words += (uint32_t)nw[st];   // [3.3]
@@ -1028,7 +1040,7 @@ static int gbuild(gprog *g) {
     if (!rc && mrg_want() && etr_vkn_mrg_rewrite) {   // [5.15 30.11] mrg_want; [5.4 30.11] (5.4's series need the merged modules too)
     mw[0] = words[0]; mw[1] = words[4]; words[0] = words[4] = NULL; }
     for (int st = 0; st < 5; st++) free(words[st]);
-#define GB_RET(x) do { free(mw[0]); free(mw[1]); free(pw[0]); free(pw[1]); return (x); } while (0)
+#define GB_RET(x) do { free(mw[0]); free(mw[1]); free(pw[0]); free(pw[1]); free(tl_alt); return (x); } while (0)
     if (rc) GB_RET(rc);
     pc16_drop_bindings(g);   // [3.7]
     // the bindings in binding order (the dynamic offsets of a bind follow it)
@@ -1085,6 +1097,13 @@ static int gbuild(gprog *g) {
                                       .hl = {g->hl[0], g->hl[1]}, .other_stages = g->mod[1] || g->mod[2] || g->mod[3] || g->gs_mod, .fs_push = (g->pc_st >> 4) & 1, .vs_inputs = g->vs_inputs};
         g->post = (uint8_t)(etr_vkn_post_program(&pp) == 1);
     }
+    g->tlv = 0;
+    if (tl_alt && etr_vkn_taalite_program) {   // [5.7 2.12] DM_VK_NATIVE_TAALITE=2: our module's compute form on the program's bindings
+        const etr_vkn_post_prog tp = {.prog = g, .fs_key = g->skey[4], .vs_key = g->skey[0], .fs = tl_alt, .vs = NULL, .nfs = tl_nalt, .nvs = 0, .lb = lb, .nlb = g->nb, .heaps = g->heaps,
+                                      .hl = {g->hl[0], g->hl[1]}, .other_stages = g->mod[1] || g->mod[2] || g->mod[3] || g->gs_mod, .fs_push = (g->pc_st >> 4) & 1, .vs_inputs = g->vs_inputs};
+        g->tlv = (uint8_t)(etr_vkn_taalite_program(&tp) == 1);
+    }
+    free(tl_alt); tl_alt = NULL;
     free(pw[0]); free(pw[1]);
     mrg_build(g, mw[0], mn[0], mw[1], mn[1]);   // [3.6б 27.11] (frees the words)
     return 0;
@@ -3367,6 +3386,7 @@ static void mp_read(dctx *c, const gprog *g, const etr_vkn_ops_ctx *st, int i, u
 // What hle_etr_vkn_post.c needs from a draw of a candidate program: its bindings in a set of another layout (the same bindings for the
 // compute stage + the target), and the three vertices as the copying vertex stage hands them on (attribute 0 of the engine's stream).
 static int g_post;   // DM_VK_NATIVE_POST in effect (read at install)
+static int g_tl;     // [5.7 2.12] DM_VK_NATIVE_TAALITE in effect (read at install)
 typedef struct { dctx *c; const gprog *g; const etr_vkn_ops_ctx *st; float vw, vh; int ctx; } post_u;
 static int post_set(void *u, VkDescriptorSetLayout l, VkDescriptorSet *set, uint32_t *ndyn, uint32_t *dyn) {
     DTLS;   // [5.15е]
@@ -3452,7 +3472,7 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
     // [5.15б 30.11] a draw that will likely go through the record (REC1=1, the pool's window, SET0FAST's memo, an own-loop pass, a merged
     // program, direct, no CEIL / MERGE): its full program set is not made unless it goes the old path after all (R1_SET below, counted)
     int set_def = 0;
-    t_r1_defer = !sha && g_fast == 1 && g_set0 == 1 && (g_cost & ETR_COST_FAST) && (g_cost & ETR_COST_SETCACHE) && !ind && g->mrg.ok && !g->post && etr_vkn_ceil_pass(i) >= 0 &&
+    t_r1_defer = !sha && g_fast == 1 && g_set0 == 1 && (g_cost & ETR_COST_FAST) && (g_cost & ETR_COST_SETCACHE) && !ind && g->mrg.ok && !g->post && !g->tlv && etr_vkn_ceil_pass(i) >= 0 &&
                  rec1_on() && rec1_mode() == 1 && etr_vkn_rec1_win && etr_vkn_rec1_win() && !etr_vkn_merge_mode() && !etr_vkn_ceil_mask();
     if (!sha && g_fast && (g_cost & ETR_COST_FAST)) {   // [3.14] the set by content (memo), =2 checked against today's full resolve
         const int rf = draw_set_fast(c, g, st, i, vp[2], vp[3], &set, &ndyn, dyn);
@@ -3489,6 +3509,16 @@ static void draw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, int pr
         pd.tri_ok = pd.tri_list && count == 3 && !byte && post_tri(c, ctx, ib, isz, pd.tri);
         pd.set = post_set; pd.u = &pu;
         if (etr_vkn_post_try(&pd) == 1) return;   // (2 = verify: drawn as recorded, compared after the draw - the callers of this function)
+    }
+    if (g->tlv && g_tl == 2 && !ind && etr_vkn_taalite_try) {   // [5.7 2.12] DM_VK_NATIVE_TAALITE=2: ours as a dispatch into a scratch image, compared after the draw
+        R1_SET();
+        etr_vkn_post_draw pd; post_u pu = {c, g, st, vp[2], vp[3], i};
+        memset(&pd, 0, sizeof pd);
+        pd.ctx = i; pd.rp = etr_vkn_rec_rp(r); pd.cb = cb; pd.prog = g; pd.tri_list = prim == NVN_DRAW_PRIMITIVE_TRIANGLES; pd.count = count;
+        memcpy(pd.vp, vp, sizeof pd.vp); memcpy(pd.sc, sc, sizeof pd.sc); pd.ever = ever; memcpy(&pd.state_word, ctx + 0x128, 8);
+        pd.tri_ok = pd.tri_list && count == 3 && !byte && post_tri(c, ctx, ib, isz, pd.tri);
+        pd.set = post_set; pd.u = &pu;
+        etr_vkn_taalite_try(&pd);   // (the draw goes on as recorded; the callers of this function compare after it)
     }
     int l1 = 0;   // [4.4 29.11] DM_VK_NATIVE_LIGHT1 (hle_etr_vkn_light1.h): the light / the fog application taken as packets; anything else: a held light first
     if (etr_vkn_light1_mode()) {
@@ -3962,6 +3992,7 @@ static void draw(NVNcommandBuffer *nc, int prim, int itype, int count, uint64_t 
     draw_body(c, r, i, cb, prim, itype, count, ib, ind);
     r1_t1(i, t0);
     if (g_post == 2 && etr_vkn_post_after) etr_vkn_post_after(i, etr_vkn_rec_rp(r), cb);   // [4.3 28.11] =2: the pass against the dispatch's scratch image
+    if (g_tl == 2 && etr_vkn_taalite_after) etr_vkn_taalite_after(i, etr_vkn_rec_rp(r), cb);   // [5.7 2.12] =2: the pass against our module's scratch image
     vkn_mprof_draw_end((uint32_t)i);
 }
 // [хвосты 26.11] the pass a draw of ctx is opening: its program's fragment key (VKN_MP_KEY_NOFS: vertex only); 0 = no draw is opening one
@@ -4159,6 +4190,7 @@ static void wdraw_body(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const
     draw_body(c, r, i, cb, d->prim, d->itype, d->ind ? 0 : d->count, d->ib, d->ind ? d->ind_addr : 0);
     r1_t1(i, t0);
     if (g_post == 2 && etr_vkn_post_after) etr_vkn_post_after(i, etr_vkn_rec_rp(r), cb);   // [4.3 28.11]
+    if (g_tl == 2 && etr_vkn_taalite_after) etr_vkn_taalite_after(i, etr_vkn_rec_rp(r), cb);   // [5.7 2.12]
     vkn_mprof_draw_end((uint32_t)i);
 }
 static const struct { const char *name; void *fn; } k_nat[] = {
@@ -4359,6 +4391,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     g_fast = etr_vkn_pol_int(VKN_RB_DRAWFAST, "DM_VK_NATIVE_DRAWFAST", 1);   /* [4.1] */ if (g_fast < 0 || g_fast > 2) g_fast = 1;   // [3.14]
     g_shc = etr_vkn_shc_atlas && etr_vkn_pol_int(VKN_RB_SHCACHE, "DM_VK_NATIVE_SHCACHE", 1) > 0;   // [4.6 27.11] [4.1] (hle_etr_vkn_shcache.c installs after this file; it answers nothing before)
     g_post = etr_vkn_post_mode && etr_vkn_post_try ? etr_vkn_post_mode() : 0;   // [4.3 28.11] DM_VK_NATIVE_POST (hle_etr_vkn_post.c reads it)
+    g_tl = etr_vkn_taalite_mode && etr_vkn_taalite_try ? etr_vkn_taalite_mode() : 0;   // [5.7 2.12] DM_VK_NATIVE_TAALITE (hle_etr_vkn_taalite.c reads it)
     g_memo_texid = env_int("DM_VK_NATIVE_MEMO_TEXID", 1) != 0 && etr_vkn_tex_id_gen && etr_vkn_tex_rec_gen;   // [3.14б]
     g_set0 = g_fast ? env_int("DM_VK_NATIVE_SET0FAST", 1) : 0; if (g_set0 < 0 || g_set0 > 2) g_set0 = 1;   // [dl 28.11] (the memo's: DRAWFAST)
     LOG("[vkn] set0 [dl]: DM_VK_NATIVE_SET0FAST=%d (%s)", g_set0, g_set0 ? "dynamic blocks rebased in their pool, a memo per material of a program, memos kept over a new recording" : "the memo of 3.14 as it was");
