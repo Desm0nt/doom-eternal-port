@@ -25,7 +25,7 @@ uint64_t etr_vkn_frame_presents(void) __attribute__((weak));
 #pragma weak etr_ctx_name
 
 static int g_inst, g_mode, g_n = 2, g_key, g_min, g_vb = 1, g_t_noset;   // [5.4в] g_min DM_VK_NATIVE_PRE2_MIN, g_vb DM_VK_NATIVE_PRE2_VB
-static int g_fbmark = 1;   // [5.0г 2.12] DM_VK_NATIVE_PRE2_FBMARK (etr_vkn_pre2_feedback)
+static int g_fbmark = 1;   // [5.15з 2.12] DM_VK_NATIVE_PRE2_FBMARK (etr_vkn_pre2_feedback)
 int etr_vkn_pre2_mode(void) { return g_inst ? g_mode : 0; }
 int etr_vkn_pre2_min_mode(void) { return g_inst ? g_min : 0; }
 
@@ -78,7 +78,7 @@ void etr_vkn_pre2_note_min(int ctx, int what) { if (ctx >= 0 && ctx < CTX_N && w
 void etr_vkn_pre2_feedback(int vctx, uint32_t *w, uint32_t cap, int fold_mode) {
     (void)vctx;
     if (!g_inst || !g_mode || !w || !cap) return;
-    // [5.0г 2.12] read once by the header's mark (vkn_vis.h VKN_VIS_C_READ: a recording of this slot that is not armed leaves the region as it
+    // [5.15з 2.12] read once by the header's mark (vkn_vis.h VKN_VIS_C_READ: a recording of this slot that is not armed leaves the region as it
     // is), not by a store into every entry's tag (1400 lines dirtied a shading chunk); DM_VK_NATIVE_PRE2_FBMARK=0: the old way
     if (g_fbmark && w[VKN_VIS_C_READ] == VKN_VIS_C_READ_MARK) return;
     const uint32_t n = w[3] < cap ? w[3] : cap;
@@ -109,10 +109,10 @@ void etr_vkn_pre2_feedback(int vctx, uint32_t *w, uint32_t cap, int fold_mode) {
 }
 
 // ---------------------------------------------------------------- the held lists
-// [5.0г 2.12] key: the draw's group (etr_vkn_pre2_group2), taken at the take while the draw path's packet is hot - the flush's order reads
+// [5.15з 2.12] key: the draw's group (etr_vkn_pre2_group2), taken at the take while the draw path's packet is hot - the flush's order reads
 // 8 bytes a draw, not its cold ~2 KB; p / x hold only their used parts (etr_vkn_pkt_copy / etr_vkn_mx_copy) and go to the series by reference
 typedef struct { etr_vkn_pkt p; etr_vkn_mx x; etr_vkn_hzd hz; uint8_t ph; uint64_t key; } hdraw;   // [5.4г] ph 2: a phase-2 draw (hz its box)
-// [5.0г] scr: the flush's working arrays (pointers, order, the sort's table), kept between flushes (scr_busy: a nested flush mallocs its own)
+// [5.15з] scr: the flush's working arrays (pointers, order, the sort's table), kept between flushes (scr_busy: a nested flush mallocs its own)
 typedef struct { VkCommandBuffer cb; hdraw *d; uint32_t n, cap; uint8_t *scr; size_t scap; int scr_busy; int cls; } __attribute__((aligned(64))) hlist;
 static hlist g_l[CTX_N];
 // [5.4г 1.12] the phase-2 draws kept for the loop's boundary: pointers into the held list's arrays, which a deferring flush RETAINS (the
@@ -151,7 +151,7 @@ uint64_t etr_vkn_pre2_group2(const etr_vkn_pkt *p, const etr_vkn_mx *x, int min,
     return h ? h : 1;
 }
 // a stable counting sort by group (the groups in the order of their first draws) - O(n) over an open-addressing table
-// [5.0г 2.12] the core over the draws' keys (key(i)); w: its working memory, order_words(n) 8-byte words (NULL: allocated here)
+// [5.15з 2.12] the core over the draws' keys (key(i)); w: its working memory, order_words(n) 8-byte words (NULL: allocated here)
 static uint32_t order_hs(uint32_t n) { uint32_t hs = 16; while (hs < 2 * n) hs <<= 1; return hs; }
 static size_t order_words(uint32_t n) { const uint32_t hs = order_hs(n); return (size_t)hs + (hs + 2ull * n + 2) / 2 + 1; }   // hk[hs], hv[hs] + bid[n] + cnt[n + 1] (u32)
 static void order_core(hdraw *const *v, const uint64_t *keys, uint32_t n, uint32_t *order, uint64_t *w) {
@@ -182,7 +182,7 @@ void etr_vkn_pre2_order2(const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x
     order_core(NULL, keys, n, order, NULL);
     free(keys);
 }
-// [5.0г 2.12] the list's working memory for a flush of n draws (words 8-byte words): kept between flushes; a nested flush of the same context
+// [5.15з 2.12] the list's working memory for a flush of n draws (words 8-byte words): kept between flushes; a nested flush of the same context
 // (never seen, but the series records through the draw path) gets its own (*own: free it)
 static uint64_t *scr_get(hlist *l, size_t words, void **own) {
     *own = NULL;
@@ -197,7 +197,7 @@ static uint64_t *scr_get(hlist *l, size_t words, void **own) {
 static void scr_put(hlist *l, void *own) { if (own) free(own); else l->scr_busy = 0; }
 static uint64_t p2_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 // record n held draws (v: pointers, any order) grouped into series; cull: phase-2 draws through the boundary's region (their boxes)
-// [5.0г 2.12] the order from the keys taken at the take (mk / g_vb as then); the arrays in the list's working memory, the draws by reference
+// [5.15з 2.12] the order from the keys taken at the take (mk / g_vb as then); the arrays in the list's working memory, the draws by reference
 static void emit(int ctx, VkCommandBuffer cb, hdraw *const *v, uint32_t n, int mk, int verify, int cull, etr_vkn_series_st *st) {
     (void)mk;
     hlist *l = &g_l[ctx]; void *own = NULL;
@@ -308,8 +308,8 @@ static int take(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn
     }
     if (l->n >= l->cap) etr_vkn_pre2_flush(ctx, ETR_PRE2_W_FULL);
     hdraw *d = &l->d[l->n++];
-    etr_vkn_pkt_copy(&d->p, p); etr_vkn_mx_copy(&d->x, x, p->ndyn);   // [5.0г 2.12] the used parts only
-    d->key = etr_vkn_pre2_group2(p, x, mk, g_vb);                        // [5.0г] (the flush's order: as etr_vkn_pre2_order2 with min = mk, vb = g_vb)
+    etr_vkn_pkt_copy(&d->p, p); etr_vkn_mx_copy(&d->x, x, p->ndyn);   // [5.15з 2.12] the used parts only
+    d->key = etr_vkn_pre2_group2(p, x, mk, g_vb);                        // [5.15з] (the flush's order: as etr_vkn_pre2_order2 with min = mk, vb = g_vb)
     if (mk && g_t_noset) d->p.set = VK_NULL_HANDLE;   // [5.4г] host tests: the phone's held MIN draw (5.15б: its full set deferred, never made)
     d->ph = 0;   // [5.4г 1.12] a phase-2 draw of the two-phase pre-pass: its box
     if (mk && etr_vkn_hiz_take && etr_vkn_hiz_take(ctx, &d->p, &d->hz)) d->ph = 2;
@@ -336,7 +336,7 @@ void etr_vkn_pre2_install(void) {
     g_key = env_int("DM_VK_NATIVE_PRE2_KEY", 0) != 0;
     g_min = env_int("DM_VK_NATIVE_PRE2_MIN", 1); if (g_min < 0 || g_min > 2) g_min = 1;   // [5.4в]
     g_vb = env_int("DM_VK_NATIVE_PRE2_VB", 1) != 0;
-    g_fbmark = env_int("DM_VK_NATIVE_PRE2_FBMARK", 1) != 0;   // [5.0г 2.12]
+    g_fbmark = env_int("DM_VK_NATIVE_PRE2_FBMARK", 1) != 0;   // [5.15з 2.12]
     g_inst = 1;
     if (g_mode) vkn_vis_c_host(1);
     static const char *const k_m[3] = {"off (every draw its own command, as before 5.4)", "series: shading draws hidden for a while held and recorded as indirect multi-draws",

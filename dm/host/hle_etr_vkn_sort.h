@@ -58,7 +58,7 @@ typedef struct etr_vkn_pkt {
     // subtracts the record word)
     uint8_t vb1, vvid; uint16_t vdecl, vfold, vst[ETR_SORT_NVB];
 } etr_vkn_pkt;
-// [5.0г 2.12] a packet's copy without its unused entries: dyn past ndyn and the streams past nvb are never read (the draw path leaves them
+// [5.15з 2.12] a packet's copy without its unused entries: dyn past ndyn and the streams past nvb are never read (the draw path leaves them
 // stale too); the rest - every field after the streams included - is copied whole
 static inline void etr_vkn_pkt_copy(etr_vkn_pkt *d, const etr_vkn_pkt *s) {
     const uint32_t nd = s->ndyn < ETR_SORT_NDYN ? s->ndyn : ETR_SORT_NDYN, nv = s->nvb < ETR_SORT_NVB ? s->nvb : ETR_SORT_NVB;

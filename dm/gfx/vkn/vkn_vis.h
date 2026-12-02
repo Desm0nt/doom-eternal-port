@@ -191,7 +191,7 @@ int vkn_vis_c_gpu(vkn_vis_cst *out);   // the GPU's counters since start (host-v
 // host tests: the CPU words of the region of (rec, ring slot) and its capacity (records); NULL = none made.
 uint32_t *vkn_vis_test_cbuf(const vkn_vis_rec *v, uint32_t slot, uint32_t *cap);
 enum { VKN_VIS_C_HDR = 8 };   // region words: [0..2] dispatch size, [3] records, [4] capacity; entries at HDR (4 words), records, shadows (1)
-// [5.0г 2.12] word 6: the reader's mark - the recording's end sets it 0, a reader that took the verdicts may set it to VKN_VIS_C_READ_MARK
+// [5.15з 2.12] word 6: the reader's mark - the recording's end sets it 0, a reader that took the verdicts may set it to VKN_VIS_C_READ_MARK
 // (read once without a store into every entry; an unarmed recording leaves the region and the mark as they are)
 enum { VKN_VIS_C_READ = 6, VKN_VIS_C_READ_MARK = 0x52454144u };
 // ---- [5.4б 30.11] DM_VK_NATIVE_RUNS_CNT: the visible records of a series compacted on the GPU (vkn_vis_cnt.comp step 1) ----

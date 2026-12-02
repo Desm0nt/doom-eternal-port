@@ -26,13 +26,13 @@
 // the content of its part and the speed of its thread (a little core); the next split gives each chunk the share that makes all of them end
 // together (wake-up delay + surfaces x its time per surface), half way from the old share (no swings), at least a quarter of an equal one.
 // Exact: only where the list is cut moves (the chunks stay in list order, part A / chunks / tail as before). =0: equal counts (as P3).
-// [5.0г 2.12] DM_VK_NATIVE_PARREC_AFF=1 (default): the shading's worker threads (chunks 1..K-1 of OPAQUE, the longest chain of the frame:
+// [5.15з 2.12] DM_VK_NATIVE_PARREC_AFF=1 (default): the shading's worker threads (chunks 1..K-1 of OPAQUE, the longest chain of the frame:
 // fast63 had its c2 on a little core 88 % of the time, the pre-pass's c1 on the big one 74 %) may run on the mid and big cores only (an
 // affinity MASK of every core whose cpu_capacity is at least half the biggest - no pinning to one core: the scheduler still picks among
 // them); set when the worker starts and again when a chunk of it starts on a little core (HyperOS rewrites masks), at most every 500 ms.
 // =2: + the pre-pass's workers on the little and mid cores (the big ones left to the shading); =0: as before (the scheduler alone).
 // No clocks touched. A device without a little class (no cpu_capacity, or all equal): nothing to do (logged).
-// [5.0г] DM_VK_NATIVE_PARREC_BALCLS=1 (default): BAL's time a surface is kept per class of the core a chunk STARTED on, and a split predicts
+// [5.15з] DM_VK_NATIVE_PARREC_BALCLS=1 (default): BAL's time a surface is kept per class of the core a chunk STARTED on, and a split predicts
 // each chunk's class by where its thread ran last (the mixed estimate where a class has no measurement yet): a chunk that ran on a little core
 // once no longer drags its share down for every later frame on a mid one. =0: one estimate per chunk (5.18).
 // [5.11 30.11] the phase timeline (always on, a few clock reads a split; "[vkn] parrec/10s phases"): when each chunk phase starts and ends,
@@ -77,7 +77,7 @@ static const char *const k_game[ETR_CTX_GAME] = {"MAIN", "VIEW_MAIN", "MVP_CULLI
 // the frame side (hle_etr_vkn_frame.c)
 void etr_vkn_frame_shadow(int i, uint64_t cb0, uint64_t cb1);
 etr_vkn_rec *etr_vkn_rec_chunk_begin(etr_vkn_rec *p, int i);
-void etr_vkn_rec_chunk_start(etr_vkn_rec *r) __attribute__((weak));   // [5.0г 2.12] its visibility begin, on the chunk's thread
+void etr_vkn_rec_chunk_start(etr_vkn_rec *r) __attribute__((weak));   // [5.15з 2.12] its visibility begin, on the chunk's thread
 int etr_vkn_rec_chunk_end(etr_vkn_rec *r, etr_vkn_rec *p);
 int etr_vkn_rec_split(etr_vkn_rec *p, const uint32_t *ins, uint32_t n, uint32_t tail);
 uint64_t etr_vkn_rec_serial(etr_vkn_rec *r);
@@ -105,7 +105,7 @@ typedef struct pr_chunk {
     uint64_t ns;                    // its time in the engine function
     uint64_t t_beg, t_end;          // [5.11] when it ran (CLOCK_MONOTONIC ns)
     uint64_t cpu_ns; int core0, core1;   // [fast55 30.11] its thread's CPU time over the run (CLOCK_THREAD_CPUTIME_ID), the core at its start / end
-    uint64_t aff_ns;                     // [5.0г] when its mask was set last
+    uint64_t aff_ns;                     // [5.15з] when its mask was set last
 } pr_chunk;
 static pr_chunk g_ch[ETR_PR_SPLITS][ETR_PR_KMAX];
 static const uint8_t *_Atomic g_engine[ETR_CTX_REC];   // the shadow a chunk recorder works on (while its chunk records)
@@ -146,7 +146,7 @@ static uint64_t orig_range(int32_t n, int32_t i) {
 static uint64_t thread_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 enum { CORE_MAX = 16 };
 static uint8_t g_core_cls[CORE_MAX]; static pthread_once_t g_core_once = PTHREAD_ONCE_INIT;
-static uint32_t g_mask_fast, g_mask_slow; static int g_nlittle;   // [5.0г] cores of class mid / big; little / mid; how many little ones
+static uint32_t g_mask_fast, g_mask_slow; static int g_nlittle;   // [5.15з] cores of class mid / big; little / mid; how many little ones
 static void core_classes(void) {
     int cap[CORE_MAX], mx = 0;
     for (int i = 0; i < CORE_MAX; i++) {
@@ -156,7 +156,7 @@ static void core_classes(void) {
         if (cap[i] > mx) mx = cap[i];
     }
     for (int i = 0; i < CORE_MAX; i++) g_core_cls[i] = !mx || !cap[i] || cap[i] >= mx ? 2 : cap[i] * 2 < mx ? 0 : 1;
-    const long nc = sysconf(_SC_NPROCESSORS_CONF);   // [5.0г] the affinity masks (only cores that exist; any little one makes the masks useful)
+    const long nc = sysconf(_SC_NPROCESSORS_CONF);   // [5.15з] the affinity masks (only cores that exist; any little one makes the masks useful)
     for (int i = 0; i < CORE_MAX && i < nc; i++) {
         if (g_core_cls[i] >= 1) g_mask_fast |= 1u << i;
         if (g_core_cls[i] <= 1) g_mask_slow |= 1u << i;
@@ -167,9 +167,9 @@ static int core_cls(int core) { pthread_once(&g_core_once, core_classes); return
 static void aff_check(pr_chunk *c, int core);
 static void run_chunk(pr_chunk *c) {
     c->core0 = sched_getcpu(); const uint64_t c0 = thread_cpu_ns();
-    aff_check(c, c->core0);   // [5.0г] (a worker of the shading found on a little core: its mask again)
+    aff_check(c, c->core0);   // [5.15з] (a worker of the shading found on a little core: its mask again)
     const uint64_t t0 = vkn_now_ns();
-    if (etr_vkn_rec_chunk_start && c->rec) etr_vkn_rec_chunk_start(c->rec);   // [5.0г] (DM_VK_NATIVE_PARREC_VISBEGIN: the chunks' feedback at once)
+    if (etr_vkn_rec_chunk_start && c->rec) etr_vkn_rec_chunk_start(c->rec);   // [5.15з] (DM_VK_NATIVE_PARREC_VISBEGIN: the chunks' feedback at once)
     g_fn[c->which](&c->job, c->arg);
     const uint64_t t1 = vkn_now_ns();
     const uint64_t c1 = thread_cpu_ns(); c->core1 = sched_getcpu();
@@ -180,9 +180,9 @@ static void run_chunk(pr_chunk *c) {
 static int g_bal = 1;
 static double g_frac[ETR_PR_SPLITS][ETR_PR_KMAX];                                      // the share of the list of chunk k (sums to 1)
 static double g_rate[ETR_PR_SPLITS][ETR_PR_KMAX], g_wake[ETR_PR_SPLITS][ETR_PR_KMAX];  // ns a surface; ns from the go to its start (EMA; 0 = none yet)
-static int g_balcls = 1;                                                               // [5.0г] DM_VK_NATIVE_PARREC_BALCLS (the header)
-static double g_crate[ETR_PR_SPLITS][ETR_PR_KMAX][3];                                  // [5.0г] ns a surface by the class of the core it started on (0 = none yet)
-static int g_ccls[ETR_PR_SPLITS][ETR_PR_KMAX];                                         // [5.0г] the class its thread ended on last time (the next run's guess)
+static int g_balcls = 1;                                                               // [5.15з] DM_VK_NATIVE_PARREC_BALCLS (the header)
+static double g_crate[ETR_PR_SPLITS][ETR_PR_KMAX][3];                                  // [5.15з] ns a surface by the class of the core it started on (0 = none yet)
+static int g_ccls[ETR_PR_SPLITS][ETR_PR_KMAX];                                         // [5.15з] the class its thread ended on last time (the next run's guess)
 static int g_bal_k[ETR_PR_SPLITS];                                                      // the K the shares are for (another K: equal again)
 // b[0..K]: chunk k = [b[k], b[k+1]); equal counts until the shares of this K are known
 static void bal_bounds(int w, int32_t n, int K, int32_t *b) {
@@ -204,7 +204,7 @@ static void bal_learn(int w, int K, int32_t n, uint64_t t_go) {
     for (int k = 0; k < K; k++) {
         const pr_chunk *c = &g_ch[w][k];
         const int32_t cnt = c->end - c->start;
-        g_ccls[w][k] = core_cls(c->core1);   // [5.0г] (where its thread is likely to wake next time)
+        g_ccls[w][k] = core_cls(c->core1);   // [5.15з] (where its thread is likely to wake next time)
         if (cnt < 8) continue;   // (too few surfaces to say anything: the old estimate stays)
         double r = (double)c->ns / cnt; const double wk = c->t_beg > t_go ? (double)(c->t_beg - t_go) : 0;
         const double r1 = r;
@@ -212,14 +212,14 @@ static void bal_learn(int w, int K, int32_t n, uint64_t t_go) {
         if (r0 > 0) { if (r > 2 * r0) r = 2 * r0; if (r < r0 / 2) r = r0 / 2; r = 0.75 * r0 + 0.25 * r; }   // (one slow frame - a pipeline built - moves it a little)
         g_rate[w][k] = r;
         g_wake[w][k] = g_wake[w][k] > 0 ? 0.75 * g_wake[w][k] + 0.25 * wk : wk;
-        double *cr = &g_crate[w][k][core_cls(c->core0)], rc = r1;   // [5.0г] the same EMA, per class of its start core
+        double *cr = &g_crate[w][k][core_cls(c->core0)], rc = r1;   // [5.15з] the same EMA, per class of its start core
         if (*cr > 0) { if (rc > 2 * *cr) rc = 2 * *cr; if (rc < *cr / 2) rc = *cr / 2; rc = 0.75 * *cr + 0.25 * rc; }
         *cr = rc;
     }
     double inv = 0, wr = 0, rt[ETR_PR_KMAX];
     for (int k = 0; k < K; k++) {
         rt[k] = g_rate[w][k];
-        if (g_balcls) { const int gc = g_ccls[w][k] >= 0 && g_ccls[w][k] <= 2 ? g_ccls[w][k] : 2; const double cr = g_crate[w][k][gc]; if (cr > 0) rt[k] = cr; }   // [5.0г] the guessed class's own estimate
+        if (g_balcls) { const int gc = g_ccls[w][k] >= 0 && g_ccls[w][k] <= 2 ? g_ccls[w][k] : 2; const double cr = g_crate[w][k][gc]; if (cr > 0) rt[k] = cr; }   // [5.15з] the guessed class's own estimate
         if (!(rt[k] > 0)) return;
         inv += 1.0 / rt[k]; wr += g_wake[w][k] / rt[k];
     }
@@ -285,7 +285,7 @@ static void ph_note(int w, const ph_rec *r) {
 void *etr_vkn_direct_hook(void *hook) __attribute__((weak));               // [1.1b 27.11] hle_etr_vkn_direct.c
 int etr_vkn_direct_host_attr(pthread_attr_t *a) __attribute__((weak));
 int etr_vkn_direct_adopt_host(void) __attribute__((weak));
-// ---- [5.0г 2.12] DM_VK_NATIVE_PARREC_AFF (the header): the workers' core masks
+// ---- [5.15з 2.12] DM_VK_NATIVE_PARREC_AFF (the header): the workers' core masks
 static int g_aff = 1;
 static _Atomic uint64_t c_aff_set, c_aff_fail, c_aff_little;
 static uint32_t aff_mask(const pr_chunk *c) {   // 0 = leave it to the scheduler
@@ -308,7 +308,7 @@ static void aff_check(pr_chunk *c, int core) {   // on the chunk's own thread (a
 }
 static void *worker(void *a) {
     pr_chunk *c = a;
-    aff_apply(c);   // [5.0г]
+    aff_apply(c);   // [5.15з]
     // [1.1b 27.11] DM_VK_NATIVE_DIRECT=1: this thread runs the game's drawing code and our NVN entries straight on its stack (no big-stack
     // wrapper, no stub): a stack the size of the biggest guest thread's, registered as this thread's host stack
     if (etr_vkn_direct_adopt_host) etr_vkn_direct_adopt_host();
@@ -442,7 +442,7 @@ void etr_vkn_parrec_test_set(void (*pre)(void *, void *), void (*op)(void *, voi
     g_on = 1;
 }
 void etr_vkn_parrec_test_bal(int bal) { g_bal = bal; for (int w = 0; w < ETR_PR_SPLITS; w++) g_bal_k[w] = 0; }   // [5.18] (the shares learnt again)
-void etr_vkn_parrec_test_aff(int aff, int balcls) { g_aff = aff; g_balcls = balcls; }   // [5.0г]
+void etr_vkn_parrec_test_aff(int aff, int balcls) { g_aff = aff; g_balcls = balcls; }   // [5.15з]
 // [5.18] the boundaries of pass w's last split (b[0..K]); its K, 0 = none yet
 int etr_vkn_parrec_bounds(int w, int32_t *b, int cap) {
     if (w < 0 || w >= ETR_PR_SPLITS) return 0;
@@ -477,7 +477,7 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
     g_min = env_int("DM_VK_NATIVE_PARREC_MIN", 256);
     g_which = env_int("DM_VK_NATIVE_PARREC_WHICH", 3) & 3;
     g_bal = env_int("DM_VK_NATIVE_PARREC_BAL", 1) != 0;   // [5.18 30.11]
-    g_aff = env_int("DM_VK_NATIVE_PARREC_AFF", 1); if (g_aff < 0 || g_aff > 2) g_aff = 1;   // [5.0г 2.12]
+    g_aff = env_int("DM_VK_NATIVE_PARREC_AFF", 1); if (g_aff < 0 || g_aff > 2) g_aff = 1;   // [5.15з 2.12]
     g_balcls = env_int("DM_VK_NATIVE_PARREC_BALCLS", 1) != 0;
     if (g_mode < 0 || g_mode > 2) { LOG(RED "[vkn] DM_VK_NATIVE_PARREC=%d: not 0 / 1 / 2: 1", g_mode); g_mode = 1; }
     if (g_mode && vkn_mprof_level && vkn_mprof_level() > 0) { LOG("[vkn] parrec: off while the profiler runs (DM_VK_NATIVE_PROF > 0: its tables know the 13 contexts only)"); g_mode = 0; }
@@ -524,7 +524,7 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
         g_mode, g_mode == 2 ? " (check: odd frames split, even ones serial)" : "", g_k, g_min, g_which & 1 ? "pre-pass" : "", g_which == 3 ? " + shading" : g_which & 2 ? "shading" : "",
         g_bal, g_bal ? "chunk boundaries by the measured time a surface of each chunk's thread" : "equal counts of surfaces");
     pthread_once(&g_core_once, core_classes);
-    LOG("[vkn] parrec [5.0г]: DM_VK_NATIVE_PARREC_AFF=%d (%s; cores mid+big mask %#x, little+mid %#x, little cores %d), DM_VK_NATIVE_PARREC_BALCLS=%d (%s)", g_aff,
+    LOG("[vkn] parrec [5.15з]: DM_VK_NATIVE_PARREC_AFF=%d (%s; cores mid+big mask %#x, little+mid %#x, little cores %d), DM_VK_NATIVE_PARREC_BALCLS=%d (%s)", g_aff,
         !g_aff ? "the scheduler alone" : !g_nlittle ? "no little cores here: nothing to do" : g_aff == 2 ? "shading workers on mid / big, pre-pass workers on little / mid" : "shading workers on mid / big cores",
         g_mask_fast, g_mask_slow, g_nlittle, g_balcls, g_balcls ? "time a surface per core class" : "one estimate a chunk");
     return 0;
@@ -546,7 +546,7 @@ void etr_vkn_parrec_census(void) {
         pc[w] = c; ps[w] = s; pk[w] = k; pn[w] = n; pw[w] = wl; pu[w] = su;
     }
     const uint64_t lost = atomic_load(&c_lost);
-    LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu; [5.0г] AFF=%d: masks set %llu (failed %llu), a worker found on a disallowed core %llu", lost ? RED : "", b,
+    LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu; [5.15з] AFF=%d: masks set %llu (failed %llu), a worker found on a disallowed core %llu", lost ? RED : "", b,
         (unsigned long long)lost, g_aff, (unsigned long long)atomic_load(&c_aff_set), (unsigned long long)atomic_load(&c_aff_fail), (unsigned long long)atomic_load(&c_aff_little));
     // [5.11 30.11] the phase timeline of the window (run Д7), then the window starts again
     char p[2600]; int q = 0;

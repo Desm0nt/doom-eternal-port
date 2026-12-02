@@ -109,7 +109,7 @@ int etr_vkn_merge_plan_prog2(const etr_vkn_mdyn *d, uint32_t nd, uint16_t vs_inp
                              const etr_vkn_mplan_in *in, etr_vkn_mprog *mp, etr_mrg_plan *pvs, etr_mrg_plan *pfs);
 
 // what the merge needs of a draw beyond its packet (the draw path fills it)
-// [5.0г 2.12] Layout: the head (every scalar, the per-stream / per-texture / census arrays: ~0.25 KB) up to `rows`, then the five per-dynamic-
+// [5.15з 2.12] Layout: the head (every scalar, the per-stream / per-texture / census arrays: ~0.25 KB) up to `rows`, then the five per-dynamic-
 // offset arrays (rows .. addr: entries 0..ndyn-1 hold the draw's, the rest are NOT kept - stale), then the tail (any field added after addr).
 // The draw path clears the head, entries 0..ndyn-1 and the tail (etr_vkn_mx_clear), never the whole ~1.2 KB; a held copy is the same parts
 // (etr_vkn_mx_copy). Readers index the dynamic arrays below the packet's ndyn only (the merge, REC1, the census).
@@ -136,7 +136,7 @@ typedef struct etr_vkn_mx {
     uint64_t addr[ETR_SORT_NDYN];       // [5.15в 30.11] mp->bda: a delta block's device address (its buffer's + its offset; 0 = none: never merged)
 } etr_vkn_mx;
 enum { ETR_MRG_SC_TEX, ETR_MRG_SC_UBO, ETR_MRG_SC_SSBO, ETR_MRG_SC_OTHER, ETR_MRG_SC_N };
-// [5.0г 2.12] the parts of an etr_vkn_mx that hold the draw (the layout note above): nd = its dynamic offsets (the packet's ndyn)
+// [5.15з 2.12] the parts of an etr_vkn_mx that hold the draw (the layout note above): nd = its dynamic offsets (the packet's ndyn)
 #define ETR_MX_TAIL_ (offsetof(etr_vkn_mx, addr) + sizeof(((etr_vkn_mx *)0)->addr))
 static inline void etr_vkn_mx_clear(etr_vkn_mx *x, uint32_t nd) {
     if (nd > ETR_SORT_NDYN) nd = ETR_SORT_NDYN;

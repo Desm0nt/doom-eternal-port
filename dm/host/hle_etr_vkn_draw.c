@@ -2590,7 +2590,7 @@ static VkDescriptorSet r1_full_set(dctx *c, int i, const gprog *g) {
     if (etr_vkn_rec1_note) etr_vkn_rec1_note(i, ETR_R1_S_ENSURE, 1);
     return s;
 }
-// [5.0г 2.12] nd: the draw's dynamic offsets (its packet's ndyn): only the head and their entries are cleared (etr_vkn_mx_clear), not ~1.2 KB
+// [5.15з 2.12] nd: the draw's dynamic offsets (its packet's ndyn): only the head and their entries are cleared (etr_vkn_mx_clear), not ~1.2 KB
 static void mx_fill(etr_vkn_mx *x, dctx *c, const gprog *g, const vkn_pso_key *pk, const etr_vkn_state_bind *bnd, const vkn_rp_info *pi, VkDescriptorSet set,
                     int wv, const etr_vkn_vis_writer *w, uint32_t si, uint32_t nd) {
     DTLS;   // [5.15е]
@@ -2697,7 +2697,7 @@ void etr_vkn_draw_mfate(int ctx, const etr_vkn_mprog *mp, uint32_t n) {   // hle
 // through its merged pipeline with its record: 1 = recorded (the visibility entry made before the command: the caller does the rest of
 // the bookkeeping), 2 = the visibility entry skipped it (counted, nothing else to do), 0 = the old path draws it (the reason counted). =2: the record made against the shadow anchor / chunk and decoded back
 // against what p binds, 0 (the old path draws).
-static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {   // ([5.0г] the used parts: etr_vkn_pkt_copy / etr_vkn_mx_copy)
+static void r1_anchor(dctx *c, VkCommandBuffer cb, const etr_vkn_pkt *p, const etr_vkn_mx *x) {   // ([5.15з] the used parts: etr_vkn_pkt_copy / etr_vkn_mx_copy)
     etr_vkn_pkt_copy(&c->r1a, p); etr_vkn_mx_copy(&c->r1ax, x, p->ndyn); c->r1_ok = 1; c->r1_cb = cb; c->r1_rid = c->rid;
 }
 static _Atomic uint32_t g_r1_told;
@@ -2755,7 +2755,7 @@ static int r1_based(dctx *c, int i, const gprog *g, const etr_vkn_pkt *p, const 
     DTLS;   // [5.15е]
     if (!c->r1_bk_init) { const int b = etr_vkn_rec1_back ? etr_vkn_rec1_back() : -1; c->r1_back = b >= 0 ? (uint32_t)b : 8192; c->r1_bk_init = 1; c->r1_nb = c->r1_na = 0; }
     const etr_vkn_mprog *mp = x->mp; int below = 0;
-    etr_vkn_pkt_copy(an, p);   // [5.0г]
+    etr_vkn_pkt_copy(an, p);   // [5.15з]
     for (uint32_t q = 0; q < p->ndyn && q < ETR_SORT_NDYN; q++) {
         if (mp->bda && mp->dword[q] >= 0) { an->dyn[q] = 0; continue; }   // [5.15в] (the window set's zero block)
         if (mp->dword[q] < 0 || !x->pr[q]) continue;

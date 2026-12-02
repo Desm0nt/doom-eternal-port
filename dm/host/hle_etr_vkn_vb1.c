@@ -25,7 +25,7 @@ void etr_vkn_vb1_install(void) {
 
 static int fits(int64_t v, int64_t kmin, int64_t kmax) { return v >= 0 && v <= INT32_MAX && v + kmin >= 0 && v + kmax <= INT32_MAX; }
 // every folded stream keeps base = off - v x stride >= 0
-// [5.0г 2.12] (Fable review 11) the loops walk the set bits only (ctz), and a vertexOffset already counted is not counted again: the same plan
+// [5.15з 2.12] (Fable review 11) the loops walk the set bits only (ctz), and a vertexOffset already counted is not counted again: the same plan
 static int bases_ok(uint32_t fmask, const uint64_t *off, const uint16_t *stride, int64_t v) {
     for (uint32_t m = fmask; m; m &= m - 1) { const uint32_t s = (uint32_t)__builtin_ctz(m); if ((uint64_t)v * stride[s] > off[s]) return 0; }
     return 1;
@@ -47,7 +47,7 @@ int etr_vkn_vb1_plan(uint32_t fmask, const VkBuffer *buf, const uint64_t *off, c
         const uint32_t s = (uint32_t)__builtin_ctz(ms);
         if (bbuf[s] != buf[s] || off[s] < boff[s]) continue;
         const uint64_t dl = off[s] - boff[s], c = dl / stride[s];
-        if (dl != c * stride[s] || (int64_t)c == best) continue;   // ([5.0г] the best one again: its count again, not more)
+        if (dl != c * stride[s] || (int64_t)c == best) continue;   // ([5.15з] the best one again: its count again, not more)
         if (c > (uint64_t)INT32_MAX || !fits((int64_t)c, kmin, kmax) || !bases_ok(fmask, off, stride, (int64_t)c)) continue;
         int n = 0;
         for (uint32_t mt = fmask & bmask; mt; mt &= mt - 1) if (agrees((uint32_t)__builtin_ctz(mt), bmask, buf, off, stride, bbuf, boff, (int64_t)c)) n++;

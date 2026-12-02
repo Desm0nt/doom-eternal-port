@@ -294,7 +294,7 @@ uint64_t etr_vkn_merge_stat(const char *n) {
 }
 
 // ---------------------------------------------------------------- the runs
-// [5.0г 2.12] a run's draw by reference: p / x point into the held list that hands the series over (hle_etr_vkn_pre2.c: alive until the
+// [5.15з 2.12] a run's draw by reference: p / x point into the held list that hands the series over (hle_etr_vkn_pre2.c: alive until the
 // series is recorded) or into the run's own store (st: etr_vkn_merge_take's copies - the draw path's packet is gone after the take)
 typedef struct { const etr_vkn_pkt *p; const etr_vkn_mx *x; int32_t vo; const etr_vkn_hzd *hz; } mdraw;   // [5.4г] hz: a phase-2 draw (its box; NULL = none)
 typedef struct { etr_vkn_pkt p; etr_vkn_mx x; } mcopy;
@@ -387,7 +387,7 @@ void etr_vkn_merge_series(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const 
 void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const *p, const etr_vkn_mx *const *x, uint32_t n, int verify, etr_vkn_series_st *st,
                            const etr_vkn_hzd *const *hz) {
     if (ctx < 0 || ctx >= CTX_N || !cb || !n) return;
-    mrun *r = &g_sr[ctx];   // [5.0г 2.12] the draws by reference (p / x live in the caller's held list until this returns): no copies
+    mrun *r = &g_sr[ctx];   // [5.15з 2.12] the draws by reference (p / x live in the caller's held list until this returns): no copies
     if (!r->cap) { mdraw *d = malloc(sizeof *d * 256); if (!d) return; r->d = d; r->cap = 256; }
     r->n = 0; r->cb = cb;
     const uint32_t mx = r->cap < (uint32_t)g_max ? r->cap : (uint32_t)g_max;
@@ -411,7 +411,7 @@ void etr_vkn_merge_series2(int ctx, VkCommandBuffer cb, const etr_vkn_pkt *const
     }
     if (r->n) { if (st) { if (r->n >= 2) { st->runs++; st->run_draws += r->n; if (verify) st->checks++; } else st->single++; } if (flush_run(ctx, r, verify, 0) && st) st->bad++; }
 }
-static void take_one(mrun *r, uint32_t k, const etr_vkn_pkt *p, const etr_vkn_mx *x, int32_t vo) {   // [5.0г] the run's own copy (the used parts)
+static void take_one(mrun *r, uint32_t k, const etr_vkn_pkt *p, const etr_vkn_mx *x, int32_t vo) {   // [5.15з] the run's own copy (the used parts)
     mcopy *c = &r->st[k]; etr_vkn_pkt_copy(&c->p, p); etr_vkn_mx_copy(&c->x, x, p->ndyn);
     r->d[k].p = &c->p; r->d[k].x = &c->x; r->d[k].vo = vo; r->d[k].hz = NULL;
 }

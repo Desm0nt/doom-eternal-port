@@ -126,7 +126,7 @@ static etr_vkn_rec *rec_of(void *c, int k) {
     return r;
 }
 static pthread_once_t g_dev_once = PTHREAD_ONCE_INIT;
-static int g_dev_done;   // [5.0г 2.12] (Fable review 15) set after dev_init ran: state_of asks pthread_once only until then
+static int g_dev_done;   // [5.15з 2.12] (Fable review 15) set after dev_init ran: state_of asks pthread_once only until then
 static void dev_init(void) {
     const vkn_dev *d = vkn_device();
     PFN_vkCmdPipelineBarrier2KHR b2 = NULL;
