@@ -163,7 +163,7 @@ final class PadSurface extends SurfaceView implements SurfaceHolder.Callback {
         if (envAt != 0 && now - envAt < 2000000000L) return;
         boolean first = envAt == 0; envAt = now;
         boolean p = envInt("DM_PAD_DIRTY", 1) != 0; int hz = envInt("DM_PAD_MAXHZ", 60); boolean st = envInt("DM_PAD_STATS", 0) != 0;
-        boolean sb = envInt("DM_PAD_STABLE", 1) != 0, hw = envInt("DM_PAD_HW", 0) != 0; int bench = Math.max(0, Math.min(240, envInt("DM_PAD_BENCH", 0)));
+        boolean sb = envInt("DM_PAD_STABLE", 1) != 0, hw = envInt("DM_PAD_HW", 1) != 0;   /* [Eternal 2.12 s66] HWUI pad on by default for the owner trial: pad CPU 273 -> 116 ms/s at 60 redraws; =0 = Skia on the CPU */ int bench = Math.max(0, Math.min(240, envInt("DM_PAD_BENCH", 0)));
         long g = hz > 0 ? 1000000000L / hz : 0;
         if (first || p != partOn || g != gapNs || st != statsOn || sb != stableBoxes || hw != hwOn || bench != benchHz)
             android.util.Log.i("dm", "[java] pad draw: partial redraw " + (p ? "on" : "off (DM_PAD_DIRTY=0)") + ", " + (hz > 0 ? "at most " + hz + " frames/s" : "no frame cap (DM_PAD_MAXHZ=0)")
