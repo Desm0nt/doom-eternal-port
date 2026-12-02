@@ -23,6 +23,7 @@ struct Mod {
     std::vector<Ty> ty; std::vector<int> def; std::vector<uint32_t> rtype; std::vector<V> cval; std::vector<uint8_t> isconst;
     std::vector<uint8_t> relaxed, builtin_set; std::vector<uint32_t> builtin, loc, sc_of_var, var_ty;
     std::unordered_map<uint32_t, Fn> fns; std::vector<uint32_t> gvars;
+    std::vector<uint32_t> dset, dbind, astride; std::unordered_map<uint32_t, std::vector<uint32_t>> moffs;   // [5.20 V1] set / binding of a variable, ArrayStride, member Offsets
     uint32_t op(size_t i) const { return w[at[i]] & 0xffff; }
     uint32_t cnt(size_t i) const { return w[at[i]] >> 16; }
     const uint32_t *in(size_t i) const { return &w[at[i]]; }
@@ -40,7 +41,7 @@ static bool load(Mod &m, const uint32_t *w, size_t n) {
     for (size_t i = 5; i < n;) { const uint32_t c = w[i] >> 16; if (!c || i + c > n) return false; m.at.push_back(i); i += c; }
     const uint32_t B = m.bound;
     m.ty.assign(B, Ty()); m.def.assign(B, -1); m.rtype.assign(B, 0); m.cval.assign(B, V()); m.isconst.assign(B, 0); m.relaxed.assign(B, 0);
-    m.builtin.assign(B, 0xffffffff); m.builtin_set.assign(B, 0); m.loc.assign(B, 0xffffffff); m.sc_of_var.assign(B, 0xffffffff); m.var_ty.assign(B, 0);
+    m.builtin.assign(B, 0xffffffff); m.builtin_set.assign(B, 0); m.loc.assign(B, 0xffffffff); m.sc_of_var.assign(B, 0xffffffff); m.var_ty.assign(B, 0); m.dset.assign(B, 0xffffffff); m.dbind.assign(B, 0xffffffff); m.astride.assign(B, 0);
     uint32_t cur_fn = 0;
     for (size_t i = 0; i < m.at.size(); i++) {
         const uint32_t *x = m.in(i); const uint32_t o = m.op(i), c = m.cnt(i);
@@ -50,7 +51,8 @@ static bool load(Mod &m, const uint32_t *w, size_t n) {
         switch (o) {
         case 11: if (c >= 3 && !memcmp(&x[2], "GLSL.std.450", 12)) m.glsl = x[1]; break;
         case 15: if (!m.entry && c >= 3) m.entry = x[2]; break;
-        case 71: if (c >= 3 && x[1] < B) { if (x[2] == 0) m.relaxed[x[1]] = 1; if (x[2] == 11 && c >= 4) { m.builtin[x[1]] = x[3]; m.builtin_set[x[1]] = 1; } if (x[2] == 30 && c >= 4) m.loc[x[1]] = x[3]; } break;
+        case 72: if (c >= 5 && x[3] == 35) { auto &v = m.moffs[x[1]]; if (v.size() <= x[2]) v.resize(x[2] + 1, 0); v[x[2]] = x[4]; } break;   // [5.20 V1] member Offset
+        case 71: if (c >= 3 && x[1] < B) { if (x[2] == 0) m.relaxed[x[1]] = 1; if (x[2] == 11 && c >= 4) { m.builtin[x[1]] = x[3]; m.builtin_set[x[1]] = 1; } if (x[2] == 30 && c >= 4) m.loc[x[1]] = x[3]; if (x[2] == 34 && c >= 4) m.dset[x[1]] = x[3]; if (x[2] == 33 && c >= 4) m.dbind[x[1]] = x[3]; if (x[2] == 6 && c >= 4) m.astride[x[1]] = x[3]; } break;
         case 19: m.ty[x[1]].k = T_VOID; m.ty[x[1]].size = 0; break;
         case 20: m.ty[x[1]].k = T_BOOL; break;
         case 21: m.ty[x[1]].k = T_INT; m.ty[x[1]].width = x[2]; m.ty[x[1]].sign = x[3]; break;
@@ -63,7 +65,7 @@ static bool load(Mod &m, const uint32_t *w, size_t n) {
         case 28: { Ty &t = m.ty[x[1]]; t.k = T_ARR; t.elem = x[2]; t.n = m.cval[x[3]].w[0]; if (!t.n) t.n = 1; t.size = t.n * std::max(1u, m.ty[x[2]].size); break; }
         case 29: { Ty &t = m.ty[x[1]]; t.k = T_ARR; t.elem = x[2]; t.n = 4096; t.size = 4096 * std::max(1u, m.ty[x[2]].size); break; }   // runtime array
         case 30: { Ty &t = m.ty[x[1]]; t.k = T_STRUCT; t.size = 0; for (uint32_t k = 2; k < c; k++) { t.mem.push_back(x[k]); t.moff.push_back(t.size); t.size += std::max(1u, m.ty[x[k]].size); } break; }
-        case 32: { Ty &t = m.ty[x[1]]; t.k = T_PTR; t.sc = x[2]; t.elem = x[3]; break; }
+        case 32: { Ty &t = m.ty[x[1]]; t.k = T_PTR; t.sc = x[2]; t.elem = x[3]; if (x[2] == 5349) t.size = 2; break; }   // [5.20 V1] (a PSB pointer stored: its address, 2 words)
         case 33: m.ty[x[1]].k = T_FN; break;
         case 41: case 42: m.cval[x[2]].w[0] = o == 41; m.isconst[x[2]] = 1; break;
         case 43: case 50: m.cval[x[2]].w[0] = x[3]; m.isconst[x[2]] = 1; break;
@@ -88,6 +90,11 @@ struct Run;
 // read of variable var, opcode op, coordinate co, component k) - return true with *out set to take it; a uniform / storage / push word
 static bool (*g_img_hook)(const Run &R, uint32_t var, uint32_t op, const struct V &co, uint32_t k, bool fl, uint32_t *out);
 static bool (*g_word_hook)(const Mod &m, uint32_t var, uint32_t off, uint32_t *out);
+// [5.20 V1 2.12] an Input variable's word (built-ins and locations; NULL / false = the generated value as before) and a PhysicalStorageBuffer word
+// at a byte address (NULL = a hash of the address); a PhysicalStorageBuffer pointer is a V with var = PSB_VAR, w[0..1] = its address
+static bool (*g_in_hook)(const Mod &m, uint32_t var, uint32_t off, uint32_t *out);
+static uint32_t (*g_psb_hook)(uint64_t addr);
+enum : uint32_t { PSB_VAR = 0xFFFFFFF0u };
 static const uint32_t *g_img_x; static uint32_t g_img_c;   // [5.7 2.12] the image instruction an image hook is called for (its operands: offsets, component)
 inline uint32_t hsh(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t h = 0x811c9dc5u; const uint32_t v[3] = {a, b, c};
@@ -125,6 +132,7 @@ struct Run {
         const uint32_t sc = m.sc_of_var[var];
         if (sc == 7 || sc == 6 || sc == 3 || sc == 4) { auto &s = mem[var]; return off < s.size() ? s[off] : 0; }
         if (sc == 1) {   // input
+            { uint32_t hv; if (g_in_hook && g_in_hook(m, var, off, &hv)) return hv; }   // [5.20 V1]
             if (m.builtin_set[var]) {
                 switch (m.builtin[var]) {
                 case 15: { const float c[4] = {37.5f + 13 * (float)(inp.seed % 7), 21.5f + 5 * (float)(inp.seed % 11), 0.25f + 0.5f * unit(hsh(inp.seed, 9, 9)), 1.0f}; return U(c[off & 3]); }   // FragCoord
@@ -188,14 +196,32 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
         case 245: { for (uint32_t k = 3; k + 1 < c; k += 2) if (x[k + 1] == prev) { r = G(x[k]); break; } val[rid] = r; break; }
         case 61: {   // load
             const V &p = G(x[3]); const Ty &t = m.ty[rt];
+            if (p.var == PSB_VAR) {   // [5.20 V1] a PhysicalStorageBuffer load: words at its byte address
+                const uint64_t ad = (uint64_t)p.w[0] | (uint64_t)p.w[1] << 32;
+                if (t.k == T_VEC || t.k == T_FLOAT || t.k == T_INT || t.k == T_BOOL) for (uint32_t k = 0; k < r.n; k++) { const uint64_t a = ad + 4ull * k; r.w[k] = g_psb_hook ? g_psb_hook(a) : hsh((uint32_t)a, (uint32_t)(a >> 32), 0x5B5Bu); }
+                else { bad = true; why = "PSB load of an aggregate"; }
+                tr(0x5B00u ^ (uint32_t)ad); val[rid] = r; break;
+            }
+            if (t.k == T_PTR && t.sc == 5349) { V q; q.var = PSB_VAR; q.w[0] = read_word(p.var, p.off); q.w[1] = read_word(p.var, p.off + 1); q.pty = t.elem; q.n = 1; val[rid] = q; break; }   // [5.20 V1]
             if (t.k == T_SIMG || t.k == T_IMG || t.k == T_SAMPLER) { r.w[0] = p.var; r.n = 1; }
             else if (t.k == T_VEC || t.k == T_FLOAT || t.k == T_INT || t.k == T_BOOL) { for (uint32_t k = 0; k < r.n; k++) r.w[k] = read_word(p.var, p.off + k); }
             else { bad = true; why = "load of an aggregate"; }
             val[rid] = r; break;
         }
-        case 62: { const V &p = G(x[1]); const V &v = G(x[2]); for (uint32_t k = 0; k < v.n; k++) write_word(p.var, p.off + k, v.w[k]); break; }
+        case 62: { const V &p = G(x[1]); const V &v = G(x[2]); if (p.var == PSB_VAR) { tr(0x5B01u); break; } if (v.var == PSB_VAR) { write_word(p.var, p.off, v.w[0]); write_word(p.var, p.off + 1, v.w[1]); break; } for (uint32_t k = 0; k < v.n; k++) write_word(p.var, p.off + k, v.w[k]); break; }
         case 65: case 66: {
             V p = G(x[3]); uint32_t t = p.pty;
+            if (p.var == PSB_VAR) {   // [5.20 V1] byte offsets from the explicit layout (member Offset, ArrayStride; vectors 4 bytes a component)
+                uint64_t ad = (uint64_t)p.w[0] | (uint64_t)p.w[1] << 32;
+                for (uint32_t k = 4; k < c; k++) {
+                    const Ty &tt = m.ty[t]; const uint32_t idx = G(x[k]).w[0];
+                    if (tt.k == T_STRUCT) { const auto it = m.moffs.find(t); const uint32_t q = idx < tt.mem.size() ? idx : 0; ad += it != m.moffs.end() && q < it->second.size() ? it->second[q] : 0; t = tt.mem[q]; }
+                    else if (tt.k == T_ARR) { ad += (uint64_t)idx * m.astride[t]; t = tt.elem; }
+                    else if (tt.k == T_VEC) { ad += 4ull * idx; t = tt.elem; }
+                    else { bad = true; why = "PSB chain"; break; }
+                }
+                p.w[0] = (uint32_t)ad; p.w[1] = (uint32_t)(ad >> 32); p.pty = t; val[rid] = p; break;
+            }
             for (uint32_t k = 4; k < c; k++) {
                 const Ty &tt = m.ty[t]; const uint32_t idx = G(x[k]).w[0]; tr(0xA000u ^ idx);
                 if (tt.k == T_STRUCT) { const uint32_t q = idx < tt.mem.size() ? idx : 0; p.off += tt.moff[q]; t = tt.mem[q]; }
@@ -240,7 +266,8 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
         case 112: for (uint32_t k = 0; k < r.n; k++) setf(k, (float)io(x[3], k)); val[rid] = r; break;
         case 113: case 114: case 115: r = G(x[3]); r.n = (uint8_t)ncomp(rt); val[rid] = r; break;
         case 116: for (uint32_t k = 0; k < r.n; k++) r.w[k] = U(h16(F(io(x[3], k)))); val[rid] = r; break;
-        case 124: { r = G(x[3]); r.n = (uint8_t)ncomp(rt); val[rid] = r; break; }   // bit cast (32-bit only here)
+        case 124: if (m.ty[rt].k == T_PTR && m.ty[rt].sc == 5349) { const V &a = G(x[3]); V q; q.var = PSB_VAR; q.w[0] = a.w[0]; q.w[1] = a.w[1]; q.pty = m.ty[rt].elem; q.n = 1; val[rid] = q; break; }   // [5.20 V1]
+        { r = G(x[3]); r.n = (uint8_t)ncomp(rt); val[rid] = r; break; }   // bit cast (32-bit only here)
         case 126: for (uint32_t k = 0; k < r.n; k++) r.w[k] = 0u - io(x[3], k); val[rid] = r; break;
         case 127: for (uint32_t k = 0; k < r.n; k++) setf(k, -fo(x[3], k)); val[rid] = r; break;
         case 128: for (uint32_t k = 0; k < r.n; k++) r.w[k] = io(x[3], k) + io(x[4], k); val[rid] = r; break;
@@ -257,6 +284,7 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
         case 140: case 141: for (uint32_t k = 0; k < r.n; k++) { const float a = fo(x[3], k), b = fo(x[4], k); setf(k, o == 140 ? std::fmod(a, b) : a - b * std::floor(a / b)); } val[rid] = r; break;
         case 142: for (uint32_t k = 0; k < r.n; k++) setf(k, fo(x[3], k) * fo(x[4], 0)); val[rid] = r; break;
         case 148: { const uint32_t n = ncomp(m.rtype[x[3]] ? m.rtype[x[3]] : rt); float s = 0; for (uint32_t k = 0; k < n; k++) { float p = fo(x[3], k) * fo(x[4], k); if (hz) p = h16(p); s += p; if (hz) s = h16(s); } r.n = 1; setf(0, s); val[rid] = r; break; }
+        case 149: { const uint32_t x0 = io(x[3], 0), y0 = io(x[4], 0); r.n = 2; r.w[0] = x0 + y0; r.w[1] = r.w[0] < x0 ? 1u : 0u; val[rid] = r; break; }   // [5.20 V1] OpIAddCarry (scalar: {sum, carry})
         case 154: case 155: { const V &v = G(x[3]); bool a = o == 155; for (uint32_t k = 0; k < v.n; k++) a = o == 155 ? (a && v.w[k]) : (a || v.w[k]); r.n = 1; r.w[0] = a; val[rid] = r; break; }
         case 156: case 157: for (uint32_t k = 0; k < r.n; k++) { const float f = F(io(x[3], k)); tr(0x9C00u ^ U(f)); r.w[k] = o == 156 ? std::isnan(f) : std::isinf(f); } val[rid] = r; break;
         case 164: case 165: case 166: case 167: for (uint32_t k = 0; k < r.n; k++) { const bool a = io(x[3], k) != 0, b = io(x[4], k) != 0; r.w[k] = o == 164 ? a == b : o == 165 ? a != b : o == 166 ? (a || b) : (a && b); } val[rid] = r; break;
@@ -342,6 +370,8 @@ V Run::exec(uint32_t fn_id, const std::vector<V> &args) {
                        r.n = 2; r.w[0] = U(hf(v & 0xffff)); r.w[1] = U(hf(v >> 16)); break; }
             case 66: { float s = 0; const uint32_t n = ncomp(m.rtype[a0]); for (uint32_t k = 0; k < n; k++) s += ff(a0, k) * ff(a0, k); r.n = 1; setf(0, std::sqrt(s)); break; }
             case 69: { float s = 0; const uint32_t n = ncomp(rt); for (uint32_t k = 0; k < n; k++) s += ff(a0, k) * ff(a0, k); const float il = 1.0f / std::sqrt(s); for (uint32_t k = 0; k < n; k++) setf(k, ff(a0, k) * il); break; }
+            case 68: { const float ax = ff(a0, 0), ay = ff(a0, 1), az = ff(a0, 2), bx = ff(a1, 0), by = ff(a1, 1), bz = ff(a1, 2); r.n = 3; setf(0, ay * bz - az * by); setf(1, az * bx - ax * bz); setf(2, ax * by - ay * bx); break; }   // [5.20 V1] Cross
+            case 48: for (uint32_t k = 0; k < r.n; k++) setf(k, ff(a1, k) < ff(a0, k) ? 0.0f : 1.0f); break;   // [5.20 V1] Step
             case 73: for (uint32_t k = 0; k < r.n; k++) { const uint32_t v = io(a0, k); r.w[k] = v ? (uint32_t)__builtin_ctz(v) : ~0u; } break;
             case 74: for (uint32_t k = 0; k < r.n; k++) { int32_t v = (int32_t)io(a0, k); if (v < 0) v = ~v; r.w[k] = v ? 31u - (uint32_t)__builtin_clz((uint32_t)v) : ~0u; } break;
             case 75: for (uint32_t k = 0; k < r.n; k++) { const uint32_t v = io(a0, k); r.w[k] = v ? 31u - (uint32_t)__builtin_clz(v) : ~0u; } break;
