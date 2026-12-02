@@ -53,7 +53,29 @@ void hlecount_seal(void) {
 }
 void hlecount_svc(int num) { if (g_hon > 0 && num >= 0 && num < 256) atomic_fetch_add(&g_hsvc[num], 1); }
 void hlecount_flush(void) { if (hc_on() && g_hcode) hc_write(); }   // 优雅退出路径（SIGTERM / 场景断开）也写一份 | Also write a copy on the graceful exit path (SIGTERM / scene disconnect)
+// [6.1 3.12] every 10 s with DM_SVC_CENSUS=1 (hle_svc_census.c): the 16 entries called most a frame in the window, and the TSV rewritten
+// (the phone's runs end in a force-stop, which runs neither atexit nor the graceful path)
+void hlecount_census(double frames) {
+    if (!hc_on() || !g_hcode || frames <= 0) return;
+    static uint64_t prev[HC_MAX], d[HC_MAX];   // (static: the census may run on a guest thread's stack; one caller at a time)
+    int top[16], nt = 0; uint64_t all = 0;
+    const unsigned n = g_nhc;
+    for (unsigned i = 0; i < n; i++) {
+        const uint64_t v = atomic_load(&g_hc[i].n); d[i] = v - prev[i]; prev[i] = v; all += d[i];
+        if (!d[i]) continue;
+        int at;
+        if (nt < 16) at = nt++; else if (d[i] > d[top[15]]) at = 15; else continue;
+        top[at] = (int)i;
+        for (int j = at; j > 0 && d[top[j]] > d[top[j - 1]]; j--) { const int x = top[j]; top[j] = top[j - 1]; top[j - 1] = x; }
+    }
+    char b[2400]; int o = 0;
+    for (int j = 0; j < nt && o < (int)sizeof b - 200; j++)
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %s %.2f", j ? "; " : "", g_hc[top[j]].kind, g_hc[top[j]].name, d[top[j]] / frames);
+    LOG("[os] hlecount/10s [6.1] (DM_HLECOUNT): host entries called a frame %.1f; by count: %s", all / frames, nt ? b : "none");
+    hc_write();
+}
 #else
+void hlecount_census(double frames) { (void)frames; }
 void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; (void)name; return fn; }
 void hlecount_seal(void) {}
 void hlecount_svc(int num) { (void)num; }

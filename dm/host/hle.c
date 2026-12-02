@@ -2,6 +2,7 @@
 // Import resolution (implemented ones go to the host, the rest go to named stubs) and host gate dispatch.
 #include "dm.h"
 #include "dm_sect.h"
+#include "hle_svc_census.h"   // [6.1 3.12]
 #include <dlfcn.h>
 #include <time.h>
 
@@ -88,6 +89,7 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
         const gate_t *g = &g_gate[i];
         if (g->ret == ret_addr) switch (g->kind) {
             case G_CNTPCT: case G_CNTVCT: {
+                dm_sc_add(g->kind == G_CNTPCT ? SC_GATE_CNTPCT : SC_GATE_CNTVCT, 1);   // [6.1 3.12] DM_SVC_CENSUS
                 guest_clock_read_wait();   // [front] waits while the pause menu holds the game
                 uint64_t t = guest_ns() * 12 / 625;    // 19.2 MHz 系统计数器；原指令 mrs xN, cntpct_el0，arg = N | 19.2 MHz system counter; original instruction mrs xN, cntpct_el0, arg = N
                 regs[g->arg] = t;

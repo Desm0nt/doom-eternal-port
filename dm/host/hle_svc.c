@@ -7,6 +7,7 @@
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
 #include "hle.h"
+#include "hle_svc_census.h"   // [6.1 3.12]
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -412,7 +413,18 @@ static void module_query(const module_t *mm, uint64_t addr, uint64_t *base, uint
 
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c：线程与同步类 | hle_thread.c: thread and synchronization kind
 
+static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr);
+// [6.1 3.12] DM_SVC_CENSUS=1 (hle_svc_census.h): every SVC counted by number before it runs (ExitThread never returns) and timed after
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+    if (!dm_sc_enabled()) return svc_dispatch_body(num, regs, orig_addr);
+    dm_sc_shard *sh = dm_sc_me(); const int i = num & 0xff;
+    atomic_fetch_add_explicit(&sh->svc_n[i], 1, memory_order_relaxed);
+    if (num == 0x0B && (int64_t)regs[0] <= 0) atomic_fetch_add_explicit(&sh->k[SC_YIELD], 1, memory_order_relaxed);
+    const uint64_t t0 = now_ns(), r = svc_dispatch_body(num, regs, orig_addr);
+    atomic_fetch_add_explicit(&sh->svc_ns[i], now_ns() - t0, memory_order_relaxed);
+    return r;
+}
+static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT：svc 按号计数 | DM_HLECOUNT: svc counts by number
     mem_init();
     if (svc_thread(num, regs)) return regs[0];

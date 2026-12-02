@@ -609,5 +609,6 @@ void etr_vkn_frame_census(void) {
     etr_vkn_pace_census();   // [pace 26.11]
     etr_vkn_tick_census();   // [owner 26.11]
     etr_tl_census();         // [ovl 27.11] DM_VK_NATIVE_TIMELINE=1
+    { extern void dm_svc_census(uint64_t frames) __attribute__((weak)); if (dm_svc_census) dm_svc_census(df); }   // [6.1 3.12] DM_SVC_CENSUS=1 (hle_svc_census.c)
 }
 #endif

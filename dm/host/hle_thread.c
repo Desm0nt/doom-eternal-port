@@ -66,7 +66,8 @@ typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
     uint64_t own_stack;        // [ETERNAL 1.1 27.11] DM_VK_NATIVE_DIRECT=1: runs on its pthread stack (the game's stack + 1 MiB); the game's stack size, ~0 = not known
-    int vcore, vlast;          // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter)
+    _Atomic int vcore, vlast;  // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter);
+                               // [6.1 3.12] atomic: dm_nos_wait_begin / _end move it without G (DM_NATIVE_OS_FAST)
     uint64_t tp;               // [ETERNAL] host thread pointer (tpidr_el0) of the guest thread, for the job trace
     _Atomic int preempt; int core_wait; uint64_t core_want_ns;   // [ETERNAL] core scheduler: asked to give its core up / waiting for one since
 #ifdef DM_GAME_ETERNAL
@@ -98,8 +99,9 @@ typedef struct thr {
     int yield_pending;         // this caller made a higher-priority thread pinned to its core runnable: hand off before returning to guest code
     _Atomic uint64_t hand_epoch;   // this thread's current handoff; threads it makes runnable belong to it until its next thread SVC returns
     struct { struct thr *by; uint64_t epoch; } hand[4]; int nhand;   // the handoffs this thread was made runnable for, until it blocks
-    int native_wait;           // nesting depth of a blocking native HLE wait (G held)
-    int nw_kind; uint64_t nw_obj, nw_lr, nw_ns;   // [ETERNAL] DM_NATIVE_OS futex wait (hle_nativeos.c): kind, object, guest caller, since
+    _Atomic int native_wait;   // nesting depth of a blocking native HLE wait (G held; [6.1] a DM_NATIVE_OS_FAST nn::os sleep: without G)
+    _Atomic int nw_kind; _Atomic uint64_t nw_obj, nw_lr, nw_ns;   // [ETERNAL] DM_NATIVE_OS futex wait (hle_nativeos.c): kind, object, guest caller,
+                               // since ([6.1] the owner writes them without G: the dumps read a consistent-enough copy)
     uint64_t tlw_t0;           // [Р7 2.12] the same wait's start on the timeline's clock (0 = the timeline is off)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): not one of the game's threads
     const uint32_t *whs; int whn;   // WaitSynchronization's handle array while waiting there: a signal wakes only waiters holding the object
@@ -119,9 +121,32 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // [ETERNAL] who holds G (host tid and source line, set after locking, cleared before unlocking / a condition wait): a hang dump
 // with a guest thread stuck in pthread_mutex_lock(&G) names the holder (29.10: a job worker stuck in ArbitrateUnlock's lock)
 static _Atomic int g_G_tid, g_G_line; static _Atomic uint64_t g_G_since;
-static inline void G_took(int line) { atomic_store(&g_G_tid, (int)gettid()); atomic_store(&g_G_line, line); atomic_store(&g_G_since, now_ns()); }
-static inline void G_left(void) { atomic_store(&g_G_tid, 0); }
-#define G_LOCK() do { pthread_mutex_lock(&G); G_took(__LINE__); } while (0)
+// [6.1 3.12] DM_SVC_CENSUS=1 (hle_svc_census.c prints it with dm_thread_g_census): G by source line - taken, taken after waiting (a
+// first trylock failed), the wait, the time held. Written while holding G (plain); off: one relaxed load a lock and an unlock
+enum { GL_N = 4096 };
+static struct { uint64_t n, cont, wait_ns, hold_ns; } g_gl[GL_N];
+static uint64_t g_gl_wait_max;
+static _Atomic int g_gstat = -1;
+static inline int gstat_on(void) {
+    int v = atomic_load_explicit(&g_gstat, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) { const char *e = getenv("DM_SVC_CENSUS"); v = e && *e && *e != '0'; atomic_store(&g_gstat, v); }
+    return v;
+}
+static inline void G_took(int line) {
+    const uint64_t t = now_ns();
+    atomic_store(&g_G_tid, (int)gettid()); atomic_store(&g_G_line, line); atomic_store(&g_G_since, t);
+    if (gstat_on()) g_gl[line & (GL_N - 1)].n++;
+}
+static inline void G_left(void) {
+    if (gstat_on()) g_gl[atomic_load(&g_G_line) & (GL_N - 1)].hold_ns += now_ns() - atomic_load(&g_G_since);
+    atomic_store(&g_G_tid, 0);
+}
+static void G_wait(int line) {   // the first trylock failed: G is held by another thread
+    if (!gstat_on()) { pthread_mutex_lock(&G); return; }
+    const uint64_t t0 = now_ns(); pthread_mutex_lock(&G); const uint64_t w = now_ns() - t0;
+    g_gl[line & (GL_N - 1)].cont++; g_gl[line & (GL_N - 1)].wait_ns += w; if (w > g_gl_wait_max) g_gl_wait_max = w;
+}
+#define G_LOCK() do { if (pthread_mutex_trylock(&G)) G_wait(__LINE__); G_took(__LINE__); } while (0)
 #define G_UNLOCK() do { G_left(); pthread_mutex_unlock(&G); } while (0)
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
@@ -269,11 +294,41 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns);
 // 30.10). On Horizon two threads running at the same time are on different cores. Here a thread with several cores in its mask
 // takes, whenever it becomes running, the allowed core with the fewest running guest threads (its last core on a tie), and
 // GetCurrentProcessorNumber reports it; a single-core mask always gets its core. Under G. DM_VCORE=0: the old static answer.
-static int g_vrun[64]; static int g_vcore_on = -1;
-static void vcore_leave(thr_t *t) { if (t->vcore >= 0) { g_vrun[t->vcore]--; t->vlast = t->vcore; t->vcore = -1; } }
+static int g_vrun[64]; static _Atomic int g_vcore_on = -1;
+#ifdef DM_GAME_ETERNAL
+static int csched_on(void);
+// [6.1 3.12] Without the core scheduler (DM_CORE_SCHED=0, the default) the running counts of the emulated cores 0-3 live in one word,
+// 16 bits a core: vcore_enter picks the least-held allowed core and counts itself there in one CAS, so a DM_NATIVE_OS_FAST nn::os
+// sleep (dm_nos_wait_begin / _end) leaves and takes its core without G and two threads that enter at once still see each other (the
+// TELEPORTING fix needs two running threads on different cores). The Switch has cores 0-3: mask bits above 3 are ignored. With the
+// core scheduler on, its bookkeeping (g_vrun, under G) is used, as before
+static _Atomic uint64_t g_vrun_w;
+static inline int vrun_of(uint64_t w, int c) { return (int)(w >> (16 * c) & 0xffff); }
+int dm_thread_vrun(int c) { return c >= 0 && c < 4 ? vrun_of(atomic_load(&g_vrun_w), c) : 0; }   // (the census and the tests)
+#endif
+static void vcore_leave(thr_t *t) {
+#ifdef DM_GAME_ETERNAL
+    if (!csched_on()) { const int c = atomic_exchange(&t->vcore, -1); if (c >= 0) { t->vlast = c; atomic_fetch_sub(&g_vrun_w, 1ull << (16 * c)); } return; }
+#endif
+    if (t->vcore >= 0) { g_vrun[t->vcore]--; t->vlast = t->vcore; t->vcore = -1; }
+}
 static void vcore_enter(thr_t *t) {
-    if (g_vcore_on < 0) { const char *e = getenv("DM_VCORE"); g_vcore_on = !(e && *e == '0'); }
+    if (atomic_load_explicit(&g_vcore_on, memory_order_relaxed) < 0) { const char *e = getenv("DM_VCORE"); atomic_store(&g_vcore_on, !(e && *e == '0')); }
     if (!g_vcore_on || t->vcore >= 0) return;
+#ifdef DM_GAME_ETERNAL
+    if (!csched_on()) {
+        const uint64_t tm = __atomic_load_n(&t->mask, __ATOMIC_RELAXED); const int tc = t->core;   // (SetThreadCoreMask writes them under G)
+        uint64_t m = (tm ? tm : (tc >= 0 && tc < 64 ? 1ull << tc : 1)) & 0xf; if (!m) m = 1;
+        const int last = t->vlast; uint64_t w = atomic_load(&g_vrun_w); int best;
+        do {
+            best = -1;
+            for (int c = 0; c < 4; c++) if (m >> c & 1) { const int n = vrun_of(w, c), nb = best < 0 ? 0 : vrun_of(w, best); if (best < 0 || n < nb || (n == nb && c == last)) best = c; }
+        } while (!atomic_compare_exchange_weak(&g_vrun_w, &w, w + (1ull << (16 * best))));
+        int was = -1;
+        if (!atomic_compare_exchange_strong(&t->vcore, &was, best)) atomic_fetch_sub(&g_vrun_w, 1ull << (16 * best));   // entered meanwhile (under G by another thread)
+        return;
+    }
+#endif
     uint64_t m = t->mask ? t->mask : (t->core >= 0 ? 1ull << t->core : 1); int best = -1;
     for (int c = 0; c < 64; c++) if (m >> c & 1) { if (best < 0 || g_vrun[c] < g_vrun[best] || (g_vrun[c] == g_vrun[best] && c == t->vlast)) best = c; }
     if (best < 0) best = 0;
@@ -748,9 +803,72 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
 // the emulated core is given up (DM_CORE_SCHED token, else the DM_VCORE running count) and taken again after; the thread is in a
 // native wait (a same-core handoff does not wait for it) and the hang dump shows what it waits on. Returns a token for _end (NULL
 // for a host thread). Not on the fast paths: only around an actual futex sleep
+// [6.1 3.12] DM_NATIVE_OS_FAST=1 (default; hle_nativeos.c reads the same switch) and no core scheduler: the bookkeeping without G. The
+// fields are the thread's own (atomics for the readers under G: the handoff's thr_runnable, the dumps), the core count is the CAS
+// word of vcore_enter; only a pending handoff (nhand, set by a kernel-path wake) still takes G to clear it. On Horizon an nn::os sleep
+// is the thread's own business too: no process-wide lock on the way to sleep or back
+static _Atomic int g_nos_fast = -1;
+static _Atomic uint64_t g_nos_sleeps_fast, g_nos_sleeps_g;   // sleeps without / with G (the census)
+void dm_thread_nos_sleeps(uint64_t *fast, uint64_t *under_g) { *fast = atomic_load(&g_nos_sleeps_fast); *under_g = atomic_load(&g_nos_sleeps_g); }   // (tests)
+static int nos_fast(void) {
+    int v = atomic_load_explicit(&g_nos_fast, memory_order_relaxed);
+    if (v < 0) { const char *e = getenv("DM_NATIVE_OS_FAST"); v = !(e && *e == '0'); atomic_store(&g_nos_fast, v); }
+#ifdef DM_GAME_ETERNAL
+    return v && !csched_on();
+#else
+    return 0;
+#endif
+}
+// [6.1 3.12] DM_SVC_CENSUS: G a frame over the window (hle_svc_census.c, with the frames of [vkn] frame/10s; frames <= 0: only restart)
+void dm_thread_g_census(double frames) {
+    static uint64_t p_fast, p_g;
+    const uint64_t sf = atomic_load(&g_nos_sleeps_fast), sg = atomic_load(&g_nos_sleeps_g);
+    if (!gstat_on()) return;
+    uint64_t n = 0, cont = 0, wait = 0, hold = 0, wmax; int top[8], nt = 0;
+    static struct { uint64_t n, cont, wait_ns, hold_ns; } c[GL_N];   // (static: one census thread; the copy is made under G, printed after)
+    pthread_mutex_lock(&G);   // (not G_LOCK: the census's own take would count in the window)
+    memcpy(c, g_gl, sizeof c); memset(g_gl, 0, sizeof g_gl); wmax = g_gl_wait_max; g_gl_wait_max = 0;
+    pthread_mutex_unlock(&G);
+    if (frames <= 0) { p_fast = sf; p_g = sg; return; }
+    for (int i = 0; i < GL_N; i++) {
+        if (!c[i].n && !c[i].cont) continue;
+        n += c[i].n; cont += c[i].cont; wait += c[i].wait_ns; hold += c[i].hold_ns;
+        int at;
+        if (nt < 8) at = nt++; else if (c[i].n > c[top[7]].n) at = 7; else continue;
+        top[at] = i;
+        for (int j = at; j > 0 && c[top[j]].n > c[top[j - 1]].n; j--) { const int x = top[j]; top[j] = top[j - 1]; top[j - 1] = x; }
+    }
+    char b[1200]; int o = 0;
+    for (int j = 0; j < nt && o < (int)sizeof b - 120; j++) { const int i = top[j];
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s:%d %.2f (after a wait %.2f, %.3f ms; held %.3f ms)", j ? "; hle_thread.c" : "hle_thread.c", i, c[i].n / frames, c[i].cont / frames,
+                      c[i].wait_ns / frames / 1e6, c[i].hold_ns / frames / 1e6); }
+#ifdef DM_GAME_ETERNAL
+    const uint64_t w = atomic_load(&g_vrun_w);
+    LOG("[os] G/10s [6.1] (the HLE scheduler lock, a frame): taken %.1f, after a wait %.2f (waited %.3f ms, longest %.3f ms in the window), held %.3f ms; "
+        "nn::os futex sleeps: bookkeeping without G %.2f, under G %.2f (DM_NATIVE_OS_FAST=%d, DM_CORE_SCHED=%d); emulated cores 0-3 running now %d %d %d %d; by line: %s",
+        n / frames, cont / frames, wait / frames / 1e6, wmax / 1e6, hold / frames / 1e6, (sf - p_fast) / frames, (sg - p_g) / frames, atomic_load(&g_nos_fast) > 0, g_csched,
+        vrun_of(w, 0), vrun_of(w, 1), vrun_of(w, 2), vrun_of(w, 3), nt ? b : "none");
+#else
+    LOG("[os] G/10s [6.1] (the HLE scheduler lock, a frame): taken %.1f, after a wait %.2f (waited %.3f ms, longest %.3f ms), held %.3f ms; nn::os sleeps without G %.2f, "
+        "under G %.2f; by line: %s", n / frames, cont / frames, wait / frames / 1e6, wmax / 1e6, hold / frames / 1e6, (sf - p_fast) / frames, (sg - p_g) / frames, nt ? b : "none");
+#endif
+    p_fast = sf; p_g = sg;
+}
 void *dm_nos_wait_begin(int kind, uint64_t obj, uint64_t lr) {
     thr_t *t = pthread_getspecific(g_keythr);
     if (!t) return NULL;
+    if (nos_fast()) {
+        atomic_fetch_add_explicit(&g_nos_sleeps_fast, 1, memory_order_relaxed);
+        t->native_wait++;
+        if (__atomic_load_n(&t->nhand, __ATOMIC_RELAXED)) { G_LOCK(); hand_leave(t); G_UNLOCK(); }
+        t->nw_obj = obj; t->nw_lr = lr; t->nw_ns = now_ns(); t->nw_kind = kind;
+#ifdef DM_GAME_ETERNAL
+        t->tlw_t0 = tlw_on() ? tlw_now() : 0;   // [Р7]
+        vcore_leave(t);
+#endif
+        return t;
+    }
+    atomic_fetch_add_explicit(&g_nos_sleeps_g, 1, memory_order_relaxed);
     G_LOCK();
     t->native_wait++; hand_leave(t);
     t->nw_kind = kind; t->nw_obj = obj; t->nw_lr = lr; t->nw_ns = now_ns();
@@ -764,6 +882,22 @@ void *dm_nos_wait_begin(int kind, uint64_t obj, uint64_t lr) {
 void dm_nos_wait_end(void *tok) {
     thr_t *t = tok;
     if (!t) return;
+    if (nos_fast()) {
+        if (!t->native_wait) die("unbalanced native nn::os wait");
+        const int nk = t->nw_kind; const uint64_t nlr = t->nw_lr;
+        t->nw_kind = 0;
+#ifdef DM_GAME_ETERNAL
+        vcore_enter(t);
+        const uint64_t tw0 = t->tlw_t0; t->tlw_t0 = 0;
+#endif
+        t->native_wait--;
+#ifdef DM_GAME_ETERNAL
+        if (tw0 && tlw_on()) etr_tl_guest_wait(TLW_OS, nk, tlw_site(nlr), tw0, tlw_now());   // [Р7]
+#else
+        (void)nk; (void)nlr;
+#endif
+        return;
+    }
     G_LOCK();
     if (!t->native_wait) die("unbalanced native nn::os wait");
     const int nk = t->nw_kind; const uint64_t nlr = t->nw_lr;

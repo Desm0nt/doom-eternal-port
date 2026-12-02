@@ -3,8 +3,13 @@
 // event (one waiter per signal, cleared), manual-clear event (broadcast, stays set, the generation counter wakes waiters even
 // when cleared at once), timed / try waits, reader-writer lock exclusion and owner nesting, the det-clock timeout path, and
 // that every futex sleep is wrapped in a balanced dm_nos_wait_begin / _end.
+// [6.1 3.12] DM_NATIVE_OS unset = on, 0 = off, a family list; the whole suite once with DM_NATIVE_OS_WAKE=1 (release wakes min(n, waiters)
+// after the critical section) and once with 0 (the SDK's broadcasts); the job-queue herd: one semaphore, several sleepers, units released
+// one / two / three at a time - every unit taken, threads woken <= units released (WAKE=1), wakes that found the count 0 (census counters);
+// NOS_BENCH=1: the job-queue pattern timed under both wake policies (medians of 7).
 // Linux only (futexes): make -C dm/host/tests nativeos  (or: cc -O2 -pthread -o t_nativeos t_nativeos.c && ./t_nativeos)
 #define DM_NATIVEOS_TEST 1
+#define DM_SC_STORAGE 1   // [6.1] the census counters (hle_svc_census.h) live here
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -49,6 +54,7 @@ static pthread_t spawn(void *(*fn)(void *), void *arg) {
     return t;
 }
 static _Alignas(64) uint8_t g_obj[16][0x40];
+static uint64_t ld64u(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }   // [6.1] the event counter at +0x14 is not 8-aligned
 
 // ---------- layouts ----------
 static void t_layout(void) {
@@ -63,7 +69,7 @@ static void t_layout(void) {
     CHECK(((void **)s)[0] == s && ((void **)s)[1] == s && s[0x10] == 1 && *(int32_t *)(s + 0x14) == 2 && *(int32_t *)(s + 0x18) == 5 &&
           *(uint32_t *)(s + 0x1c) == 0 && *(uint32_t *)(s + 0x20) == 0 && s[0x28] == 0xcc, "semaphore layout");
     memset(e, 0xcc, 0x40); n_InitializeEvent(e, 3 /* bit 0 */, 1);
-    CHECK(((void **)e)[0] == e && e[0x10] == 1 && e[0x11] == 1 && e[0x12] == 1 && e[0x13] == 1 && *(uint64_t *)(e + 0x14) == 0 &&
+    CHECK(((void **)e)[0] == e && e[0x10] == 1 && e[0x11] == 1 && e[0x12] == 1 && e[0x13] == 1 && ld64u(e + 0x14) == 0 &&
           *(uint32_t *)(e + 0x1c) == 0 && *(uint32_t *)(e + 0x20) == 0 && e[0x28] == 0xcc, "event layout");
     n_FinalizeEvent(e); CHECK(e[0x13] == 0, "event finalize");
     memset(l, 0xcc, 0x40); n_InitializeReaderWriterLock(l);
@@ -237,9 +243,9 @@ static void t_events(void) {
     msleep(50); CHECK(atomic_load(&g_woke) == 0, "woke %d early", atomic_load(&g_woke));
     n_SignalEvent(g_ev); n_ClearEvent(g_ev);   // cleared before any waiter ran: the counter still lets every waiter out
     for (int i = 0; i < W; i++) pthread_join(w[i], 0);
-    CHECK(atomic_load(&g_woke) == W && g_ev[0x10] == 0 && *(uint64_t *)(g_ev + 0x14) == 1, "woke %d signaled %d counter %llu", atomic_load(&g_woke), g_ev[0x10], (unsigned long long)*(uint64_t *)(g_ev + 0x14));
+    CHECK(atomic_load(&g_woke) == W && g_ev[0x10] == 0 && ld64u(g_ev + 0x14) == 1, "woke %d signaled %d counter %llu", atomic_load(&g_woke), g_ev[0x10], (unsigned long long)ld64u(g_ev + 0x14));
     n_SignalEvent(g_ev); n_SignalEvent(g_ev);
-    CHECK(*(uint64_t *)(g_ev + 0x14) == 2, "a second signal while set does not count");
+    CHECK(ld64u(g_ev + 0x14) == 2, "a second signal while set does not count");
     CHECK(n_TryWaitEvent(g_ev) == 1 && n_TryWaitEvent(g_ev) == 1 && g_ev[0x10] == 1, "manual: try wait does not clear");
     n_WaitEvent(g_ev); CHECK(n_TimedWaitEvent(g_ev, 0) == 1, "manual: set event passes");
     g_test = "timed / try waits";
@@ -294,6 +300,98 @@ static void t_rwlock(void) {
     CHECK(*(uint32_t *)g_rw == 0 && *(uint32_t *)(g_rw + 4) == 0 && *(uint32_t *)(g_rw + 8) == 0 && *(void **)(g_rw + 0x18) == NULL, "rw left %#x %#x %#x", *(uint32_t *)g_rw, *(uint32_t *)(g_rw + 4), *(uint32_t *)(g_rw + 8));
 }
 
+// ---------- [6.1] the job-queue herd ----------
+enum { HERD_W = 4, HERD_UNITS = 30000 };
+static uint8_t *g_hs; static _Atomic int g_htaken, g_hstop;
+static void *herd_worker(void *a) {
+    (void)a;
+    for (;;) {
+        n_AcquireSemaphore(g_hs);
+        if (atomic_load(&g_hstop)) return NULL;
+        atomic_fetch_add(&g_htaken, 1);
+    }
+}
+static uint64_t sc_sum(int k) { uint64_t v = 0; for (int i = 0; i < 16; i++) v += atomic_load(&dm_sc[i].k[k]); return v; }
+static void t_herd(void) {
+    g_test = g_wake ? "herd (DM_NATIVE_OS_WAKE=1: wake min(n, waiters))" : "herd (WAKE=0: the SDK's broadcast)";
+    g_hs = g_obj[9]; n_InitializeSemaphore(g_hs, 0, 0x7fffffff); atomic_store(&g_htaken, 0); atomic_store(&g_hstop, 0);
+    pthread_t w[HERD_W]; for (int i = 0; i < HERD_W; i++) w[i] = spawn(herd_worker, NULL);
+    msleep(30);
+    const uint64_t wake0 = sc_sum(SC_SEM_WAKE), sp0 = sc_sum(SC_SEM_SPURIOUS), sl0 = sc_sum(SC_SEM_SLEEP);
+    int released = 0;
+    for (int i = 0; released < HERD_UNITS; i++) {
+        const int n = i % 7 == 0 ? 3 : i % 5 == 0 ? 2 : 1;
+        n_ReleaseSemaphore(g_hs, n); released += n;
+        if (i % 64 == 0) { while (atomic_load(&g_htaken) + 16 < released) { struct timespec ts = {0, 20000}; nanosleep(&ts, 0); } }   // let the sleepers sleep now and then
+    }
+    for (int i = 0; i < 4000 && atomic_load(&g_htaken) < released; i++) msleep(1);
+    CHECK(atomic_load(&g_htaken) == released && *(int32_t *)(g_hs + 0x14) == 0, "taken %d of %d, count %d", atomic_load(&g_htaken), released, *(int32_t *)(g_hs + 0x14));
+    const uint64_t wakes = sc_sum(SC_SEM_WAKE) - wake0, spur = sc_sum(SC_SEM_SPURIOUS) - sp0, sleeps = sc_sum(SC_SEM_SLEEP) - sl0;
+    if (g_wake) CHECK(wakes <= (uint64_t)released, "threads woken %llu > units released %d", (unsigned long long)wakes, released);
+    LOG("%s: %d units, %llu sleeps, threads asked to wake %llu, woken to a count of 0 %llu", g_test, released, (unsigned long long)sleeps, (unsigned long long)wakes, (unsigned long long)spur);
+    atomic_store(&g_hstop, 1); n_ReleaseSemaphore(g_hs, HERD_W);
+    for (int i = 0; i < HERD_W; i++) pthread_join(w[i], 0);
+    CHECK(*(uint32_t *)(g_hs + 0x24) == 0, "waiters word %u after the herd", *(uint32_t *)(g_hs + 0x24));
+}
+
+// [6.1] the job-queue pattern, timed: 3 workers (the game's job workers) on one semaphore, each unit `work_us` of spinning; a round =
+// the producer releases `units` (one Release(units) or `units` x Release(1)), waits until all are taken and done, then idles 300 us (the
+// workers fall asleep). Reported: the round's wall time (the critical path: release -> every unit done), process CPU, sleeps, wakes.
+static _Atomic int g_bdone, g_bstop; static int g_bwork_us;
+static void spin_us(int us) { const uint64_t t = mono_ns() + (uint64_t)us * 1000; while (mono_ns() < t) {} }
+static void *bench_worker(void *a) { (void)a; for (;;) { n_AcquireSemaphore(g_hs); if (atomic_load(&g_bstop)) return NULL; spin_us(g_bwork_us); atomic_fetch_add(&g_bdone, 1); } }
+static double herd_bench(int units, int one_call, int work_us, int rounds, double *cpu_out, double *sleeps_out) {
+    g_hs = g_obj[9]; n_InitializeSemaphore(g_hs, 0, 0x7fffffff); atomic_store(&g_bdone, 0); atomic_store(&g_bstop, 0); g_bwork_us = work_us;
+    pthread_t w[3]; for (int i = 0; i < 3; i++) w[i] = spawn(bench_worker, NULL);
+    msleep(5);
+    const uint64_t sl0 = sc_sum(SC_SEM_SLEEP);
+    struct timespec c0, c1; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c0);
+    uint64_t wall = 0; int done = 0;
+    for (int r = 0; r < rounds; r++) {
+        const uint64_t t0 = mono_ns();
+        if (one_call) n_ReleaseSemaphore(g_hs, units); else for (int i = 0; i < units; i++) n_ReleaseSemaphore(g_hs, 1);
+        done += units; while (atomic_load(&g_bdone) < done) {}
+        wall += mono_ns() - t0;
+        msleep(0); { struct timespec ts = {0, 300000}; nanosleep(&ts, 0); }   // the workers fall asleep
+    }
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1);
+    *cpu_out = ((double)(c1.tv_sec - c0.tv_sec) * 1e6 + (double)(c1.tv_nsec - c0.tv_nsec) / 1e3) / rounds;
+    *sleeps_out = (double)(sc_sum(SC_SEM_SLEEP) - sl0) / rounds;
+    atomic_store(&g_bstop, 1); n_ReleaseSemaphore(g_hs, 3);
+    for (int i = 0; i < 3; i++) pthread_join(w[i], 0);
+    return wall / 1e3 / rounds;
+}
+static int dcmp(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static void t_bench(void) {
+    if (!getenv("NOS_BENCH")) return;
+    const int save_wake = g_wake;
+    static const int pat[][3] = {{1, 1, 20}, {6, 0, 20}, {6, 1, 20}, {12, 0, 5}, {24, 0, 2}, {2, 0, 100}};
+    enum { REP = 7 };
+    for (int p = 0; p < 6; p++) {
+        double rt[2][REP], cpu[2][REP], sl[2][REP];
+        for (int r = 0; r < REP; r++) for (int m = 0; m < 2; m++) { g_wake = m; rt[m][r] = herd_bench(pat[p][0], pat[p][1], pat[p][2], 400, &cpu[m][r], &sl[m][r]); }
+        char b[400]; int o = 0;
+        for (int m = 0; m < 2; m++) { qsort(rt[m], REP, sizeof(double), dcmp); qsort(cpu[m], REP, sizeof(double), dcmp); qsort(sl[m], REP, sizeof(double), dcmp);
+            o += snprintf(b + o, sizeof b - o, " | WAKE=%d: round %.1f us (%.1f..%.1f), CPU %.0f us, sleeps %.2f", m, rt[m][REP / 2], rt[m][0], rt[m][REP - 1], cpu[m][REP / 2], sl[m][REP / 2]); }
+        LOG("bench %d units %s, %d us each (ideal %d us)%s", pat[p][0], pat[p][1] ? "in one release" : "one release each", pat[p][2], pat[p][2] * ((pat[p][0] + 2) / 3), b);
+    }
+    g_wake = save_wake;
+}
+
+static void t_default(void) {
+    g_test = "DM_NATIVE_OS default / 0 / families";
+    unsetenv("DM_NATIVE_OS"); g_init = -1;
+    CHECK(dm_nativeos_lookup("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE") == (void *)n_LockMutex, "unset: on by default");
+    setenv("DM_NATIVE_OS", "0", 1); g_init = -1;
+    CHECK(!dm_nativeos_lookup("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE") && !dm_nativeos_lookup("_ZN2nn2os11SignalEventEPNS0_9EventTypeE"), "0: off");
+    setenv("DM_NATIVE_OS", "sem,event", 1); g_init = -1;
+    CHECK(!dm_nativeos_lookup("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE") && dm_nativeos_lookup("_ZN2nn2os11SignalEventEPNS0_9EventTypeE") == (void *)n_SignalEvent, "sem,event");
+    setenv("DM_NATIVE_OS_FAST", "0", 1); setenv("DM_NATIVE_OS_WAKE", "0", 1); g_init = -1; dm_nativeos_lookup("x"); CHECK(!g_fast && !g_wake, "DM_NATIVE_OS_FAST=0 / _WAKE=0");
+    unsetenv("DM_NATIVE_OS_FAST"); unsetenv("DM_NATIVE_OS_WAKE"); g_init = -1; dm_nativeos_lookup("x"); CHECK(g_fast && !g_wake, "DM_NATIVE_OS_FAST default 1, _WAKE default 0");
+    setenv("DM_NATIVE_OS_WAKE", "1", 1); g_init = -1; dm_nativeos_lookup("x"); CHECK(g_wake, "DM_NATIVE_OS_WAKE=1"); unsetenv("DM_NATIVE_OS_WAKE");
+    setenv("DM_NATIVE_OS", "1", 1); g_init = -1; dm_nativeos_lookup("x");
+}
+
 static void t_detclock(void) {
     g_test = "det clock timeouts";
     g_det = 1;
@@ -309,10 +407,16 @@ static void t_detclock(void) {
 int main(void) {
     signal(SIGALRM, on_alarm); alarm(180);
     pthread_key_create(&g_keytlr, NULL); thr_setup();
-    setenv("DM_NATIVE_OS", "1", 1);
+    setenv("DM_SVC_CENSUS", "1", 1);   // [6.1] the counters on
+    t_default();
+    t_bench();   // NOS_BENCH=1: the job-queue timings of the three wake policies
     CHECK(dm_nativeos_lookup("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE") == (void *)n_LockMutex, "lookup");
     CHECK(!dm_nativeos_lookup("_ZN2nn2os11SleepThreadENS_8TimeSpanE"), "SleepThread is not replaced");
-    t_layout(); t_mutex(); t_condvar(); t_semaphore(); t_events(); t_rwlock(); t_detclock();
+    for (int pass = 0; pass < 2; pass++) {   // [6.1] DM_NATIVE_OS_WAKE=1, then the SDK's wakes (0)
+        g_wake = !pass; LOG("pass DM_NATIVE_OS_WAKE=%d", g_wake);
+        g_counter = 0; memset(&g_q, 0, sizeof g_q); atomic_store(&g_maxinside, 0); atomic_store(&g_rw_bad, 0); g_rw_val = 0;
+        t_layout(); t_mutex(); t_condvar(); t_semaphore(); t_events(); t_rwlock(); t_herd(); t_detclock();
+    }
     g_test = "wait begin/end balance";
     CHECK(g_begin == g_end && g_inwait == 0, "begin %ld end %ld", (long)g_begin, (long)g_end);
     LOG("%s: %d failures; %ld futex sleeps (mutex %llu cv %llu sem %llu event %llu rw %llu/%llu)", g_fail ? "FAIL" : "ok", g_fail, (long)g_begin,

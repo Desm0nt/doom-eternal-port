@@ -1,12 +1,21 @@
-// [ETERNAL] Native nn::os synchronization for DOOM Eternal's main module (DM_NATIVE_OS, default 0 = off).
+// [ETERNAL] Native nn::os synchronization for DOOM Eternal's main module (DM_NATIVE_OS, default 1 = on since 6.1 3.12; every run env
+// had DM_NATIVE_OS=1 since fast36, only the code's default lagged; =0 = the SDK path below).
 // Off: main's nn::os calls go to the SDK, which runs its user-mode protocol (InternalCriticalSection / InternalConditionVariable)
 // over the emulated Horizon kernel (hle_thread.c: ArbitrateLock / WaitProcessWideKeyAtomic under the global lock G).
 // On: the loader binds main's GOT entries of the families below to the host functions here (loader.c relocate(), main only; the
 // SDK's own references keep the SDK). The SDK logic of each function (sdk.raw, SDK 12.3.1) is kept as it is, only its two
 // primitives run on Linux futexes on the object's own 32-bit words: no kernel emulation, no G on the fast or the wake path.
-//   DM_NATIVE_OS=1 (or "all"): every family; or a comma list of: mutex (MutexType + ConditionVariableType, which waits on a
-//   MutexType), sem (SemaphoreType), event (EventType), rw (ReaderWriterLockType). DM_NATIVE_OS_SPIN=<n> (default 64): polls of a
-//   held lock before sleeping. DM_NATIVE_OS_LOG=0: no op ring (semaphore / event / condition variable ops, printed by the hang dump).
+//   DM_NATIVE_OS=1 / unset (or "all"): every family; 0: none; or a comma list of: mutex (MutexType + ConditionVariableType, which
+//   waits on a MutexType), sem (SemaphoreType), event (EventType), rw (ReaderWriterLockType). DM_NATIVE_OS_SPIN=<n> (default 64): polls
+//   of a held lock before sleeping. DM_NATIVE_OS_LOG=0: no op ring (semaphore / event / condition variable ops, printed by the hang dump).
+//   [6.1 3.12] DM_NATIVE_OS_FAST=1 (default; 0 = the 2.12 behaviour): hle_thread.c's sleep bookkeeping (dm_nos_wait_begin / _end)
+//   takes no G (it took G twice a futex sleep). DM_NATIVE_OS_WAKE=1 (an A/B for the phone; default 0 = the SDK's Broadcast inside the
+//   critical section): a semaphore release wakes as many sleepers as it released units (at most the waiters it counts in the
+//   SemaphoreType's padding word +0x24) instead of all of them, and a release / an event signal wakes after leaving the object's
+//   critical section. Exact (every waiter re-checks its predicate under the critical section, a wake is only a hint), but not proven
+//   faster: on the PC host (t_nativeos NOS_BENCH=1, 3 workers, medians of 7) the round is 6-21 % shorter for 1-12 units of 5-100 us
+//   and 50 % longer for 24 units of 2 us released one at a time, and the herd stress sleeps 6x more often (the SDK's Broadcast keeps
+//   the workers awake between quick pushes, as on the Switch); so it stays off until a run shows it is not slower.
 // A family is replaced all or nothing (main imports every function of each family it uses), so one object never sees both
 // protocols. Not replaced (stay on the SDK + emulated kernel): threads, sleeps / yields, TLS, SystemEvent (kernel handles),
 // everything that returns or waits on handles. main imports no MultiWait / LightEvent / Barrier / MessageQueue / TimerEvent and
@@ -27,6 +36,7 @@
 #include "dm.h"
 #include "hle.h"
 #endif
+#include "hle_svc_census.h"   // [6.1 3.12] DM_SVC_CENSUS
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -55,6 +65,8 @@ enum { NW_MUTEX = 1, NW_CV, NW_SEM, NW_EVENT, NW_RW_READ, NW_RW_WRITE };   // dm
 #define THR_HANDLE 0x1b0       // ThreadType: thread handle (sdk InternalConditionVariableImplByHorizon::Wait compares the lock tag)
 
 static int g_spin = 64;
+static int g_fast = 1;         // [6.1 3.12] DM_NATIVE_OS_FAST: the sleep bookkeeping without G (hle_thread.c reads it; here for the report line)
+static int g_wake = 0;         // [6.1 3.12] DM_NATIVE_OS_WAKE (read with DM_NATIVE_OS, before main runs; default 0 until the phone's A/B)
 static unsigned g_fam;         // FAM_* bits bound in main
 enum { FAM_MUTEX = 1, FAM_SEM = 2, FAM_EVENT = 4, FAM_RW = 8 };
 
@@ -73,7 +85,8 @@ enum { OP_SEM_ACQ = 1, OP_SEM_TRY, OP_SEM_TIMED, OP_SEM_REL, OP_EV_SIG, OP_EV_CL
        OP_CV_WAIT, OP_CV_SIG, OP_CV_BC, OP_SLEEP, OP_WOKE, OP_INIT_SEM, OP_INIT_EV };
 static const char *const g_opname[] = {"?", "sem-acquire", "sem-try", "sem-timed", "sem-release", "ev-signal", "ev-clear", "ev-wait",
     "ev-try", "ev-timed", "cv-wait", "cv-signal", "cv-broadcast", "sleep", "woke", "sem-init", "ev-init"};
-typedef struct { uint64_t tick, obj, lr; uint32_t tid; int16_t op, v; } nos_ev_t;
+typedef struct { uint64_t tick, obj, lr; uint32_t tid; int16_t op, v; uint32_t seq, pad; } nos_ev_t;   // [6.1] seq: the low bits of the slot's index (a
+// slot claimed but not written yet still holds the op of 2^18 ops before: a reader skips it)
 #define NOS_RING (1u << 18)
 static nos_ev_t g_ring[NOS_RING]; static _Atomic uint64_t g_ring_n; static int g_log_on = 1;
 static inline uint64_t nos_tick(void) {
@@ -85,8 +98,12 @@ static inline uint64_t nos_tick(void) {
 }
 static void nos_log(int op, const void *obj, int v, uint32_t tid, uint64_t lr) {
     if (!g_log_on) return;
-    nos_ev_t *e = &g_ring[atomic_fetch_add_explicit(&g_ring_n, 1, memory_order_relaxed) & (NOS_RING - 1)];
-    e->tick = nos_tick(); e->obj = (uint64_t)(uintptr_t)obj; e->lr = lr; e->tid = tid; e->op = (int16_t)op; e->v = (int16_t)v;
+    dm_sc_add(SC_OPS_RING, 1);
+    const uint64_t k = atomic_fetch_add_explicit(&g_ring_n, 1, memory_order_relaxed);
+    nos_ev_t *e = &g_ring[k & (NOS_RING - 1)];
+#define RST(f, x) __atomic_store_n(&e->f, (x), __ATOMIC_RELAXED)   // [6.1] relaxed: sem_revert_check reads the ring while others write it
+    RST(tick, nos_tick()); RST(obj, (uint64_t)(uintptr_t)obj); RST(lr, lr); RST(tid, tid); RST(op, (int16_t)op); RST(v, (int16_t)v); RST(seq, (uint32_t)k);
+#undef RST
 }
 static _Atomic uint64_t g_n_sleep[8], g_n_selflock;
 
@@ -123,6 +140,7 @@ static inline void fx_wake(_Atomic uint32_t *a, int n) { syscall(SYS_futex, (uin
 // ---------- critical section (SDK InternalCriticalSection) ----------
 static inline int cs_try(_Atomic uint32_t *w, uint32_t tag) { uint32_t z = 0; return atomic_compare_exchange_strong(w, &z, tag); }
 static void cs_enter_slow(_Atomic uint32_t *w, uint32_t tag, int kind, uint64_t obj, uint64_t lr) {
+    dm_sc_add(SC_LOCK_SLOW, 1);
     for (int i = 0; i < g_spin; i++) {
         if (!atomic_load_explicit(w, memory_order_relaxed) && cs_try(w, tag)) return;
 #if defined(__aarch64__)
@@ -137,11 +155,13 @@ static void cs_enter_slow(_Atomic uint32_t *w, uint32_t tag, int kind, uint64_t 
         if ((v & ~NOS_W) == tag && tag != 1 && !atomic_fetch_add(&g_n_selflock, 1))   // Horizon blocks forever here too (non-recursive relock)
             LOG("[nativeos] thread %#x re-locks the critical section %p it holds (lr %#llx): blocks forever, as on Horizon", tag, (void *)w, (unsigned long long)lr);
         if (!tok) { tok = dm_nos_wait_begin(kind, obj, lr); atomic_fetch_add_explicit(&g_n_sleep[kind & 7], 1, memory_order_relaxed); }
+        dm_sc_add(SC_LOCK_SLEEP, 1);
         fx_wait(w, v, NULL);
     }
     if (tok) dm_nos_wait_end(tok);
 }
 static inline void cs_enter(_Atomic uint32_t *w, uint32_t tag, int kind, uint64_t obj, uint64_t lr) {
+    dm_sc_add(SC_LOCK, 1);
     if (!cs_try(w, tag)) cs_enter_slow(w, tag, kind, obj, lr);
 }
 static inline void cs_leave(_Atomic uint32_t *w) { if (atomic_exchange(w, 0) & NOS_W) fx_wake(w, 1); }
@@ -164,16 +184,21 @@ static int cv_wait(_Atomic uint32_t *cv, _Atomic uint32_t *cs, uint32_t tag, con
     cs_enter(cs, tag, kind, obj, lr);
     return !to;
 }
-static inline void cv_signal(_Atomic uint32_t *cv) {
-    if (!(atomic_load(cv) & 1)) return;
-    atomic_fetch_add(cv, 2); fx_wake(cv, 1);
+// [6.1 3.12] _prep: change the word only (under the critical section) and say whether a wake is due; the caller wakes after leaving
+// the critical section (DM_NATIVE_OS_FAST), so the woken thread does not run into the lock its waker still holds. A waiter between
+// registering and sleeping sees the changed word and does not sleep, so the late wake loses nothing
+static inline int cv_signal_prep(_Atomic uint32_t *cv) {
+    if (!(atomic_load(cv) & 1)) return 0;
+    atomic_fetch_add(cv, 2); return 1;
 }
-static inline void cv_broadcast(_Atomic uint32_t *cv) {
+static inline int cv_broadcast_prep(_Atomic uint32_t *cv) {
     uint32_t v = atomic_load(cv);
-    if (!(v & 1)) return;
+    if (!(v & 1)) return 0;
     while (!atomic_compare_exchange_weak(cv, &v, (v + 2) & ~1u)) {}
-    fx_wake(cv, INT_MAX);
+    return 1;
 }
+static inline void cv_signal(_Atomic uint32_t *cv) { if (cv_signal_prep(cv)) fx_wake(cv, 1); }
+static inline void cv_broadcast(_Atomic uint32_t *cv) { if (cv_broadcast_prep(cv)) fx_wake(cv, INT_MAX); }
 
 #define U8(o, off)   (*(volatile uint8_t *)((uint8_t *)(o) + (off)))
 #define S32(o, off)  (*(volatile int32_t *)((uint8_t *)(o) + (off)))
@@ -223,12 +248,13 @@ static void n_UnlockMutex(void *m) {
 // it takes one nesting level off (owner cleared at 0) and puts one back after the wait, as the SDK does
 static void n_InitializeConditionVariable(void *cv) { atomic_store(AW(cv, 4), 0); U8(cv, 0) = 1; }
 static void n_FinalizeConditionVariable(void *cv) { U8(cv, 0) = 0; }
-static void n_SignalConditionVariable(void *cv) { nos_log(OP_CV_SIG, cv, 0, thr_tag(cur_thread()), LR()); cv_signal(AW(cv, 4)); }
-static void n_BroadcastConditionVariable(void *cv) { nos_log(OP_CV_BC, cv, 0, thr_tag(cur_thread()), LR()); cv_broadcast(AW(cv, 4)); }
+static void n_SignalConditionVariable(void *cv) { dm_sc_add(SC_CV_SIGNAL, 1); nos_log(OP_CV_SIG, cv, 0, thr_tag(cur_thread()), LR()); cv_signal(AW(cv, 4)); }
+static void n_BroadcastConditionVariable(void *cv) { dm_sc_add(SC_CV_BCAST, 1); nos_log(OP_CV_BC, cv, 0, thr_tag(cur_thread()), LR()); cv_broadcast(AW(cv, 4)); }
 static int cv_mutex_wait(void *cv, void *m, const nos_dl_t *d, int zero, uint64_t lr) {
     uint8_t *cur = cur_thread(); uint32_t tag = thr_tag(cur);
     if (PTR(m, 0x10) != cur) die("[nativeos] WaitConditionVariable(%p, mutex %p) by a thread that does not own the mutex (owner %p, lr %#llx): the SDK aborts here", cv, m, (void *)PTR(m, 0x10), (unsigned long long)lr);
     int n = S32(m, 8) - 1; S32(m, 8) = n; if (!n) PTR(m, 0x10) = NULL;
+    dm_sc_add(SC_CV_WAIT, 1);
     nos_log(OP_CV_WAIT, cv, n, tag, lr);
     int r;
     if (zero) { cs_leave(AW(m, 0x18)); cs_enter(AW(m, 0x18), tag, NW_CV, OBJ(cv), lr); r = 0; }   // TimedWait(0): the SDK re-takes the lock
@@ -244,10 +270,14 @@ static int n_TimedWaitConditionVariable(void *cv, void *m, int64_t ns) {
 
 // ---------- SemaphoreType (0x28) ----------
 // +0x00 multi-wait list (2 pointers)  +0x10 u8 state  +0x14 s32 count  +0x18 s32 max_count  +0x1c u32 critical section
-// +0x20 u32 condition (count not zero).  sdk 0x340200 Initialize / 0x340250 Finalize / 0x340260 Acquire / 0x3402c0 TryAcquire /
-// 0x340310 TimedAcquire / 0x340450 Release(n) (count += n unchecked, Broadcast, as the SDK)
+// +0x20 u32 condition (count not zero)  +0x24 u32 [6.1] ours: threads waiting for the count (under the critical section; the SDK's
+// struct ends at 0x24, the word is its tail padding, which the SDK's Initialize does not write).  sdk 0x340200 Initialize /
+// 0x340250 Finalize / 0x340260 Acquire / 0x3402c0 TryAcquire / 0x340310 TimedAcquire / 0x340450 Release(n) (count += n unchecked,
+// Broadcast, as the SDK; DM_NATIVE_OS_FAST: wake min(n, waiters) after leaving the critical section). The ops are logged inside
+// the critical section, so the ring's order is the count's order (sem_revert_check read a release logged after a later acquire)
+#define SEM_WAITERS(s) U32(s, 0x24)
 static void n_InitializeSemaphore(void *s, int init, int max) {
-    atomic_store(AW(s, 0x1c), 0); atomic_store(AW(s, 0x20), 0);
+    atomic_store(AW(s, 0x1c), 0); atomic_store(AW(s, 0x20), 0); SEM_WAITERS(s) = 0;
     ((void **)s)[0] = s; ((void **)s)[1] = s;
     S32(s, 0x14) = init; S32(s, 0x18) = max; U8(s, 0x10) = 1;
     nos_log(OP_INIT_SEM, s, init, thr_tag(cur_thread()), LR());
@@ -259,10 +289,12 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0);
 static void sem_revert_check(void *s, uint32_t tag, uint64_t lr) {
     if (!g_log_on) return;
     uint64_t n = atomic_load(&g_ring_n), lo = n > 4096 ? n - 4096 : 0;
+#define RLD(f) __atomic_load_n(&e->f, __ATOMIC_RELAXED)
     for (uint64_t k = n; k > lo; k--) { const nos_ev_t *e = &g_ring[(k - 1) & (NOS_RING - 1)];
-        if (e->obj != (uint64_t)(uintptr_t)s) continue;
-        if (e->op == OP_SLEEP || e->op == OP_WOKE) continue;
-        if (e->op != OP_SEM_REL || e->v <= 0) return;
+        if (RLD(obj) != (uint64_t)(uintptr_t)s || RLD(seq) != (uint32_t)(k - 1)) continue;   // (another object's op, or a slot not written yet)
+        const int op = RLD(op), v = RLD(v);
+        if (op == OP_SLEEP || op == OP_WOKE) continue;
+        if (op != OP_SEM_REL || v <= 0) return;
         static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) >= 32) return;
         uint64_t now = nos_tick(), frq = 1000000000;   // [Р1 2.12] nos_tick is CLOCK_MONOTONIC ns off aarch64 (the x86-64 host test t_nativeos)
 #if defined(__aarch64__)
@@ -270,50 +302,67 @@ static void sem_revert_check(void *s, uint32_t tag, uint64_t lr) {
 #endif
         const uint32_t *w = (const uint32_t *)s;
         LOG("[nativeos] semaphore %p count reverted: released to %d by thread %#x (lr %#llx) %.3f ms ago, now 0 at acquire by %#x (lr %#llx); bytes %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
-            s, e->v, e->tid, (unsigned long long)e->lr, (double)(now - e->tick) * 1000.0 / (double)frq, tag, (unsigned long long)lr, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
-        dm_hostwrite_dump((uint64_t)(uintptr_t)s, 0x28, e->tick);
+            s, v, RLD(tid), (unsigned long long)RLD(lr), (double)(now - RLD(tick)) * 1000.0 / (double)frq, tag, (unsigned long long)lr, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+        dm_hostwrite_dump((uint64_t)(uintptr_t)s, 0x28, RLD(tick));
         return; }
+#undef RLD
+}
+// one wait for the count (holding the critical section; counted as a waiter while away): 1 woken, 0 timed out
+static int sem_wait_once(void *s, uint32_t tag, const nos_dl_t *d, uint64_t lr) {
+    SEM_WAITERS(s) = SEM_WAITERS(s) + 1; dm_sc_add(SC_SEM_SLEEP, 1);
+    const int r = cv_wait(AW(s, 0x20), AW(s, 0x1c), tag, d, NW_SEM, OBJ(s), lr);
+    SEM_WAITERS(s) = SEM_WAITERS(s) - 1;
+    if (r && !S32(s, 0x14)) dm_sc_add(SC_SEM_SPURIOUS, 1);
+    return r;
 }
 static void n_AcquireSemaphore(void *s) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_SEM_ACQ, 1);
     cs_enter(AW(s, 0x1c), tag, NW_SEM, OBJ(s), lr);
-    if (!S32(s, 0x14)) { sem_revert_check(s, tag, lr); nos_log(OP_SLEEP, s, 0, tag, lr); do cv_wait(AW(s, 0x20), AW(s, 0x1c), tag, NULL, NW_SEM, OBJ(s), lr); while (!S32(s, 0x14)); }
+    if (!S32(s, 0x14)) { sem_revert_check(s, tag, lr); nos_log(OP_SLEEP, s, 0, tag, lr); do sem_wait_once(s, tag, NULL, lr); while (!S32(s, 0x14)); }
     int c = S32(s, 0x14) - 1; S32(s, 0x14) = c;
-    cs_leave(AW(s, 0x1c));
     nos_log(OP_SEM_ACQ, s, c, tag, lr);
+    cs_leave(AW(s, 0x1c));
 }
 static int n_TryAcquireSemaphore(void *s) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_SEM_ACQ, 1);
     cs_enter(AW(s, 0x1c), tag, NW_SEM, OBJ(s), lr);
     int c = S32(s, 0x14), r = c != 0;
     if (r) S32(s, 0x14) = --c;
-    cs_leave(AW(s, 0x1c));
     nos_log(OP_SEM_TRY, s, r ? c : -1, tag, lr);
+    cs_leave(AW(s, 0x1c));
     return r;
 }
 static int n_TimedAcquireSemaphore(void *s, int64_t ns) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_SEM_ACQ, 1);
     nos_dl_t d; if (ns > 0) dl_make(&d, ns);
     cs_enter(AW(s, 0x1c), tag, NW_SEM, OBJ(s), lr);
     int r = 0, c = S32(s, 0x14);
     if (!c && ns > 0) {
         nos_log(OP_SLEEP, s, 0, tag, lr);
-        while (!(c = S32(s, 0x14)) && cv_wait(AW(s, 0x20), AW(s, 0x1c), tag, &d, NW_SEM, OBJ(s), lr)) {}
+        while (!(c = S32(s, 0x14)) && sem_wait_once(s, tag, &d, lr)) {}
         c = S32(s, 0x14);
     }
     if (c) { S32(s, 0x14) = --c; r = 1; }
-    cs_leave(AW(s, 0x1c));
     nos_log(OP_SEM_TIMED, s, r ? c : -1, tag, lr);
+    cs_leave(AW(s, 0x1c));
     return r;
 }
 static void n_ReleaseSemaphore(void *s, int n) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_SEM_REL, 1);
     cs_enter(AW(s, 0x1c), tag, NW_SEM, OBJ(s), lr);
     int c = S32(s, 0x14) + n; S32(s, 0x14) = c;
-    cv_broadcast(AW(s, 0x20));
+    int wake = 0; const uint32_t w = SEM_WAITERS(s);
+    if (!w) dm_sc_add(SC_SEM_REL_NOWAIT, 1);
+    if (!g_wake) { cv_broadcast(AW(s, 0x20)); dm_sc_add(SC_SEM_WAKE, w); }   // (every waiter, as the SDK)
+    else if (n > 0 && w && cv_signal_prep(AW(s, 0x20))) wake = (uint32_t)n < w ? n : (int)w;   // (a waiter that registered set bit 0)
     mw_check(s, "SemaphoreType");
-    cs_leave(AW(s, 0x1c));
     nos_log(OP_SEM_REL, s, c, tag, lr);
+    cs_leave(AW(s, 0x1c));
+    if (wake) { dm_sc_add(SC_SEM_WAKE, (uint64_t)wake); fx_wake(AW(s, 0x20), wake); }
 }
 
 // ---------- EventType (0x28) ----------
@@ -326,21 +375,24 @@ static inline uint64_t ev_counter(void *e) { return (uint64_t)U32(e, 0x14) | (ui
 static void n_InitializeEvent(void *e, int signaled, int mode) {
     atomic_store(AW(e, 0x1c), 0); atomic_store(AW(e, 0x20), 0);
     ((void **)e)[0] = e; ((void **)e)[1] = e;
-    U8(e, 0x10) = signaled & 1; U8(e, 0x11) = signaled & 1; U8(e, 0x12) = (uint8_t)mode; U64(e, 0x14) = 0; U8(e, 0x13) = 1;
+    U8(e, 0x10) = signaled & 1; U8(e, 0x11) = signaled & 1; U8(e, 0x12) = (uint8_t)mode; U32(e, 0x14) = 0; U32(e, 0x18) = 0; U8(e, 0x13) = 1;   // ([6.1] the counter at +0x14 is not 8-aligned: two words)
     nos_log(OP_INIT_EV, e, (signaled & 1) | (mode & 0xff) << 1, thr_tag(cur_thread()), LR());
 }
 static void n_FinalizeEvent(void *e) { U8(e, 0x13) = 0; }
 static void n_SignalEvent(void *e) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_EV_SIG, 1);
     cs_enter(AW(e, 0x1c), tag, NW_EVENT, OBJ(e), lr);
-    int was = U8(e, 0x10);
+    int was = U8(e, 0x10), wake = 0;   // [6.1] DM_NATIVE_OS_WAKE: 1 / INT_MAX woken after leaving the critical section
     if (!was) {
         U8(e, 0x10) = 1;
-        if (U8(e, 0x12)) cv_signal(AW(e, 0x20));
-        else { uint64_t c = ev_counter(e) + 1; U32(e, 0x14) = (uint32_t)c; U32(e, 0x18) = (uint32_t)(c >> 32); cv_broadcast(AW(e, 0x20)); }
+        if (U8(e, 0x12)) { if (!g_wake) cv_signal(AW(e, 0x20)); else if (cv_signal_prep(AW(e, 0x20))) wake = 1; }
+        else { uint64_t c = ev_counter(e) + 1; U32(e, 0x14) = (uint32_t)c; U32(e, 0x18) = (uint32_t)(c >> 32);
+               if (!g_wake) cv_broadcast(AW(e, 0x20)); else if (cv_broadcast_prep(AW(e, 0x20))) wake = INT_MAX; }
         mw_check(e, "EventType");
     }
     cs_leave(AW(e, 0x1c));
+    if (wake) fx_wake(AW(e, 0x20), wake);
     nos_log(OP_EV_SIG, e, was, tag, lr);
 }
 static void n_ClearEvent(void *e) {
@@ -352,6 +404,7 @@ static void n_ClearEvent(void *e) {
 }
 static int ev_wait(void *e, int64_t ns, int timed, uint64_t lr) {   // timed: ns <= 0 = no wait
     uint32_t tag = thr_tag(cur_thread());
+    dm_sc_add(SC_EV_WAIT, 1);
     nos_dl_t d; if (timed && ns > 0) dl_make(&d, ns);
     cs_enter(AW(e, 0x1c), tag, NW_EVENT, OBJ(e), lr);
     int r = 1;
@@ -360,8 +413,11 @@ static int ev_wait(void *e, int64_t ns, int timed, uint64_t lr) {   // timed: ns
         if (timed && ns <= 0) r = 0;
         else {
             nos_log(OP_SLEEP, e, 0, tag, lr);
-            while (!U8(e, 0x10) && ev_counter(e) == c0)
+            while (!U8(e, 0x10) && ev_counter(e) == c0) {
+                dm_sc_add(SC_EV_SLEEP, 1);
                 if (!cv_wait(AW(e, 0x20), AW(e, 0x1c), tag, timed ? &d : NULL, NW_EVENT, OBJ(e), lr)) { r = 0; break; }
+                if (!U8(e, 0x10) && ev_counter(e) == c0) dm_sc_add(SC_EV_SPURIOUS, 1);
+            }
         }
     }
     if (r && U8(e, 0x12) == 1) U8(e, 0x10) = 0;
@@ -373,6 +429,7 @@ static void n_WaitEvent(void *e) { ev_wait(e, 0, 0, LR()); }
 static int n_TimedWaitEvent(void *e, int64_t ns) { return ev_wait(e, ns, 1, LR()); }
 static int n_TryWaitEvent(void *e) {
     uint32_t tag = thr_tag(cur_thread()); uint64_t lr = LR();
+    dm_sc_add(SC_EV_WAIT, 1);
     cs_enter(AW(e, 0x1c), tag, NW_EVENT, OBJ(e), lr);
     int was = U8(e, 0x10);
     if (U8(e, 0x12) == 1) U8(e, 0x10) = 0;
@@ -389,27 +446,31 @@ static int n_TryWaitEvent(void *e) {
 // state under a briefly held critical section, with the same rules: writers first (a reader waits while write locked or a writer
 // waits), the owner may nest write locks and take read locks, the lock is released when both its counts reach 0, a released write
 // lock wakes one writer, else every reader
+// [6.1] the owner is read outside the critical section (the owner's own nesting check, as the SDK): relaxed atomics on both sides
+#define RW_OWNER(l)          __atomic_load_n((uint8_t **)((uint8_t *)(l) + 0x18), __ATOMIC_RELAXED)
+#define RW_OWNER_SET(l, v)   __atomic_store_n((uint8_t **)((uint8_t *)(l) + 0x18), (uint8_t *)(v), __ATOMIC_RELAXED)
 #define RW_RC(c) ((c) & 0x7fffu)
 #define RW_WL    0x8000u
 #define RW_RWT(c) (((c) >> 16) & 0xffu)
 #define RW_WWT(c) ((c) >> 24)
 static void n_InitializeReaderWriterLock(void *l) {
     atomic_store(AW(l, 0), 0); atomic_store(AW(l, 0x24), 0); atomic_store(AW(l, 0x28), 0);
-    U32(l, 4) = 0; U32(l, 8) = 0; PTR(l, 0x18) = NULL; U8(l, 0x10) = 1;
+    U32(l, 4) = 0; U32(l, 8) = 0; RW_OWNER_SET(l, NULL); U8(l, 0x10) = 1;
 }
 static void n_FinalizeReaderWriterLock(void *l) { U8(l, 0x10) = 0; }
 static void rw_release_write_locked(void *l) {   // holding the critical section
     uint32_t c = U32(l, 4);
     if (RW_RC(c) || U32(l, 8)) return;
-    PTR(l, 0x18) = NULL; U32(l, 4) = c & ~RW_WL;
+    RW_OWNER_SET(l, NULL); U32(l, 4) = c & ~RW_WL;
     if (RW_WWT(c)) cv_signal(AW(l, 0x28)); else if (RW_RWT(c)) cv_broadcast(AW(l, 0x24));
 }
 static void n_AcquireReadLock(void *l) {
     uint8_t *cur = cur_thread(); uint32_t tag = thr_tag(cur); uint64_t lr = LR();
+    dm_sc_add(SC_RW, 1);
     cs_enter(AW(l, 0), tag, NW_RW_READ, OBJ(l), lr);
-    if (!(cur && PTR(l, 0x18) == cur))
+    if (!(cur && RW_OWNER(l) == cur))
         while ((U32(l, 4) & RW_WL) || RW_WWT(U32(l, 4))) {
-            U32(l, 4) += 1u << 16; cv_wait(AW(l, 0x24), AW(l, 0), tag, NULL, NW_RW_READ, OBJ(l), lr); U32(l, 4) -= 1u << 16;
+            U32(l, 4) += 1u << 16; dm_sc_add(SC_RW_SLEEP, 1); cv_wait(AW(l, 0x24), AW(l, 0), tag, NULL, NW_RW_READ, OBJ(l), lr); U32(l, 4) -= 1u << 16;
         }
     U32(l, 4) += 1;
     cs_leave(AW(l, 0));
@@ -418,23 +479,24 @@ static void n_ReleaseReadLock(void *l) {
     uint8_t *cur = cur_thread();
     cs_enter(AW(l, 0), thr_tag(cur), NW_RW_READ, OBJ(l), LR());
     uint32_t c = U32(l, 4) - 1; U32(l, 4) = c;
-    if (cur && PTR(l, 0x18) == cur) rw_release_write_locked(l);
+    if (cur && RW_OWNER(l) == cur) rw_release_write_locked(l);
     else if (!RW_RC(c) && RW_WWT(c)) cv_signal(AW(l, 0x28));
     cs_leave(AW(l, 0));
 }
 static void n_AcquireWriteLock(void *l) {
     uint8_t *cur = cur_thread(); uint32_t tag = thr_tag(cur); uint64_t lr = LR();
-    if (cur && PTR(l, 0x18) == cur) { U32(l, 8) += 1; return; }
+    dm_sc_add(SC_RW, 1);
+    if (cur && RW_OWNER(l) == cur) { U32(l, 8) += 1; return; }
     cs_enter(AW(l, 0), tag, NW_RW_WRITE, OBJ(l), lr);
     while (RW_RC(U32(l, 4)) || (U32(l, 4) & RW_WL)) {
-        U32(l, 4) += 1u << 24; cv_wait(AW(l, 0x28), AW(l, 0), tag, NULL, NW_RW_WRITE, OBJ(l), lr); U32(l, 4) -= 1u << 24;
+        U32(l, 4) += 1u << 24; dm_sc_add(SC_RW_SLEEP, 1); cv_wait(AW(l, 0x28), AW(l, 0), tag, NULL, NW_RW_WRITE, OBJ(l), lr); U32(l, 4) -= 1u << 24;
     }
-    U32(l, 4) |= RW_WL; PTR(l, 0x18) = cur; U32(l, 8) = 1;
+    U32(l, 4) |= RW_WL; RW_OWNER_SET(l, cur); U32(l, 8) = 1;
     cs_leave(AW(l, 0));
 }
 static void n_ReleaseWriteLock(void *l) {
     uint8_t *cur = cur_thread(); uint64_t lr = LR();
-    if (PTR(l, 0x18) != cur) die("[nativeos] ReleaseWriteLock(%p) by a thread that does not own it (owner %p, lr %#llx): the SDK aborts here", l, (void *)PTR(l, 0x18), (unsigned long long)lr);
+    if (RW_OWNER(l) != cur) die("[nativeos] ReleaseWriteLock(%p) by a thread that does not own it (owner %p, lr %#llx): the SDK aborts here", l, (void *)RW_OWNER(l), (unsigned long long)lr);
     cs_enter(AW(l, 0), thr_tag(cur), NW_RW_WRITE, OBJ(l), lr);
     U32(l, 8) -= 1; rw_release_write_locked(l);
     cs_leave(AW(l, 0));
@@ -480,7 +542,8 @@ static int g_init = -1;
 static void nos_init(void) {
     const char *e = getenv("DM_NATIVE_OS");
     g_fam = 0;
-    if (e && *e && strcmp(e, "0")) {
+    if (!e || !*e) g_fam = FAM_MUTEX | FAM_SEM | FAM_EVENT | FAM_RW;   // [6.1 3.12] default on
+    else if (strcmp(e, "0")) {
         if (!strcmp(e, "1") || !strcmp(e, "all")) g_fam = FAM_MUTEX | FAM_SEM | FAM_EVENT | FAM_RW;
         else {
             if (strstr(e, "mutex")) g_fam |= FAM_MUTEX;
@@ -492,6 +555,8 @@ static void nos_init(void) {
     }
     if ((e = getenv("DM_NATIVE_OS_SPIN")) && *e) g_spin = atoi(e) < 0 ? 0 : atoi(e);
     if ((e = getenv("DM_NATIVE_OS_LOG")) && *e == '0') g_log_on = 0;
+    g_fast = !((e = getenv("DM_NATIVE_OS_FAST")) && *e == '0');   // [6.1 3.12]
+    g_wake = (e = getenv("DM_NATIVE_OS_WAKE")) && *e == '1';
     g_init = 1;
 }
 // loader.c relocate(): main's imports only. NULL = not replaced
@@ -505,15 +570,17 @@ void *dm_nativeos_lookup(const char *name) {
 int dm_nativeos_sem_release(void *s, int n) { if (!(g_fam & FAM_SEM)) return 0; n_ReleaseSemaphore(s, n); return 1; }
 void dm_nativeos_report(void) {   // after relocation: one line with what was bound
     if (g_init < 0) nos_init();
-    if (!g_fam) return;
+    if (!g_fam) { LOG("[nativeos] DM_NATIVE_OS=0: main's nn::os objects on the SDK and the emulated kernel (G)"); return; }
     char ln[1600]; int p = 0, n = 0;
     for (int i = 0; i < NOS_N && p < (int)sizeof ln - 80; i++) if (g_hit[i]) {
         const char *s = g_tab[i].name + 9; while (*s >= '0' && *s <= '9') s++;   // _ZN2nn2os<len><Name>...
         int len = atoi(g_tab[i].name + 9); p += snprintf(ln + p, sizeof ln - p, "%s%.*s", n++ ? " " : "", len, s);
     }
-    LOG("[nativeos] DM_NATIVE_OS: %d main imports on host futexes (families %s%s%s%s, spin %d, op ring %s): %s", n,
-        g_fam & FAM_MUTEX ? "mutex+cv " : "", g_fam & FAM_SEM ? "sem " : "", g_fam & FAM_EVENT ? "event " : "", g_fam & FAM_RW ? "rw " : "",
-        g_spin, g_log_on ? "on" : "off", n ? ln : "(none)");
+    const char *e = getenv("DM_NATIVE_OS");
+    LOG("[nativeos] DM_NATIVE_OS=%s: %d main imports on host futexes (families %s%s%s%s, spin %d, op ring %s; DM_NATIVE_OS_FAST=%d: %s; DM_NATIVE_OS_WAKE=%d: %s): %s",
+        e && *e ? e : "1 (default)", n, g_fam & FAM_MUTEX ? "mutex+cv " : "", g_fam & FAM_SEM ? "sem " : "", g_fam & FAM_EVENT ? "event " : "", g_fam & FAM_RW ? "rw " : "",
+        g_spin, g_log_on ? "on" : "off", g_fast, g_fast ? "sleeps without G" : "G around every sleep", g_wake,
+        g_wake ? "a semaphore release wakes min(n, waiters), releases and event signals wake after the critical section" : "the SDK's wakes (Broadcast inside the critical section)", n ? ln : "(none)");
 }
 // The hang dump (hle_thread.c svc_thread_dump): the objects native waiters sleep on (their raw state and the op ring entries for
 // them), then the last ring entries
