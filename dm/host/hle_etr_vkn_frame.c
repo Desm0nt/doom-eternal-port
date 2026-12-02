@@ -552,10 +552,10 @@ void etr_vkn_frame_census(void) {
     const uint64_t other = atomic_load(&c_begin_other), so = atomic_load(&c_submit_other);
     if (!df && s.begins == p.begins) return;
     const double n = df ? (double)df : 1.0;
-    const int red = s.gate_forced != p.gate_forced || s.submit_fail != p.submit_fail || s.begin_fail != p.begin_fail || s.fence_timeouts != p.fence_timeouts || s.present_fail != p.present_fail;
+    const int red = s.gate_forced != p.gate_forced || s.submit_fail != p.submit_fail || s.begin_fail != p.begin_fail || s.fence_timeouts != p.fence_timeouts || s.present_fail != p.present_fail || s.fence_lost != p.fence_lost;
     LOG("%s[vkn] frame/10s: %llu frames; per frame: buffers %.1f, flushes %.2f, vkQueueSubmit %.2f (%.1f buffers each), early flushes %.2f, ring waits %.2f (%.2f ms), "
         "waits %.1f (%.2f ms, timeouts %llu), gates %.2f (opened by the signal %llu, forced %llu), prologues %.2f (%.1f commands); presents %llu (failed %llu); "
-        "fails: begin %llu end %llu submit %llu fence %llu; list max %llu; buffers of no context: begun %llu, submitted to the old path %llu; waits on HLE syncs %llu, never fenced %llu",
+        "fails: begin %llu end %llu submit %llu fence %llu (device lost %llu; [5.5f] fence = not finished after 5 s, still held), presenter gate ticks %llu; list max %llu; buffers of no context: begun %llu, submitted to the old path %llu; waits on HLE syncs %llu, never fenced %llu",
         red ? RED : "", (unsigned long long)df, (s.queued - p.queued) / n, (s.flushes - p.flushes) / n, (s.submits - p.submits) / n,
         s.submits > p.submits ? (double)(s.submit_bufs - p.submit_bufs) / (double)(s.submits - p.submits) : 0.0, (s.early_flushes - p.early_flushes) / n,
         (s.ring_waits - p.ring_waits) / n, (s.ring_wait_ns - p.ring_wait_ns) / n / 1e6, (s.waits - p.waits) / n, (s.wait_ns - p.wait_ns) / n / 1e6,
@@ -563,6 +563,7 @@ void etr_vkn_frame_census(void) {
         (unsigned long long)(s.gate_forced - p.gate_forced), (s.prologues - p.prologues) / n, s.prologues > p.prologues ? (double)(s.prologue_cmds - p.prologue_cmds) / (double)(s.prologues - p.prologues) : 0.0,
         (unsigned long long)(s.presents - p.presents), (unsigned long long)(s.present_fail - p.present_fail), (unsigned long long)(s.begin_fail - p.begin_fail),
         (unsigned long long)(s.end_fail - p.end_fail), (unsigned long long)(s.submit_fail - p.submit_fail), (unsigned long long)(s.fence_timeouts - p.fence_timeouts),
+        (unsigned long long)(s.fence_lost - p.fence_lost), (unsigned long long)(s.gate_ticks - p.gate_ticks),
         (unsigned long long)s.max_list, (unsigned long long)(other - pother), (unsigned long long)(so - psub_other), (unsigned long long)atomic_load(&c_wait_hle),
         (unsigned long long)atomic_load(&c_wait_never));
     // [2.13] why each vkQueueSubmit happened (per frame), who forced gates, the fence marks

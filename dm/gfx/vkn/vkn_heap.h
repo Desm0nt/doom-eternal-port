@@ -68,6 +68,7 @@ struct vkn_img {
     uint8_t lclr_w;                                // [ghost6b 29.11] the OWNER's (atomic): 1 + its entry in the loadclear readers watch (0 = none)
     // private
     struct vkn_view_ent *views; uint32_t nviews; uint64_t release_ns; vkn_img *next;
+    uint64_t release_serial;   // [5.5f.8 2.12] vkn_mtf_queued() at vkn_img_release: destroyed once the grace passed AND that serial finished
     struct vkn_grp *grp; uint64_t grp_off; vkn_img *grp_next;   // [3.1 29.11] the shared memory it is bound in (vkn_img_bind_grp; NULL = its own)
 };
 enum { VKN_LAZY_NONE, VKN_LAZY_CAP, VKN_LAZY_NOMEM, VKN_LAZY_OFF };
@@ -172,6 +173,7 @@ typedef struct vkn_heap_stats {
     uint64_t heaps, heap_writes, heap_out;
     uint64_t modules_live, modules_made, modules_refused, module_bytes;
     uint64_t grp_live, grp_bytes, grp_made, grp_refused, grp_imgs, grp_img_need, grp_bind_refused, grp_nozero;   // [3.1] groups, their bytes; images bound in them, what they would cost alone
+    uint64_t imgs_held_gpu;   // [5.5f.8 2.12] collects that kept a released image past its grace: a submit queued before its release still ran
 } vkn_heap_stats;
 void vkn_heap_stats_get(vkn_heap_stats *s);
 

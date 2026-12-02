@@ -10,6 +10,9 @@ extern "C" void dm_aperf_present(ANativeWindow*,float);
 #include "../gfx/vulkan/nvn_vk.h"
 #include "../gfx/xtrace.h"
 #include "../gfx/vkn/vkn_present_plan.h"   // [ETERNAL route B 1.5 27.11] DM_VK_NATIVE_PRESENT_DIRECT: bars once, copy at 1:1
+#include "../gfx/vkn/vkn_qwait.h"   // [ETERNAL route B 5.5f.2 2.12] the GPU waits of present() without the queue lock
+// [ETERNAL route B 5.5f.2] dm/gfx/vkn/vkn_mtf.c (weak: none without route B's core): GPU-waited gates opened / forced between those waits' slices
+extern "C" void vkn_mtf_gate_tick(void) __attribute__((weak));
 #include "gpu_floor.h"   // [gpu-floor] PNH-C01: GPU clock floor while frames run late (port-common gpu-floor)
 #include "../gfx/vulkan/engine/xbg_device_fault.h"   // [device-fault] FN-64 (port-common device-fault)
 #include <android/log.h>
@@ -47,6 +50,26 @@ std::mutex window_mutex;std::condition_variable window_cv;
 std::mutex render_mutex;
 ANativeWindow *desired=nullptr,*active=nullptr;uint64_t generation=0,active_generation=0;
 VkInstance instance;VkPhysicalDevice physical;VkDevice device;VkQueue queue;uint32_t family;
+// [ETERNAL route B 5.5f.2 2.12] render_mutex is the queue lock (dm_present_queue_lock: route B's submits in dm/gfx/vkn/vkn_mtf.c take it while
+// they hold the frame list's mutex, the Qualcomm queue hint). present() held it from its start to its end, also across vkQueueWaitIdle, its
+// present fence (overlap: up to 10 s), the acquire and the wait for a window in the background: with END_FRAME's tail waiting on the GPU for
+// a host event that is set under vkn_mtf's mutex, that closed presenter -> GPU -> gate -> mutex -> submitter -> queue lock (review 03, R13:
+// for ever after a minimise / Surface change during loading). Now present_mutex keeps present() single (the swapchain, its semaphores and
+// fences, the window state) and render_mutex is released for every wait (vkn_qwait.h: the GPU waits in slices, vkn_mtf_gate_tick between).
+std::mutex present_mutex;
+thread_local std::unique_lock<std::mutex> *present_qlock=nullptr;   // present()'s hold of render_mutex on this thread (nullptr elsewhere: init)
+VkFence drain_fence=VK_NULL_HANDLE;   // vkn_qw_idle's
+void ql_lock(void *p){static_cast<std::unique_lock<std::mutex>*>(p)->lock();}
+void ql_unlock(void *p){static_cast<std::unique_lock<std::mutex>*>(p)->unlock();}
+template<class F> auto qunlocked(F f)->decltype(f()){   // f() without the queue lock inside present(); elsewhere (init) as it is
+    std::unique_lock<std::mutex> *l=present_qlock;if(!l||!l->owns_lock())return f();
+    struct relock{std::unique_lock<std::mutex> *l;~relock(){l->lock();}} back{l};l->unlock();return f();}
+VkResult queue_idle(){   // vkQueueWaitIdle; inside present() the wait goes without the queue lock (an empty submit with a fence)
+    if(!present_qlock||!present_qlock->owns_lock())return vkQueueWaitIdle(queue);
+    const vkn_qw_lock lk{ql_lock,ql_unlock,present_qlock};return vkn_qw_idle(device,queue,&drain_fence,&lk,vkn_mtf_gate_tick);}
+VkResult fence_wait(VkFence f,uint64_t timeout){   // present()'s own fence, the same way
+    if(!present_qlock||!present_qlock->owns_lock())return vkWaitForFences(device,1,&f,VK_TRUE,timeout);
+    const vkn_qw_lock lk{ql_lock,ql_unlock,present_qlock};return vkn_qw_fence(device,f,timeout,&lk,vkn_mtf_gate_tick);}
 // [ETERNAL nx2a] DM_FRAME_PACING (default 0; nx2android gfx_vk_present.c pace_desired, MIT): with VK_GOOGLE_display_timing every present carries a desired
 // present time. Without one a frame goes out at the first vsync after it is latched, so frames finished a little early or late alternate one- and two-vsync
 // holds (judder at a steady game rate). The time is the previous one plus the pacing period (dm_present_period: the tier hle_nvn.c picked), on the display's
@@ -348,6 +371,7 @@ void destroy_present_semaphores(){for(auto s:finished)if(s)vkDestroySemaphore(de
 void destroy_swap(){vkn_pp_reset(&pp,0);destroy_present_semaphores();if(swapchain)vkDestroySwapchainKHR(device,swapchain,nullptr);swapchain=VK_NULL_HANDLE;images.clear();if(surface)vkDestroySurfaceKHR(instance,surface,nullptr);surface=VK_NULL_HANDLE;if(active)ANativeWindow_release(active);active=nullptr;}
 void cleanup_initialization(){
     if(queue)vkQueueWaitIdle(queue);
+    if(device&&drain_fence)vkDestroyFence(device,drain_fence,nullptr);drain_fence=VK_NULL_HANDLE;   // [5.5f.2]
     if(device){if(fence)vkDestroyFence(device,fence,nullptr);if(acquired)vkDestroySemaphore(device,acquired,nullptr);if(command_pool)vkDestroyCommandPool(device,command_pool,nullptr);}
     fence=VK_NULL_HANDLE;acquired=VK_NULL_HANDLE;command_pool=VK_NULL_HANDLE;command=VK_NULL_HANDLE;
     if(device){if(overlap_fence)vkDestroyFence(device,overlap_fence,nullptr);if(overlap_acquired)vkDestroySemaphore(device,overlap_acquired,nullptr);if(overlap_pool)vkDestroyCommandPool(device,overlap_pool,nullptr);}
@@ -456,7 +480,8 @@ void membench(){
     vkDestroyCommandPool(device,pool,nullptr);
 }
 int has_window(void*){std::lock_guard<std::mutex> l(window_mutex);return desired!=nullptr;}
-void wait_window(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[]{return desired!=nullptr;});}
+void wait_window(){{std::lock_guard<std::mutex> l(window_mutex);if(desired)return;}   // [5.5f.2] in the background without the queue lock
+    qunlocked([]{std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[]{return desired!=nullptr;});});}
 bool window_changed(){std::lock_guard<std::mutex> lock(window_mutex);return !desired||generation!=active_generation;}
 // [ETERNAL] Surface lifecycle by generation. surfaceDestroyed only bumps the generation (the UI never waits on the driver), and
 // the translation thread used to notice it at its next present: it still read the old window's size (the "query: BufferQueue
@@ -469,13 +494,13 @@ unsigned lifecycle_skips=0;
 VkResult retire_destroyed(){
     if(!surface && !swapchain && !active)return VK_SUCCESS;
     {std::lock_guard<std::mutex> lock(window_mutex);if(desired)return VK_SUCCESS;}
-    VkResult r=vkQueueWaitIdle(queue);if(r)return r;
+    VkResult r=queue_idle();if(r)return r;   // [5.5f.2]
     const uint64_t g=active_generation;destroy_swap();swap_dirty=true;
     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Surface generation %llu retired after surfaceDestroyed (queue drained; swapchain, surface and window released); presents wait for a new surface (skipped presents so far %u)",(unsigned long long)g,lifecycle_skips);
     return VK_SUCCESS;
 }
-void wait_window_change(uint64_t bad){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[bad]{return generation!=bad;});}
-void wait_resize(){std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait_for(lock,std::chrono::milliseconds(16),[]{return generation!=active_generation;});}
+void wait_window_change(uint64_t bad){qunlocked([bad]{std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait(lock,[bad]{return generation!=bad;});});}   // [5.5f.2] (both)
+void wait_resize(){qunlocked([]{std::unique_lock<std::mutex> lock(window_mutex);window_cv.wait_for(lock,std::chrono::milliseconds(16),[]{return generation!=active_generation;});});}
 // [DOOM] Optional sharpening of the game's frame at present: RCAS, the sharpening pass of AMD FSR 1 (shaders/rcas.comp, offline
 // compiled). DM_GFX_SHARPEN=<stops> turns it on (0 = strongest, 0.2 typical, 1 mild); used with DM_DOOM_RES (the game renders
 // 3D at a fraction and upscales it itself). Only for 8-bit UNORM RGBA/BGRA frames; anything else is presented unsharpened.
@@ -563,9 +588,12 @@ static thread_local VkImageLayout present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_
 int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t){
     // [gpu-floor] PNH-C01: the floor while frames run late (DM_GPU_FLOOR=auto|1|0), once a present, both paths (DM_VK_NATIVE=0: the translator's
     // present; =1: route B's dm_vk_present_image). [ETERNAL] before render_mutex, not at vkQueuePresentKHR as in the other ports: the queue hint
-    // (Qualcomm's driver) takes the queue lock itself through dm_present_queue_lock = render_mutex, which this function holds from here on.
+    // (Qualcomm's driver) takes the queue lock itself through dm_present_queue_lock = render_mutex, which this function holds from here on
+    // (5.5f.2: but for its waits - queue_idle, fence_wait, the acquire, the window).
     if(device)dm_gpu_floor_present(physical,device,queue);
-    std::lock_guard<std::mutex> render_lock(render_mutex);
+    std::lock_guard<std::mutex> present_lock(present_mutex);
+    std::unique_lock<std::mutex> render_lock(render_mutex);
+    struct qscope{explicit qscope(std::unique_lock<std::mutex> *l){present_qlock=l;}~qscope(){present_qlock=nullptr;}} qs(&render_lock);
     pin_update();
     VkFormatProperties sp;vkGetPhysicalDeviceFormatProperties(physical,source_format,&sp);if(!(sp.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
     int x=0,y=0,w=int(width),h=int(height);if(crop&&crop[2]>0&&crop[3]>0){x=std::clamp(crop[0],0,w);y=std::clamp(crop[1],0,h);w=std::min(crop[2],int(width)-x);h=std::min(crop[3],int(height)-y);}if(w<=0||h<=0)return VK_ERROR_INITIALIZATION_FAILED;
@@ -586,14 +614,14 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if((r=retire_destroyed()))return r;   // [ETERNAL] the window is gone: release the old swapchain now, not when a new one comes
     wait_window();
     if(!surface||window_changed()){
-        if((r=vkQueueWaitIdle(queue)))return r;
+        if((r=queue_idle()))return r;
         r=VkResult(create_surface());
         if(r==VK_NOT_READY)continue;
         if(r==VK_ERROR_SURFACE_LOST_KHR){uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
         if(r)return r;swap_dirty=true;
     }
     if(swap_dirty){
-        if((r=vkQueueWaitIdle(queue)))return r;
+        if((r=queue_idle()))return r;
         r=VkResult(create_swap());
         if(r==VK_NOT_READY||r==VK_ERROR_OUT_OF_DATE_KHR){wait_resize();continue;}
         if(r==VK_ERROR_SURFACE_LOST_KHR){uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
@@ -603,14 +631,14 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // 有限获取超时让渲染线程重新检查Surface代数，UI从不等待驱动。
     // A bounded acquire lets rendering observe lifecycle changes; UI never waits on the driver.
     unsigned f=overlap?flight:0;VkCommandPool pool=f?overlap_pool:command_pool;VkCommandBuffer cmd=f?overlap_command:command;VkSemaphore acq=f?overlap_acquired:acquired;VkFence done=f?overlap_fence:fence;
-    if(in_flight[f]){XTRACE_BEGIN("dm-present-fence");r=vkWaitForFences(device,1,&done,VK_TRUE,10000000000ull);XTRACE_END();if(r)return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[f]=false;
+    if(in_flight[f]){XTRACE_BEGIN("dm-present-fence");r=fence_wait(done,10000000000ull);XTRACE_END();if(r)return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[f]=false;
         if(present_stamped[f]){uint64_t t[2]{};if(vkGetQueryPoolResults(device,present_queries,f*2,2,sizeof t,t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){present_gpu_ns+=double(t[1]-t[0])*present_tick_ns;
             if(++present_timed==300){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN PERF present_gpu_us=%.0f extent=%ux%u (marker gfx-present-timing)",present_gpu_ns/present_timed/1e3,extent.width,extent.height);present_gpu_ns=0;present_timed=0;}}present_stamped[f]=false;}}
     if(window_changed()){++lifecycle_skips;continue;}   // [ETERNAL] destroyed / replaced since the checks above: no acquire on the old swapchain
-    uint32_t index=0;XTRACE_BEGIN("dm-acquire");r=vkAcquireNextImageKHR(device,swapchain,50000000ull,acq,VK_NULL_HANDLE,&index);XTRACE_END();
+    uint32_t index=0;XTRACE_BEGIN("dm-acquire");r=qunlocked([&]{return vkAcquireNextImageKHR(device,swapchain,50000000ull,acq,VK_NULL_HANDLE,&index);});XTRACE_END();   // [5.5f.2] (no queue call)
     if(r==VK_TIMEOUT||r==VK_NOT_READY)continue;
     if(r==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
-    if(r==VK_ERROR_SURFACE_LOST_KHR){if((r=vkQueueWaitIdle(queue)))return r;uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
+    if(r==VK_ERROR_SURFACE_LOST_KHR){if((r=queue_idle()))return r;uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
     bool rebuild=r==VK_SUBOPTIMAL_KHR;if(r!=VK_SUCCESS&&!rebuild)return r;
     r=vkResetCommandPool(device,pool,0);if(r)return r;VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;if((r=vkBeginCommandBuffer(cmd,&bi)))return r;
     bool stamp=present_timing && overlap;if(stamp && !present_queries){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=4;if(vkCreateQueryPool(device,&q,nullptr,&present_queries))stamp=false;
@@ -666,7 +694,7 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // [ETERNAL] the window went away while this frame was recorded: do not queue it to the abandoned surface. Draining the queue
     // completes the blit and its semaphore signal, so the swapchain (with this image still acquired) and its semaphores can be
     // destroyed at the top of the loop, which then waits for a new surface and presents this same source frame there.
-    if(window_changed()){++lifecycle_skips;if((r=vkQueueWaitIdle(queue)))return r;continue;}VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
+    if(window_changed()){++lifecycle_skips;if((r=queue_idle()))return r;continue;}VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
 #ifdef __OHOS__
     // 期望上屏时刻（鸿蒙 SET_DESIRED_PRESENT_TIMESTAMP）：上屏节奏 = 上次期望时刻 + 一个出图档周期；早到的帧由合成器按时放出，翻译线程不等；
     // 落后时从当前时刻重新起拍。翻译完成时刻的抖动（±5 ms）不再让一帧在屏上停 3 或 5 个刷新。DM_PRESENT_TS=0 关。
@@ -686,8 +714,8 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(pace::on?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
     // 呈现失败时先排空，拆除路径要求队列空闲。
     // Drain a failed present before teardown, which requires an idle queue.
-    if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=vkQueueWaitIdle(queue)))return r;}
-    else{if((r=vkWaitForFences(device,1,&done,VK_TRUE,10000000000ull)))return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[0]=false;if((r=vkQueueWaitIdle(queue)))return r;}
+    if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=queue_idle()))return r;}
+    else{if((r=fence_wait(done,10000000000ull)))return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[0]=false;if((r=queue_idle()))return r;}
     if(pr==VK_ERROR_SURFACE_LOST_KHR){uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
     if(pr==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
     if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR)return pr;

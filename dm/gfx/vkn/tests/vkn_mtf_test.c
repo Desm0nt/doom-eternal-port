@@ -21,6 +21,18 @@
 //             clears folded into loadOp CLEAR, a clear inside an open pass = vkCmdClearAttachments, a clear no pass takes = an image
 //             clear, a partial (scissored) one = a clear-only pass, reopen of the same set counted, the pass log, framebuffers freed
 //             with their ring slot; passes on 13 contexts from 5 threads at once (TSan).
+//   [5.5f.1 2.12] the completion model (review 01, 02; an outside review's mock, which fails on the old code):
+//   failkeep  submit N-1 in flight, submit N fails (out of memory): neither counts as done, the next begin of N-1's buffer waits for its fence
+//             (no reset of a buffer in flight);
+//   stuck     a fence that never signals: a wait without a limit keeps waiting past the cap (reported once: fence_timeouts 1), a wait with a
+//             limit returns 0, nothing counts as done; once the fence signals the waiter returns 1 and the begin resets nothing in flight;
+//   ringwait  every fence slot in flight (4 in this test) and a thread waiting inside the driver on the oldest: the next submit waits for the
+//             oldest one nobody waits on and goes through (it used to be dropped: "no free fence ... buffers lost");
+//   lost      VK_ERROR_DEVICE_LOST from a fence wait: a latch, every submit in flight and later counts as finished.
+//   [5.5f.2 2.12] cycle: a presenter that holds the queue lock (render_mutex) and drains the queue (vkn_qwait.h) while END_FRAME's tail waits
+//             on the GPU for the host event, a submitter that holds the frame list's mutex and needs the queue lock, the signal (vkn_mtf_poke)
+//             that needs that mutex: all finish (a watchdog fails the test after 5 s; -DMTF_TEST_OLD_PRESENT_WAIT = the old presenter, which
+//             waited holding the lock: hangs); without a signal the presenter's tick forces the gate after gate_ms.
 // Ends with "vkn_mtf_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -39,6 +51,7 @@
 #include "../vkn_mtf.h"
 #include "../vkn_rpass.h"
 #include "../vkn_heap.h"
+#include "../vkn_qwait.h"   // [5.5f.2]
 
 static int g_checks, g_fails;
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); if (!(c)) { __atomic_add_fetch(&g_fails, 1, __ATOMIC_RELAXED); printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -664,6 +677,164 @@ static void test_depth_general(void) {
     }
     vkn_rp_depth_general_set(1);
 }
+// ---- [5.5f.1 2.12] the completion model ----
+static int pending_cb(void) {   // command buffers of the mock still in flight
+    int n = 0; pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < mk_nobj; i++) if (mk_obj_tab[i]->kind == MK_CB && mk_obj_tab[i]->pend_seq) n++;
+    pthread_mutex_unlock(&mk_mu); return n;
+}
+static void rb(int c, uint32_t slot) {   // the engine's ring wait, begin
+    if (g_slot_serial[c][slot]) CHECK(vkn_mtf_wait(g_slot_serial[c][slot], UINT64_MAX));
+    vkn_rp_rec_begin(g_rec[c], vkn_mtf_begin((uint32_t)c, slot), slot);
+}
+static uint64_t rq(int c, uint32_t slot) { vkn_rp_rec_close(g_rec[c]); CHECK_EQ(vkn_mtf_end((uint32_t)c), 0); return g_slot_serial[c][slot] = vkn_mtf_queue((uint32_t)c); }
+typedef struct { uint64_t s; _Atomic int ok, out; } wait_arg;
+static void *wait_thread(void *p) { wait_arg *w = p; atomic_store(&w->ok, vkn_mtf_wait(w->s, UINT64_MAX)); atomic_store(&w->out, 1); return NULL; }
+static void ms_sleep(long ms) { struct timespec d = {ms / 1000, (ms % 1000) * 1000000L}; nanosleep(&d, NULL); }
+static void mk_set(int *v, int x) { pthread_mutex_lock(&mk_mu); *v = x; pthread_mutex_unlock(&mk_mu); }
+static int mk_get(const int *v) { pthread_mutex_lock(&mk_mu); const int x = *v; pthread_mutex_unlock(&mk_mu); return x; }
+static void test_fail_keeps(void) {   // review 02
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int e0 = mk_errors; const uint32_t slot = 0;
+    rb(0, slot); rb(1, slot);
+    const uint64_t a = rq(0, slot); vkn_mtf_flush();   // N-1: in flight (the mock holds its fence until somebody waits)
+    const uint64_t b = rq(1, slot);
+    pthread_mutex_lock(&mk_mu); mk_fail_submit = 1; mk_fail_submit_r = VK_ERROR_OUT_OF_HOST_MEMORY; pthread_mutex_unlock(&mk_mu);
+    vkn_mtf_flush();   // N: vkQueueSubmit fails
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.submit_fail - s0.submit_fail, 1);
+    CHECK(!vkn_mtf_done(a)); CHECK(!vkn_mtf_done(b));   // N-1 still runs: neither counts as done (done used to jump to N)
+    CHECK(pending_cb() >= 1);
+    vkn_rp_rec_begin(g_rec[0], vkn_mtf_begin(0, slot), slot);   // N-1's buffer again, no ring wait by the engine: the core waits for its fence
+    CHECK_EQ(mk_errors, e0);
+    CHECK(vkn_mtf_done(a)); CHECK(vkn_mtf_done(b));
+    rq(0, slot); vkn_mtf_flush(); CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    rb(1, slot); rq(1, slot); vkn_mtf_flush(); CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));   // the failed buffer records again
+    mk_set(&mk_fail_submit_r, 0);
+    CHECK_EQ(mk_errors, e0);
+}
+static void test_stuck(void) {   // review 01
+    extern void vkn_mtf_test_set_fence_cap(uint64_t);
+    vkn_mtf_test_set_fence_cap(20000000ull);   // 20 ms instead of 5 s
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int e0 = mk_errors; const uint32_t slot = 1;
+    rb(2, slot); const uint64_t a = rq(2, slot); vkn_mtf_flush();
+    mk_set(&mk_fence_stuck, 1);
+    wait_arg w = {a, 0, 0}; pthread_t t; pthread_create(&t, NULL, wait_thread, &w);
+    ms_sleep(80);
+    CHECK(!atomic_load(&w.out));            // no limit: still waiting four caps later (it used to return 1 after the cap)
+    CHECK(!vkn_mtf_done(a));
+    CHECK(!vkn_mtf_wait(a, 5000000ull));    // a limit: 0
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.fence_timeouts - s0.fence_timeouts, 1);   // reported once
+    CHECK(s1.wait_timeouts - s0.wait_timeouts >= 1);
+    CHECK(pending_cb() >= 1);
+    mk_set(&mk_fence_stuck, 0);
+    pthread_join(t, NULL); CHECK(atomic_load(&w.ok));
+    vkn_rp_rec_begin(g_rec[2], vkn_mtf_begin(2, slot), slot);   // no reset of a buffer in flight, no reset of a pending fence
+    rq(2, slot); vkn_mtf_flush(); CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    CHECK_EQ(mk_errors, e0);
+    vkn_mtf_test_set_fence_cap(0);
+}
+static void test_ring_waiter(void) {   // review 02's addendum: 64 in flight + a waiter on the oldest
+    extern int vkn_mtf_test_set_subs(int);
+    CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+    CHECK_EQ(vkn_mtf_test_set_subs(4), 0);
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int e0 = mk_errors; const uint32_t slot = 0;
+    uint64_t q[5];
+    for (int i = 0; i < 5; i++) rb(3 + i, slot);
+    for (int i = 0; i < 4; i++) { q[i] = rq(3 + i, slot); vkn_mtf_flush(); }   // every fence slot in flight
+    CHECK(!vkn_mtf_done(q[0])); CHECK(pending_cb() >= 4);
+    mk_set(&mk_park_wait, 1);
+    wait_arg w = {q[0], 0, 0}; pthread_t t; pthread_create(&t, NULL, wait_thread, &w);
+    for (int i = 0; i < 2000 && mk_get(&mk_park_wait) != 2; i++) ms_sleep(1);
+    CHECK_EQ(mk_get(&mk_park_wait), 2);     // the waiter sits in vkWaitForFences on the oldest fence
+    q[4] = rq(7, slot); vkn_mtf_flush();    // a fifth submit
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.submit_fail - s0.submit_fail, 0);   // it went through (it used to be dropped: "no free fence ... buffers lost")
+    CHECK(s1.ring_waits - s0.ring_waits >= 1);
+    CHECK(vkn_mtf_done(q[1]));
+    mk_set(&mk_park_wait, 0);
+    pthread_join(t, NULL); CHECK(atomic_load(&w.ok));
+    CHECK(vkn_mtf_wait(q[4], UINT64_MAX));
+    CHECK_EQ(mk_errors, e0);
+    CHECK_EQ(vkn_mtf_test_set_subs(64), 0);
+}
+static void test_lost(void) {   // the last test: the latch stays
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    const int e0 = mk_errors;
+    rb(9, 0); const uint64_t a = rq(9, 0); vkn_mtf_flush();
+    mk_set(&mk_fence_lost, 1);
+    CHECK(vkn_mtf_wait(a, UINT64_MAX));      // VK_ERROR_DEVICE_LOST: counted finished
+    mk_set(&mk_fence_lost, 0);
+    vkn_mtf_stats_get(&s1); CHECK(s1.fence_lost - s0.fence_lost >= 1);
+    CHECK(!vkn_mtf_lost());                  // (lost_stop off: submits go on)
+    rb(10, 0); const uint64_t b = rq(10, 0); vkn_mtf_flush();
+    CHECK(vkn_mtf_done(b));                  // after the loss a submit counts as finished at once
+    mk_gpu_finish_all();
+    CHECK_EQ(mk_errors, e0);
+}
+// ---- [5.5f.2 2.12] the presenter's waits without the queue lock ----
+static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_pres_in, g_watch_on;
+static void q_lock(void *p) { (void)p; dm_present_queue_lock(); }
+static void q_unlock(void *p) { (void)p; dm_present_queue_unlock(); }
+typedef struct { VkResult r; } pres_arg;
+static void *pres_thread(void *p) {   // android/vulkan_present.cpp present(): render_mutex held, the queue drained before the swapchain is made again
+    pres_arg *a = p; const vkn_dev *d = vkn_device();
+    dm_present_queue_lock();
+    atomic_store(&g_pres_in, 1);
+#ifdef MTF_TEST_OLD_PRESENT_WAIT
+    a->r = vkQueueWaitIdle(d->queue);   // the old presenter: waited holding the lock (review 03)
+#else
+    VkFence f = VK_NULL_HANDLE; const vkn_qw_lock lk = {q_lock, q_unlock, NULL};
+    a->r = vkn_qw_idle(d->dev, d->queue, &f, &lk, vkn_mtf_gate_tick);
+#endif
+    dm_present_queue_unlock();
+#ifndef MTF_TEST_OLD_PRESENT_WAIT
+    if (f) vkDestroyFence(d->dev, f, NULL);
+#endif
+    return NULL;
+}
+static void *flush_thread(void *p) { (void)p; vkn_mtf_flush(); return NULL; }
+static void *watchdog(void *p) {
+    for (int i = 0; i < 500 && atomic_load(&g_watch_on); i++) ms_sleep(10);
+    if (atomic_load(&g_watch_on)) { printf("FAIL %s: hung for 5 s (presenter / submitter / signal cycle)\nvkn_mtf_test: hung\n", (const char *)p); fflush(stdout); _exit(1); }
+    return NULL;
+}
+static void test_present_cycle(void) {
+    extern void vkn_mtf_test_set_gpu_gate(int);
+    static volatile uint32_t word = 700;
+    vkn_mtf_test_set_gpu_gate(1);
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = &g_qmu; pthread_mutex_unlock(&mk_mu);
+    const int e0 = mk_errors;
+    for (int round = 0; round < 2; round++) {   // 0: the signal comes; 1: nobody signals - the presenter's tick forces the gate after gate_ms
+        vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+        const uint32_t slot = (uint32_t)round & 1;
+        gg_frame(slot, &word, word + 1); vkn_mtf_flush();   // END_FRAME's tail waits on the GPU for the host event
+        CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][slot]));
+        rb(8, slot ^ 1u); rq(8, slot ^ 1u);   // a submitter's item: submitted by another thread, which holds the list's mutex for the queue lock
+        atomic_store(&g_watch_on, 1); atomic_store(&g_pres_in, 0);
+        pthread_t wd, tp, ts; pres_arg pa = {VK_ERROR_UNKNOWN};
+        pthread_create(&wd, NULL, watchdog, (void *)"present cycle");
+        pthread_create(&tp, NULL, pres_thread, &pa);
+        while (!atomic_load(&g_pres_in)) ms_sleep(1);
+        ms_sleep(3);   // the presenter waits for the queue
+        pthread_create(&ts, NULL, flush_thread, NULL);
+        ms_sleep(3);
+        if (round == 0) { __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke(); }   // the signal: needs the list's mutex
+        pthread_join(ts, NULL); pthread_join(tp, NULL);
+        atomic_store(&g_watch_on, 0); pthread_join(wd, NULL);
+        CHECK_EQ(pa.r, VK_SUCCESS);
+        CHECK(vkn_mtf_wait(vkn_mtf_queued(), UINT64_MAX));
+        vkn_mtf_stats_get(&s1);
+        if (round == 0) { CHECK_EQ(s1.gg_forced - s0.gg_forced, 0); CHECK_EQ((s1.gg_open_poke + s1.gg_open_poll) - (s0.gg_open_poke + s0.gg_open_poll), 1); }
+        else { CHECK_EQ(s1.gg_forced - s0.gg_forced, 1); CHECK(s1.gate_ticks - s0.gate_ticks >= 1); }
+    }
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = NULL; pthread_mutex_unlock(&mk_mu);
+    vkn_mtf_test_set_gpu_gate(0);
+    CHECK_EQ(mk_errors, e0);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -700,6 +871,13 @@ int main(void) {
            (unsigned long long)s.ring_waits, (unsigned long long)s.gates, (unsigned long long)s.gate_forced, (unsigned long long)s.prologues, (unsigned long long)s.presents,
            (unsigned long long)s.submit_fail, (unsigned long long)s.begin_fail);
     CHECK_EQ(s.submit_fail, 0); CHECK_EQ(s.begin_fail, 0); CHECK_EQ(s.fence_timeouts, 0);
+    CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
+    // [5.5f.1 / 5.5f.2 2.12] after the totals above (they inject failures / hung fences)
+    test_fail_keeps(); printf("failkeep: done\n");
+    test_stuck(); printf("stuck: done\n");
+    test_ring_waiter(); printf("ringwait: done\n");
+    test_present_cycle(); printf("cycle: done\n");
+    test_lost(); printf("lost: done\n");   // (the last: the device-lost latch stays)
     CHECK_EQ(mk_val_errors, 0); CHECK_EQ(mk_errors, 0);
     vkn_mtf_fini();
     if (g_fails) { printf("vkn_mtf_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

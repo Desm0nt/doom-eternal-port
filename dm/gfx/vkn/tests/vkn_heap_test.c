@@ -6,13 +6,16 @@
 //   samplers  deduplicated, the cap (refused -> NULL), the default;
 //   heap      capacity = min(wanted, max, device limit), placeholder everywhere at creation, writes, out of range, update-after-bind flags;
 //   modules   SPIR-V accepted, junk refused, counters;
-//   threads   creators / binders / viewers / releasers at once (TSan build).
+//   threads   creators / binders / viewers / releasers at once (TSan build);
+//   fence     [5.5f.8 2.12] a released image waits for the grace AND for the submits queued before its release (vkn_mtf, stubbed here):
+//             past the grace with that serial unfinished it stays (counted), once it finished it goes exactly once.
 // Ends with "vkn_heap_test: N checks passed" (exit 0). Build + run: tests/vkn_host_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +98,31 @@ static void test_images(void) {
     vkn_img *late = vkn_img_create(&d, 8, NULL); vkn_img_bind(late); vkn_img_release(late);
     vkn_heap_collect(0); vkn_heap_stats_get(&s); CHECK_EQ(s.imgs_pending, 1);   // inside the grace
     vkn_heap_collect(1); vkn_heap_stats_get(&s); CHECK_EQ(s.imgs_pending, 0);
+}
+
+// [5.5f.8] route B's frame core as the heap sees it (vkn_mtf.c is not in this link): the newest serial queued / finished
+static _Atomic uint64_t g_mtf_q, g_mtf_fin = UINT64_MAX;
+uint64_t vkn_mtf_queued(void) { return atomic_load(&g_mtf_q); }
+uint64_t vkn_mtf_completed(void) { return atomic_load(&g_mtf_fin); }
+static void test_fence(void) {
+    vkn_heap_stats s0, s; vkn_heap_stats_get(&s0);
+    const int img0 = mk_live(MK_IMAGE), e0 = mk_errors;
+    vkn_img_desc d = d2(16, 16, 1);
+    vkn_img *im = vkn_img_create(&d, 77, NULL); CHECK(im && vkn_img_bind(im) == 1); CHECK(vkn_img_view(im, &V2D) != VK_NULL_HANDLE);
+    CHECK_EQ(mk_live(MK_IMAGE), img0 + 1);
+    atomic_store(&g_mtf_q, 40); atomic_store(&g_mtf_fin, 39);   // a submit queued before the release still runs on the GPU
+    vkn_heap_set_grace_ms(0);                                   // the virtual clock is past the grace at once
+    vkn_img_release(im);
+    vkn_heap_collect(0); vkn_heap_collect(0);
+    vkn_heap_stats_get(&s); CHECK_EQ(s.imgs_pending - s0.imgs_pending, 1); CHECK(s.imgs_held_gpu - s0.imgs_held_gpu >= 2); CHECK_EQ(mk_live(MK_IMAGE), img0 + 1);
+    atomic_store(&g_mtf_q, 45);                                 // later submits do not matter
+    atomic_store(&g_mtf_fin, 40);                               // its submit finished
+    vkn_heap_collect(0);
+    vkn_heap_stats_get(&s); CHECK_EQ(s.imgs_pending - s0.imgs_pending, 0); CHECK_EQ(s.imgs_freed - s0.imgs_freed, 1); CHECK_EQ(mk_live(MK_IMAGE), img0);
+    vkn_heap_collect(0); vkn_heap_stats_get(&s); CHECK_EQ(s.imgs_freed - s0.imgs_freed, 1);   // exactly once
+    CHECK_EQ(mk_errors, e0);
+    atomic_store(&g_mtf_q, 0); atomic_store(&g_mtf_fin, UINT64_MAX);
+    vkn_heap_set_grace_ms(VKN_HEAP_GRACE_MS);
 }
 
 static void test_samplers(void) {
@@ -180,6 +208,7 @@ int main(void) {
     CHECK_EQ(mk_live(MK_VIEW), 1); CHECK_EQ(mk_live(MK_SAMPLER), 1);
     test_formats();
     test_images();
+    test_fence();   // [5.5f.8]
     test_samplers();
     test_heap();
     test_modules();
