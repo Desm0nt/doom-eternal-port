@@ -555,6 +555,7 @@ extern "C" { int dm_vk_sampler_minmax=0; } // [ETERNAL route B ghostfix] VK_EXT_
 extern "C" { int dm_vk_format_list=0; }   // VK_KHR_image_format_list enabled on the device (read by the Vulkan engine)
 extern "C" { int dm_vk_descriptor_indexing=0; }   // [ETERNAL] VK_EXT_descriptor_indexing enabled: partially bound + sampled-image update-after-bind (bindless pools)
 extern "C" { int dm_vk_cond_render=0; }
+extern "C" { int dm_vk_astc_hdr=0; }   // [bcx 3.12] VK_EXT_texture_compression_astc_hdr enabled (route B only: dm/gfx/vkn/vkn_bcgpu.c BC6H -> ASTC HDR)
 extern "C" { int dm_vk_push_desc=0,dm_vk_push_max=0; }   // [P5] VK_KHR_push_descriptor enabled (only with DM_GFX_PUSH_DESC>0) and its maxPushDescriptors (read by the Vulkan engine's namespace pushd)
 extern "C" { int dm_vk_unused_pending=0; }   // [ETERNAL nx2a] descriptorBindingUpdateUnusedWhilePending enabled (only with DM_GFX_PARTS: the bindless mirror is written while earlier parts of its slot run)   // [ETERNAL gpu-sync] VK_EXT_conditional_rendering enabled (only when DM_GFX_COND_RENDER=1; read by the Vulkan engine)
 extern "C" { int dm_vk_indirect_count=0; }   // [ETERNAL route B 5.4б 30.11] VK_KHR_draw_indirect_count enabled (host/hle_etr_vkn_vis.c: DM_VK_NATIVE_RUNS_CNT)
@@ -1193,6 +1194,14 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
         if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
         if(has && have.conditionalRendering){dext.push_back(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);on.conditionalRendering=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_cond_render=1;}
         __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_conditional_rendering (route B visibility): listed=%d feature=%u -> %s",int(has),unsigned(have.conditionalRendering),dm_vk_cond_render?"enabled":"off (scheme \"б\")");}}
+    // [bcx 3.12] VK_EXT_texture_compression_astc_hdr: route B's GPU BC route stores unsigned BC6H as ASTC 4x4 HDR (dm/gfx/vkn/vkn_bcgpu.c, kind 3)
+    // where the driver has the feature (Mali / PowerVR / Xclipse usually; read as dm_vk_astc_hdr); only at DM_VK_NATIVE=1, nothing else uses it
+    {const char *nv=getenv("DM_VK_NATIVE");if(nv && nv[0]=='1' && !nv[1] && !dm_vk_astc_hdr){
+        bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME))has=true;
+        static VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT},on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT};
+        if(has){VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};f2.pNext=&have;vkGetPhysicalDeviceFeatures2(physical,&f2);}
+        if(has && have.textureCompressionASTC_HDR){dext.push_back(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME);on.textureCompressionASTC_HDR=VK_TRUE;on.pNext=draw.pNext;draw.pNext=&on;dm_vk_astc_hdr=1;}
+        __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","VK_EXT_texture_compression_astc_hdr (route B BC6H -> ASTC HDR): listed=%d feature=%u -> %s",int(has),unsigned(have.textureCompressionASTC_HDR),dm_vk_astc_hdr?"enabled":"off (BC6H stays RGBA16F)");}}
 #endif
     xbg_device_fault_enable(physical,available,dext,&draw.pNext);__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN device fault: %s",dm_vk_device_fault_why);   // [device-fault] FN-64: VK_EXT_device_fault when the driver has it (DM_GFX_DEVICE_FAULT=0: off)
     pc_note("device-fault",dm_vk_device_fault,"%s; FN-64",dm_vk_device_fault_why);   // [pc]

@@ -7,10 +7,13 @@
 // region's blocks are tight rows there (bufferRowLength = blocks_x * 4), so vkCmdCopyBufferToImage moves them into the ASTC image.
 // Encoder: xbg_bc_astc.glsl (ported from GameNative's wrapper_astc_encode.comp, Mesa, MIT; see that file).
 // Plain storage buffers (no buffer_reference / buffer device address), push constants 16 bytes; specialization constant 0 = candidates per
-// class (3, or 1 = GameNative's set: DM_GFX_BC_ASTC_CANDS).
+// class (3, or 1 = GameNative's set: DM_GFX_BC_ASTC_CANDS); [bcx 3.12] specialization constant 1 = the kind (xbg_bc_astc.glsl): 0 RGBA8
+// texels (BC1 / BC2 / BC3 / BC7), 1 BC4 (the decoder's R8 output, 4 texels a word), 2 BC5 (RG8, 2 texels a word), 3 unsigned BC6H
+// (RGBA16F, 2 words a texel) -> ASTC 4x4 HDR.
 // Regenerate xbg_bc_astc_encode_spv.h after editing this file or xbg_bc_astc.glsl (the command is at the top of that header).
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint XBG_ASTC_CANDS = 3u;
+layout(constant_id = 1) const uint XBG_ASTC_KIND = 0u;
 layout(std430, set = 0, binding = 0) readonly buffer Src { uint words[]; } src;
 layout(std430, set = 0, binding = 1) readonly buffer Rgba { uint words[]; } rgba;
 layout(std430, set = 0, binding = 2) writeonly buffer Dst { uint words[]; } dst;
@@ -21,8 +24,23 @@ layout(push_constant) uniform Push { uint regions; uint first; uint end; uint fl
 
 uint g_texel0;   // word of texel (0, 0) of this block in rgba
 uint g_row;      // words per texel row of its region
+uint xbg_kind_bpp() { return XBG_ASTC_KIND == 1u ? 1u : XBG_ASTC_KIND == 2u ? 2u : XBG_ASTC_KIND == 3u ? 8u : 4u; }   // decoded bytes a texel
 vec4 xbg_astc_texel(uint i)
 {
+    if (XBG_ASTC_KIND == 1u) {   // R8: (R, 0, 0, 255)
+        uint w = rgba.words[g_texel0 + (i >> 2u) * g_row];
+        return vec4(float((w >> (8u * (i & 3u))) & 255u), 0.0, 0.0, 255.0);
+    }
+    if (XBG_ASTC_KIND == 2u) {   // RG8: (R, 0, 0, G)
+        uint w = rgba.words[g_texel0 + (i >> 2u) * g_row + ((i & 3u) >> 1u)];
+        uint h = (w >> (16u * (i & 1u))) & 0xffffu;
+        return vec4(float(h & 255u), 0.0, 0.0, float(h >> 8u));
+    }
+    if (XBG_ASTC_KIND == 3u) {   // RGBA16F: the FP16 bit patterns
+        uint at = g_texel0 + (i >> 2u) * g_row + (i & 3u) * 2u;
+        uint w0 = rgba.words[at], w1 = rgba.words[at + 1u];
+        return vec4(float(w0 & 0xffffu), float(w0 >> 16u), float(w1 & 0xffffu), float(w1 >> 16u));
+    }
     uint v = rgba.words[g_texel0 + (i >> 2u) * g_row + (i & 3u)];
     return vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u));
 }
@@ -46,8 +64,8 @@ void main()
     uint local = g - src.words[R];
     uint bx_n = src.words[R + 1u], per_slice = src.words[R + 2u], by_n = src.words[R + 3u];
     uint z = local / per_slice, rem = local - z * per_slice, by = rem / bx_n, bx = rem - by * bx_n;
-    g_row = src.words[R + 6u];   // RGBA8: one word per texel, blocks_x * 4 texels per row
-    g_texel0 = src.words[R + 5u] + (z * by_n + by) * 4u * g_row + bx * 4u;
+    g_row = src.words[R + 6u];   // words per texel row: blocks_x * bytes a texel (RGBA8: one word per texel, blocks_x * 4 texels per row)
+    g_texel0 = src.words[R + 5u] + (z * by_n + by) * 4u * g_row + bx * xbg_kind_bpp();
     uint direct = pc.flags & 3u, block_words = (pc.flags >> 8u) & 255u;
     uvec4 bc = uvec4(0u);
     if (direct != 0u)

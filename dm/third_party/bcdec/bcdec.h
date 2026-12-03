@@ -466,7 +466,7 @@ BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlo
 
 /* http://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend */
 static int bcdec__extend_sign(int val, int bits) {
-    return (val << (32 - bits)) >> (32 - bits);
+    return (int)((unsigned)val << (32 - bits)) >> (32 - bits);   /* [bcx 3.12] the shift on unsigned: UBSan (a negative endpoint shifted into the sign bit) */
 }
 
 static int bcdec__transform_inverse(int val, int a0, int bits, int isSigned) {

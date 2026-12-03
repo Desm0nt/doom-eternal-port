@@ -24,6 +24,11 @@ static atomic_int g_red, g_sim_nobc = -1;
 
 static int is_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
 static int rgba8_family(uint32_t nvn) { return (nvn >= 0x41 && nvn <= 0x48) || nvn == 0x4d || nvn == 0x4e; }   // = vkn_bcgpu.c rgba8_fmt
+// [bcx 3.12] = vkn_bcgpu.c bc_class >= 0: the formats the GPU route decodes (BC4 / BC5 UNORM -> R8 / RG8, BC6H -> RGBA16F, as the CPU route)
+static int gpu_family(uint32_t nvn) { return rgba8_family(nvn) || nvn == 0x49 || nvn == 0x4b || nvn == 0x4f || nvn == 0x50; }
+static VkFormat dec_format(uint32_t nvn, int srgb) {
+    return nvn == 0x49 ? VK_FORMAT_R8_UNORM : nvn == 0x4b ? VK_FORMAT_R8G8_UNORM : nvn == 0x4f || nvn == 0x50 ? VK_FORMAT_R16G16B16A16_SFLOAT : srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+}
 int etr_vkn_bc_hidden(VkFormat f) {
     if (!is_bc(f)) return 0;
     atomic_fetch_add_explicit(&c_asked, 1, RLX);
@@ -101,9 +106,9 @@ int etr_vkn_bc_fill(const etr_tf_tex *t, unsigned level, unsigned layer, uint64_
     if (!t || !t->img || t->sub != ETR_TF_SUB_BC) return -1;
     etr_vkn_bc_reap();
     const vkn_img *im = t->img; const uint32_t nvn = (uint32_t)t->d.format;
-    const int astc = t->vf == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || t->vf == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
-    const int rgba = t->vf == VK_FORMAT_R8G8B8A8_UNORM || t->vf == VK_FORMAT_R8G8B8A8_SRGB;
-    if (!rgba8_family(nvn) || (!astc && !rgba)) { atomic_fetch_add_explicit(&c_fill[ETR_BC_CPU], 1, RLX); return -1; }   // BC4 / BC5 / BC6H: the CPU decodes
+    const int astc = t->vf == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || t->vf == VK_FORMAT_ASTC_4x4_SRGB_BLOCK || t->vf == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK;
+    const int rgba = t->vf == dec_format(nvn, 0) || t->vf == dec_format(nvn, 1);   // [bcx 3.12] (BC4 / BC5 / BC6H: R8 / RG8 / RGBA16F)
+    if (!gpu_family(nvn) || (!astc && !rgba)) { atomic_fetch_add_explicit(&c_fill[ETR_BC_CPU], 1, RLX); return -1; }   // BC4 / BC5 SNORM: the CPU decodes
     const int tg = t->d.target;
     if (im->d.type != VK_IMAGE_TYPE_2D || !(tg == 1 || tg == 4 || tg == 8 || tg == 9)) {   // (vkn_bcgpu_route's shapes)
         if (!astc) { atomic_fetch_add_explicit(&c_fill[ETR_BC_CPU], 1, RLX); return -1; }
@@ -112,7 +117,7 @@ int etr_vkn_bc_fill(const etr_tf_tex *t, unsigned level, unsigned layer, uint64_
     vkn_bcg_job *j = vkn_bcgpu_job_new(nvn, astc ? VKN_BCG_ASTC : VKN_BCG_RGBA8);
     if (!j) { if (!astc) atomic_fetch_add_explicit(&c_fill[ETR_BC_CPU], 1, RLX); return astc ? refuse(&c_rjob, t, level, layer, "no decode pipeline / encoder", 1) : -1; }
     // the BC blocks of the subresource in tight rows (bx blocks a row, by rows): de-swizzled from the storage now (the snapshot)
-    const uint32_t w = mipd(im->d.w, level), h = mipd(im->d.h, level), bx = (w + 3) / 4, by = (h + 3) / 4, bb = (nvn == 0x41 || nvn == 0x42 || nvn == 0x45 || nvn == 0x46) ? 8 : 16;
+    const uint32_t w = mipd(im->d.w, level), h = mipd(im->d.h, level), bx = (w + 3) / 4, by = (h + 3) / 4, bb = (nvn == 0x41 || nvn == 0x42 || nvn == 0x45 || nvn == 0x46 || nvn == 0x49) ? 8 : 16;
     const uint32_t row = bx * bb;
     uint8_t *raw = malloc((size_t)row * by);
     int bad = !raw;
@@ -141,7 +146,7 @@ int etr_vkn_bc_fill(const etr_tf_tex *t, unsigned level, unsigned layer, uint64_
     bc_rec a = {im->img, im->d.levels, im->d.layers, vkn_rp_rest(im), j};
     if (vkn_mtf_prologue(rec_fn, &a)) { vkn_bcgpu_job_free(j); return refuse(&c_rrec, t, level, layer, "frame prologue refused", astc); }
     pend_push(vkn_mtf_queued() + 1, j);   // (the serial AFTER recording: the submission that carries the prologue)
-    const uint64_t n = astc ? (uint64_t)bx * by * 16 : (uint64_t)w * h * 4;
+    const uint64_t n = astc ? (uint64_t)bx * by * 16 : (uint64_t)w * h * (nvn == 0x49 ? 1 : nvn == 0x4b ? 2 : nvn == 0x4f || nvn == 0x50 ? 8 : 4);
     const int r = astc ? ETR_BC_ASTC : ETR_BC_RGBA8;
     atomic_fetch_add_explicit(&c_fill[r], 1, RLX); atomic_fetch_add_explicit(&c_fbytes[r], n, RLX);
     if (bytes) *bytes = n;
@@ -165,22 +170,32 @@ void etr_vkn_bc_census(void) {
     if (!s.asked || sum == last) return;
     last = sum;
     vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g);
-    static const char *const k_why[VKN_BCGW_N] = {"DM_GFX_BC_DECODE=cpu / DM_VK_NATIVE_BCGPU=0", "no doors", "BC4/5/6H", "shape", "device objects", "decoder failed"};
-    static const char *const k_kept[VKN_BCAK_N] = {"DM_GFX_BC_ASTC=0", "auto on Qualcomm (=1 forces)", "ASTC 4x4 features", "encoder", "family", "shape", "image properties"};
+    static const char *const k_why[VKN_BCGW_N] = {"DM_GFX_BC_DECODE=cpu / DM_VK_NATIVE_BCGPU=0", "no doors", "BC4/5 SNORM", "shape", "device objects", "decoder failed",
+                                                  "DM_GFX_BC_ASTC_BC45=0 / _BC6H=0"};
+    static const char *const k_kept[VKN_BCAK_N] = {"DM_GFX_BC_ASTC=0", "auto on Qualcomm (=1 forces)", "ASTC 4x4 features", "encoder", "family", "shape", "image properties",
+                                                   "signed BC6H", "class switch =2", "no ASTC HDR"};
     char why[256] = "", kept[256] = ""; size_t o = 0, q = 0;
     for (int i = 0; i < VKN_BCGW_N; i++) if (g.why[i] && o < sizeof why) o += (size_t)snprintf(why + o, sizeof why - o, "%s%s %llu", o ? ", " : "", k_why[i], (unsigned long long)g.why[i]);
     for (int i = 0; i < VKN_BCAK_N; i++) if (g.kept[i] && q < sizeof kept) q += (size_t)snprintf(kept + q, sizeof kept - q, "%s%s %llu", q ? ", " : "", k_kept[i], (unsigned long long)g.kept[i]);
-    const int red = s.refused_job + s.refused_stage + s.refused_rec + s.refused_geom > 0 || g.kat_bad || g.astc_off == VKN_BCAK_ENC;
+    int red = s.refused_job + s.refused_stage + s.refused_rec + s.refused_geom > 0 || g.kat_bad || g.astc_off == VKN_BCAK_ENC;
+    for (int k = 1; k < VKN_BCC_N; k++) if (g.kst[k] < 0 && g.koff[k] == VKN_BCAK_ENC) red = 1;   // [bcx 3.12] a kind's encoder failed its self-test
+    // [bcx 3.12] by class: route 2 (ASTC 4x4 images, their MB and what route 3 would take) and route 3 (GPU-decoded, uncompressed); kinds' verdicts
+    static const char *const k_cls[VKN_BCC_N] = {"bc1-3/7", "bc4", "bc5", "bc6h"};
+    char cls[400] = ""; size_t c = 0;
+    for (int k = 0; k < VKN_BCC_N && c < sizeof cls; k++)
+        c += (size_t)snprintf(cls + c, sizeof cls - c, "%s%s ASTC %llu (%.1f MB, uncompressed %.1f MB) decoded %llu route 2 %s", k ? "; " : "", k_cls[k], (unsigned long long)g.cls_astc[k],
+                              g.cls_astc_bytes[k] / 1048576.0, g.cls_unc_bytes[k] / 1048576.0, (unsigned long long)g.cls_rgba[k],
+                              g.kst[k] > 0 ? "on" : g.kst[k] < 0 ? (g.koff[k] < VKN_BCAK_N ? k_kept[g.koff[k]] : "off") : "-");
     LOG("%s[vkn] bc (4.3): BC textures %llu (hidden by the model %llu), native %llu, substituted: GPU ASTC 4x4 %llu, GPU RGBA8 %llu, CPU %llu "
         "(not GPU: %s; kept RGBA8: %s) | GPU decode %s (formats passed %#x, failed %#x), route 2 %s%s%s | fills: GPU ASTC %llu (%.1f MB), GPU RGBA8 %llu "
-        "(%.1f MB), sent to the CPU decode %llu; refused: no job %llu, staging %llu, recording %llu, geometry %llu; jobs in flight %llu, done %llu",
+        "(%.1f MB), sent to the CPU decode %llu; refused: no job %llu, staging %llu, recording %llu, geometry %llu; jobs in flight %llu, done %llu | by class: %s",
         red ? RED : "", (unsigned long long)s.asked, (unsigned long long)s.hidden,
         (unsigned long long)(s.asked - (s.picked[0] + s.picked[1] + s.picked[2] < s.asked ? s.picked[0] + s.picked[1] + s.picked[2] : s.asked)),
         (unsigned long long)s.picked[ETR_BC_ASTC], (unsigned long long)s.picked[ETR_BC_RGBA8], (unsigned long long)s.picked[ETR_BC_CPU], why[0] ? why : "-", kept[0] ? kept : "-",
         g.ready > 0 ? "ready" : g.ready < 0 ? "off" : "not tried", g.kat_ok, g.kat_bad, g.astc > 0 ? "on" : g.astc < 0 ? "off" : "undecided",
         g.line[0] ? ": " : "", g.line, (unsigned long long)s.fills[ETR_BC_ASTC], s.fill_bytes[ETR_BC_ASTC] / 1048576.0, (unsigned long long)s.fills[ETR_BC_RGBA8],
         s.fill_bytes[ETR_BC_RGBA8] / 1048576.0, (unsigned long long)s.fills[ETR_BC_CPU], (unsigned long long)s.refused_job, (unsigned long long)s.refused_stage,
-        (unsigned long long)s.refused_rec, (unsigned long long)s.refused_geom, (unsigned long long)s.pending, (unsigned long long)s.done);
+        (unsigned long long)s.refused_rec, (unsigned long long)s.refused_geom, (unsigned long long)s.pending, (unsigned long long)s.done, cls);
 }
 void etr_vkn_bc_test_reset(void) {
     atomic_store(&c_asked, 0); atomic_store(&c_hidden, 0);
