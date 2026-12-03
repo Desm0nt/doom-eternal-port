@@ -64,6 +64,8 @@ void etr_vkn_warm_census(void) __attribute__((weak));
 #pragma weak etr_vkn_nvnd_boot   // (weak: host tests that link this file without hle_etr_vkn_nvnd.c)
 #pragma weak etr_vkn_nvnd_install
 #pragma weak etr_vkn_nvnd_census
+#include "hle_etr_defaults.h"   // [defaults 3.12] the boot line (weak: host tests that link this file without hle_etr_defaults.c)
+#pragma weak etr_defaults_log
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 static int g_mode;   // written once by etr_vkn_boot, before any other thread exists
@@ -113,6 +115,7 @@ void etr_vkn_boot(void) {
         else { char b[700]; const int n = etr_vkn_old_layers_off(b, sizeof b); LOG("[vkn] old layers off (2.7): %d switch%s forced%s%s", n, n == 1 ? "" : "es", n ? ": " : " (all were off already)", n ? b : ""); }   // [2.7 26.11]
         if (etr_vkn_nonvn_boot) etr_vkn_nonvn_boot();   // [3.4] DM_VK_NATIVE_NONVN: before the device (the translator's initialise, its thread, page watching)
     }
+    if (etr_defaults_log) etr_defaults_log();   // [defaults 3.12] "[defaults] ...": the effective values of our env files' keys (a player has no dm/env)
 }
 
 // ---- the entry table ----

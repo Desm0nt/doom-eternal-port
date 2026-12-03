@@ -16,6 +16,9 @@ extern "C" void dm_aperf_present_as(ANativeWindow*,float,int) __attribute__((wea
 extern "C" void vkn_mtf_gate_tick(void) __attribute__((weak));
 #include "gpu_floor.h"   // [gpu-floor] PNH-C01: GPU clock floor while frames run late (port-common gpu-floor)
 #include "../gfx/vulkan/engine/xbg_device_fault.h"   // [device-fault] FN-64 (port-common device-fault)
+#ifdef DM_GAME_ETERNAL
+#include "../host/hle_etr_defaults.h"   // [defaults 3.12] etr_def_frame_pacing, etr_def_unused_pending (the player has no dm/env)
+#endif
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -999,9 +1002,15 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
     if(format_list){dext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);dm_vk_format_list=1;}
     // [ETERNAL nx2a] DM_FRAME_PACING=1: VK_GOOGLE_display_timing (namespace pace). Off unless asked for: the device as before.
     // [ETERNAL fps-limit 3.12] unset = auto (see namespace pace): enabled when listed, used only by route B's presents under the gear's limit.
-    {const char *e=getenv("DM_FRAME_PACING");const bool want=e && atoi(e)>0,autom=!(e && *e);bool has=false;for(auto &x:available)if(!strcmp(x.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))has=true;
+    // [defaults 3.12] Eternal: unset = forced (=1 in every run and game of the owner; hle_etr_defaults.h etr_def_frame_pacing), "auto" / "" = the 3.12 auto, "0" = off
+#ifdef DM_GAME_ETERNAL
+    {const char *e=getenv("DM_FRAME_PACING");const int pm=etr_def_frame_pacing(e);const bool want=pm==ETR_PACING_FORCED,autom=pm==ETR_PACING_AUTO;bool has=false;
+#else
+    {const char *e=getenv("DM_FRAME_PACING");const bool want=e && atoi(e)>0,autom=!(e && *e);bool has=false;
+#endif
+     for(auto &x:available)if(!strcmp(x.extensionName,VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))has=true;
      if((want || autom) && has){dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);pace::on=true;pace::forced=want;}
-     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=1: VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times":"not available, presents as before");
+     if(want)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING=%s: VK_GOOGLE_display_timing listed=%d -> %s",e?e:"unset (forced, the default)",int(has),pace::on?"desired present times":"not available, presents as before");
      else if(autom)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_FRAME_PACING unset (auto): VK_GOOGLE_display_timing listed=%d -> %s",int(has),pace::on?"desired present times only for route B's presents under the gear's frame rate limit (DM_PRESENT_MAX_HZ / live)":"not available: the limit paces without desired present times");}
     // [DOOM] zero-copy guest memory imports AHardwareBuffer pages as buffer memory (xbg_game.cpp zc)
     if(ahb && foreign){dext.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);dext.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);}
@@ -1145,7 +1154,10 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
          // for ids those parts do not use, with UPDATE_UNUSED_WHILE_PENDING on the bindings. Asked for only with parts on (default off = the device as before).
          // [ETERNAL p3] DM_GFX_BINDLESS_HEAP: one pool heap for every frame slot (xbg_game.cpp bindless::heap_mode) is written while earlier submissions run: the same flag.
          auto env_on=[](const char *n){const char *e=getenv(n);return e && atoi(e)>0;};
-         if((env_on("DM_GFX_PARTS") || env_on("DM_GFX_BINDLESS_HEAP")) && di.descriptorBindingUpdateUnusedWhilePending){di_on.descriptorBindingUpdateUnusedWhilePending=VK_TRUE;dm_vk_unused_pending=1;}}
+         // [defaults 3.12] route B's heaps (dm/gfx/vkn/vkn_heap.c) are made with UPDATE_UNUSED_WHILE_PENDING whenever descriptor indexing is on: the
+         // feature is asked at DM_VK_NATIVE=1 too (before, only these translator switches asked, and every run of ours had them; the player has none)
+         const bool unused_want=etr_def_unused_pending(getenv("DM_GFX_PARTS"),getenv("DM_GFX_BINDLESS_HEAP"),getenv("DM_VK_NATIVE"))!=0;(void)env_on;
+         if(unused_want && di.descriptorBindingUpdateUnusedWhilePending){di_on.descriptorBindingUpdateUnusedWhilePending=VK_TRUE;dm_vk_unused_pending=1;}}
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Descriptor indexing ext=%d core=%d partiallyBound=%u sampledImageUpdateAfterBind=%u runtimeArray=%u nonUniformSampled=%u dynamicIndexing=%u unusedWhilePending=%u(on %d) -> %s",
         int(di_ext),int(di_core),unsigned(di.descriptorBindingPartiallyBound),unsigned(di.descriptorBindingSampledImageUpdateAfterBind),unsigned(di.runtimeDescriptorArray),unsigned(di.shaderSampledImageArrayNonUniformIndexing),
         unsigned(features.features.shaderSampledImageArrayDynamicIndexing),unsigned(di.descriptorBindingUpdateUnusedWhilePending),dm_vk_unused_pending,ok?"enabled":"off (bindless shaders are skipped)");}

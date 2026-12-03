@@ -42,6 +42,7 @@
 
 #include "../gfx/vkn/vkn.h"
 #include "hle_etr_vkn_policy.h"   // [4.1 27.11] the family policy table (defaults of the route B switches)
+#include "hle_etr_defaults.h"     // [defaults 3.12] etr_def_lighting_warp32
 extern "C" const char *dm_vk_shader_directory(void) __attribute__((weak));
 
 namespace {
@@ -118,7 +119,7 @@ void init() {
     { const char *e = getenv("DM_GFX_LONE_WIDE"); c.lone_wide = !(e && *e == '0'); }
     { const char *e = getenv("DM_GFX_GSCULL_FIX"); c.gscull = e ? int(strtol(e, nullptr, 0)) : 0x61; }
     { const char *e = getenv("DM_VK_NATIVE_CSREWRITE"); c.cs = e && *e ? atoi(e) : 1; }
-    { const char *e = getenv("DM_GFX_LIGHTING_WARP32"); c.lighting_warp32 = e && *e == '1'; }
+    c.lighting_warp32 = etr_def_lighting_warp32(getenv("DM_GFX_LIGHTING_WARP32")) != 0;   // [defaults 3.12] unset = 1 (=1 in every run), =0 off
     { const char *e = getenv("DM_GFX_WARP32_KEYS"); c.warp32_keys = e ? e : ""; }
     // [4.2 28.11] 3 (default) = the wide rewrite + its leader shuffles proven uniform over the control flow (ETR_SH_UNI_FLOW of
     // hle_etr_vkn_sh_spv.cpp: no run-time test, no shuffle kept); 2 = the same + the lone-lane twin for the GPU comparison; 1 = the wide

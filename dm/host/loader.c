@@ -430,6 +430,7 @@ static uint8_t *slurp(const char *path, size_t *n) {
 }
 
 #ifdef DM_GAME_ETERNAL
+#include "hle_etr_defaults.h"   // [defaults 3.12] etr_def_game_patch: unset = fwd_direct (every run had it); "0" / "" = none
 // [ETERNAL gamepatch] DM_GAME_PATCH=<name>[,<name>...] (or "all"): load-time word patches of the game's own code, applied to the RW copy
 // of main just before its text is sealed (map_image below), so an A/B needs only a dm/env line and a restart, no new patched.bin.
 // Every word's original is checked first (the tables are for update v983040 main, build id 3aaa4d3e5a1a0f88...); one mismatch skips
@@ -500,7 +501,7 @@ static int gp_wanted(const char *list, const char *name) {
 }
 // Called on the RW copy of the image (text not yet sealed); only main carries game code we patch.
 static void apply_game_patches(module_t *m) {
-    const char *list = getenv("DM_GAME_PATCH");
+    const char *list = etr_def_game_patch(getenv("DM_GAME_PATCH"));   // [defaults 3.12] unset = "fwd_direct"
     int fwd = 0;   // [2.5] fwd_direct went in
     if (strcmp(m->name, "main")) return;
     if (!list || !*list || *list == '0') goto gsdead;

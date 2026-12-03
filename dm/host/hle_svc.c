@@ -888,6 +888,7 @@ static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
 
 #ifdef DM_GAME_ETERNAL
 #include <libkern/OSCacheControl.h>
+#include "hle_etr_defaults.h"   // [defaults 3.12] etr_def_acquire_ms
 // [ETERNAL] Guest code patches applied after the modules are mapped (checked against the original instructions; skipped on mismatch).
 // 1. The shared-mode worker's job slot (main+0x32b6c70, the Run() of the LoadScreen worker V, docs/ETERNAL_PORT.md "Bink"):
 //    while (nn::os::TryWaitEvent(ev at +0x70)) { job = [+0x60]; job([+0x68]); [+0x60] = [+0x68] = 0; }
@@ -901,12 +902,14 @@ static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
 // V+0x48). The load-screen job (main+0xd44630) flushes its draw list at once (main+0x32912b8 with flush=1 -> +0x32a678c -> acquire)
 // from a job worker; when V is itself inside Run waiting for its job list (main+0x3302750), the job waits for V and V for the jobs:
 // main stays in idLoadScreen::LevelLoadCompleted() forever ("TELEPORTING", most cold boots on 30.10; Horizon-like core scheduling
-// did not avoid it). Both WaitEvent calls become nn::os::TimedWaitEvent with DM_RENDER_ACQUIRE_MS (default 2000; 0 = unpatched):
+// did not avoid it). Both WaitEvent calls become nn::os::TimedWaitEvent with DM_RENDER_ACQUIRE_MS (0 = unpatched, the default since 3.12 - was 2000):
 // a normal acquire waits for one V frame as before, the cycle costs one timeout instead of the process. On timeout the caller goes
 // on as if V had yielded (the following code clears V+0x60 and marks the context taken); V finishes its Run afterwards.
+// [defaults 3.12] unset = 0 (unpatched; hle_etr_defaults.h etr_def_acquire_ms): every run and game since 2.11 had DM_RENDER_ACQUIRE_MS=0, the
+// deadlock is gone with DM_RENDER_HANDOFF_FIX (default on), and a timeout went on as if V had yielded. DM_RENDER_ACQUIRE_MS=2000 = the old default.
 static void eternal_render_acquire_patch(module_t *m) {
-    const char *e = getenv("DM_RENDER_ACQUIRE_MS"); const long ms = e ? atol(e) : 2000;
-    if (ms <= 0) { LOG("[patch] render acquire: DM_RENDER_ACQUIRE_MS=0, not patched"); return; }
+    const long ms = etr_def_acquire_ms(getenv("DM_RENDER_ACQUIRE_MS"));
+    if (ms <= 0) { LOG("[patch] render acquire: DM_RENDER_ACQUIRE_MS=0 (the default since 3.12), not patched"); return; }
     uint8_t *b = (uint8_t *)m->base;
     // every WaitEvent of the render-context acquire / yield functions on the render thread's events (V+0x48 Run finished x3, V+0x3c8):
     // 30.10 16:51 the load-screen job waited at +0x3291f00 on V+0x3c8 once the other two had the limit

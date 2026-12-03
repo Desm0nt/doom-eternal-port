@@ -46,8 +46,13 @@ android {
         targetSdk 36
         // 跟发布版本走：versionName = 发布版本号，versionCode = 主 × 10000 + 次 × 100 + 修订（2.0.0 → 20000），只增不减，旧版才能被覆盖升级
         // Follows the release: versionName = release version, versionCode = major × 10000 + minor × 100 + patch (2.0.0 → 20000), only ever increasing so older installs upgrade in place
-        versionCode 20001
-        versionName '2.0.1'
+        // [ETERNAL release 3.12] as DOOM 2016's build.gradle: the release version from eternal/VERSION (0.1.0 ...) instead of d2r-mobile's 2.0.1;
+        // versionCode = 100000 + major x 10000 + minor x 100 + patch (0.1.0 -> 100100), above the 20001 every Eternal test APK carried, so
+        // they upgrade in place (same signing key). Other games keep 2.0.1 / 20001.
+        def relVer = project.findProperty('dmGame') == 'eternal' ? file('../eternal/VERSION').text.trim() : null
+        def relNum = relVer ? relVer.tokenize('.').collect { it as int } : null
+        versionCode relNum ? 100000 + relNum[0] * 10000 + relNum[1] * 100 + relNum[2] : 20001
+        versionName(relVer ?: '2.0.1')
         ndk { abiFilters 'arm64-v8a' }
         if (!prebuilt) externalNativeBuild { cmake {
             arguments "-DDM_GEN_DIR=${project.findProperty('dmGenDir') ?: ''}"
