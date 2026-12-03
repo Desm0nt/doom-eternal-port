@@ -42,7 +42,9 @@ enum { ETR_SHC_OFF = 0, ETR_SHC_ON = 1, ETR_SHC_VERIFY = 2 };
 enum { ETR_SHC_NR = 24, ETR_SHC_NT = 8 };   // input ranges / sampled images a draw remembers for the late check
 // why a draw cannot be checked (the census names them)
 enum { ETR_SHC_B_OK, ETR_SHC_B_INDIRECT, ETR_SHC_B_VIS, ETR_SHC_B_FSSTORE, ETR_SHC_B_GS, ETR_SHC_B_HEAP, ETR_SHC_B_TABLE, ETR_SHC_B_GPUW,
-       ETR_SHC_B_BUSY, ETR_SHC_B_BUDGET, ETR_SHC_B_ATLAS, ETR_SHC_B_PIPE, ETR_SHC_B_NORES, ETR_SHC_B_N };
+       ETR_SHC_B_BUSY, ETR_SHC_B_BUDGET, ETR_SHC_B_ATLAS, ETR_SHC_B_PIPE, ETR_SHC_B_NORES,
+       ETR_SHC_B_COPYSRC,   // [shad 3.12] the engine's page restore (rendertexcopy2ddepth) whose source offset was not found
+       ETR_SHC_B_N };
 // [Р10 3.12] what a draw reads from a range of game memory (the census names who wrote a "gpu-written" one), and who wrote a range
 enum { ETR_SHC_R_OTHER, ETR_SHC_R_UNIFORM, ETR_SHC_R_STORAGE, ETR_SHC_R_VERTEX, ETR_SHC_R_INDEX, ETR_SHC_R_N };
 enum { ETR_SHC_W_OTHER, ETR_SHC_W_DISPATCH, ETR_SHC_W_FILL, ETR_SHC_W_COPY, ETR_SHC_W_FSSTORE, ETR_SHC_W_CULL, ETR_SHC_W_N };
@@ -60,9 +62,10 @@ typedef struct etr_vkn_shc_h {
     // hashed for a draw that is not checkable anyway); samp / sr: the draw samples the atlas inside sr (a depth copy of a known region);
     // wr: the texels the draw can write (scissor and, for triangles, the viewport + 1; has_wr 0 = the page rectangle); la / lb / lbad: =2
     // only - the lanes with the GPU-written ranges hashed too (their bytes as the CPU sees them now: a frame or two old) - "would the page
-    // be kept if GPU-written ranges were trusted"; gw_*: the first GPU-written range (what read it, who wrote it, how big the written range)
+    // be kept if GPU-written ranges were trusted"; gw_*: the first GPU-written range (what read it, who wrote it, how big the written range;
+    // [shad 3.12] gw_rsize: how big the range the draw reads there)
     uint8_t fin, samp, has_wr, lbad, gw_read, gw_wmask, rk[ETR_SHC_NR];
-    VkRect2D sr, wr; uint64_t la, lb, gw_wsize, vfoot, vfull;
+    VkRect2D sr, wr; uint64_t la, lb, gw_wsize, gw_rsize, vfoot, vfull;
     uint32_t nr, nt; uint64_t lo[ETR_SHC_NR], hi[ETR_SHC_NR]; vkn_img *tex[ETR_SHC_NT]; uint32_t tseq[ETR_SHC_NT];   // the late check's inputs
 } etr_vkn_shc_h;
 void etr_vkn_shc_h_begin(etr_vkn_shc_h *h);

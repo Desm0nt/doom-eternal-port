@@ -55,12 +55,16 @@ enum { S_HELD, S_SEQ, S_PAGES, S_KEPT_PAGES, S_KEPT_DRAWS, S_REDRAWN_PAGES, S_NE
        // [Р10 3.12] who wrote the GPU-written ranges draws read; the vertex bytes read against those bound; the atlas copies; =2 with GPU bytes trusted
        S_GW_R0, S_GW_W0 = S_GW_R0 + ETR_SHC_R_N, S_GW_SZ0 = S_GW_W0 + ETR_SHC_W_N, S_VFOOT = S_GW_SZ0 + 3, S_VFULL, S_SAMP_HELD, S_SAMP_RAW, S_SAMP_WAR,
        S_SAMP_SELF, S_SAMP_PAGES, S_SAMP_KEPT, S_SAMP_EV, S_SAMP_BAR, S_SAMP_FB, S_LAG_PAGES, S_LAG_KEPT,
+       // [shad 3.12] =2, each draw on its own (no page / reference rule in the way): its whole input with the GPU-written bytes trusted equal
+       // to a draw of the previous recording's same sequence; pages whose draws all are; the size of the GPU-written range a draw reads
+       S_PD_DRAWS, S_PD_EQ, S_PD_GW, S_PD_GW_EQ, S_PD_PAGES, S_PD_PAGES_EQ, S_GR_SZ0, S_GR_SZ3 = S_GR_SZ0 + 3,
        S_EV0, S_B0 = S_EV0 + ETR_SHC_EV_N, S_N = S_B0 + ETR_SHC_B_N };
 static _Atomic uint64_t g_s[S_N], g_s_last[S_N];
 #define SADD(k, v) atomic_fetch_add_explicit(&g_s[k], (uint64_t)(v), RLX)
 static const char *const k_ev_name[ETR_SHC_EV_N] = {"draw", "outside", "barrier", "targets", "clear", "close", "vis"};
 static const char *const k_b_name[ETR_SHC_B_N] = {"ok", "indirect", "vis", "fs storage", "geometry stage", "heaps", "address table", "gpu-written",
-                                                    "registry busy", "budget", "samples the atlas", "no pipeline", "no resource"};
+                                                    "registry busy", "budget", "samples the atlas", "no pipeline", "no resource",
+                                                    "atlas copy, source not found"};
 static const char *const k_r_name[ETR_SHC_R_N] = {"other", "uniform", "storage", "vertex", "index"};
 static const char *const k_w_name[ETR_SHC_W_N] = {"other", "dispatch storage", "fill", "copy", "fragment storage", "our cull"};
 
@@ -169,7 +173,7 @@ void etr_vkn_shc_frame_end(uint64_t frame) {
 // ---------------------------------------------------------------- the context's state
 // [Р10] clr: a held depth clear of rc (to depth). [Р10 3.12] wr: the texels it can write; samp / sr: a copy reading the atlas inside sr;
 // seg: the barriers held over before it; la / lb / lok: =2 - the lanes with GPU-written bytes trusted
-typedef struct { uint64_t a, b, la, lb; VkRect2D rc, wr, sr; uint8_t ok, clr, samp, lok; uint16_t seg; float depth; } item;
+typedef struct { uint64_t a, b, la, lb; VkRect2D rc, wr, sr; uint8_t ok, clr, samp, lok, gw; uint16_t seg; float depth; } item;   // [shad 3.12] gw: read GPU-written bytes
 typedef struct { item it[MAXD]; uint32_t n; uint64_t recno, epoch; const vkn_img *atlas; uint32_t wseq; uint8_t valid; } sref;
 typedef struct { uint64_t lo[ETR_SHC_NR], hi[ETR_SHC_NR]; vkn_img *tex[ETR_SHC_NT]; uint32_t tseq[ETR_SHC_NT]; uint32_t nr, nt; } lin;
 typedef struct { uint8_t full, dirty; uint32_t nr; VkRect2D rc[EVR]; } emev;   // a write of ours (or a dirty mark: full) since the refs
@@ -235,7 +239,7 @@ void etr_vkn_shc_h_end(etr_vkn_shc_h *h) {
         uint32_t wk = 0; uint64_t wsz = 0;
         const int rh = reg_hit(h->lo[k], h->hi[k], &wk, &wsz);
         sum += h->hi[k] - h->lo[k];
-        if (rh == 1) { if (!gw) { h->gw_read = h->rk[k]; h->gw_wmask = (uint8_t)wk; h->gw_wsize = wsz; } gw = 1; }
+        if (rh == 1) { if (!gw) { h->gw_read = h->rk[k]; h->gw_wmask = (uint8_t)wk; h->gw_wsize = wsz; h->gw_rsize = h->hi[k] - h->lo[k]; } gw = 1; }
         else if (rh) busy = 1;
     }
     const int lag = g_mode == ETR_SHC_VERIFY;   // =2: the GPU-written bytes as the CPU sees them now go into la / lb (would the page be kept)
@@ -364,6 +368,23 @@ static void samp_barrier(shx *x) {
     VkMemoryBarrier m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     vkCmdPipelineBarrier(x->cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, NULL, 0, NULL);
 }
+// [shad 3.12] =2: is each held draw's whole input - the GPU-written bytes trusted as the CPU sees them now - the same as a draw's of the
+// previous recording's same sequence (any of them: order changes do not count)? The question R10 left open: the reference rule never got
+// that far (every reference dirty: the page restores went outside the cache), so "would be kept 0" said nothing about the bytes.
+static void pd_census(const shx *x, const sref *rf, const uint16_t *gof, uint32_t ng) {
+    const int prev = rf && rf->recno + 1 == x->recno && rf->n;   // (rf->it holds the last recording's items whether or not it is valid)
+    uint8_t gall[NGRP]; memset(gall, 1, sizeof gall);
+    for (uint32_t i = 0; i < x->n; i++) {
+        const item *it = &x->it[i];
+        if (it->clr) continue;
+        int eqd = 0;
+        if (prev && it->lok) for (uint32_t k = 0; k < rf->n && !eqd; k++) eqd = rf->it[k].lok && !rf->it[k].clr && rf->it[k].la == it->la && rf->it[k].lb == it->lb;
+        SADD(S_PD_DRAWS, 1); if (eqd) SADD(S_PD_EQ, 1);
+        if (it->gw) { SADD(S_PD_GW, 1); if (eqd) SADD(S_PD_GW_EQ, 1); }
+        if (!eqd) gall[gof[i] < NGRP ? gof[i] : NGRP - 1] = 0;
+    }
+    for (uint32_t g = 0; g < ng; g++) { SADD(S_PD_PAGES, 1); if (gall[g]) SADD(S_PD_PAGES_EQ, 1); }
+}
 static void decide(shx *x, int why) {
     const uint32_t n = x->n;
     if (!n) return;
@@ -384,6 +405,7 @@ static void decide(shx *x, int why) {
     int refok = ok_groups && rf && rf->valid && rf->atlas == atlas;
     if (!refok && ok_groups) SADD(S_REF_NONE, 1);
     if (refok && rf->recno + 1 != x->recno) { refok = 0; SADD(S_REF_OLD, 1); }
+    if (g_mode == ETR_SHC_VERIFY) pd_census(x, rf, gof, ng);   // [shad 3.12] (before the reference rules: lost / dirty references do not hide it)
     if (refok && __atomic_load_n(&atlas->wseq, __ATOMIC_ACQUIRE) != rf->wseq) { refok = 0; SADD(S_REF_WSEQ, 1); }   // another context / a copy / a clear wrote it
     if (refok && x->epoch - rf->epoch > NEV) { refok = 0; SADD(S_REF_OURS, 1); }
     for (uint64_t e = rf ? rf->epoch + 1 : 1; refok && e <= x->epoch; e++) if (x->ev[e % NEV].dirty) { refok = 0; SADD(S_REF_DIRTY, 1); }
@@ -543,6 +565,7 @@ int etr_vkn_shc_hold(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, vkn_img *atlas
     item *it = &x->it[i];
     it->a = h->a; it->b = h->b; it->la = h->la; it->lb = h->lb; it->rc = *rect; it->wr = wr; it->sr = h->samp ? h->sr : (VkRect2D){{0, 0}, {0, 0}};
     it->ok = h->bad == ETR_SHC_B_OK && !self; it->lok = h->lbad == ETR_SHC_B_OK && !self; it->samp = h->samp; it->seg = x->seg; it->clr = 0; it->depth = 0.0f;
+    it->gw = h->bad == ETR_SHC_B_GPUW;
     lin *l = &x->li[i]; l->nr = h->nr; l->nt = h->nt;
     memcpy(l->lo, h->lo, sizeof *l->lo * h->nr); memcpy(l->hi, h->hi, sizeof *l->hi * h->nr);
     memcpy(l->tex, h->tex, sizeof *l->tex * h->nt); memcpy(l->tseq, h->tseq, sizeof *l->tseq * h->nt);
@@ -552,6 +575,7 @@ int etr_vkn_shc_hold(int ctx, etr_vkn_rec *r, VkCommandBuffer cb, vkn_img *atlas
         SADD(S_GW_R0 + (h->gw_read < ETR_SHC_R_N ? h->gw_read : 0), 1);
         for (int w = 0; w < ETR_SHC_W_N; w++) if (h->gw_wmask >> w & 1) SADD(S_GW_W0 + w, 1);
         SADD(S_GW_SZ0 + (h->gw_wsize < (64u << 10) ? 0 : h->gw_wsize < (1u << 20) ? 1 : 2), 1);
+        SADD(S_GR_SZ0 + (h->gw_rsize < (4u << 10) ? 0 : h->gw_rsize < (64u << 10) ? 1 : h->gw_rsize < (1u << 20) ? 2 : 3), 1);   // [shad 3.12]
     }
     if (h->vfull) { SADD(S_VFOOT, h->vfoot); SADD(S_VFULL, h->vfull); }
     return 1;
@@ -595,7 +619,7 @@ int etr_vkn_shc_clear_ds(int ctx, etr_vkn_rec *r, int depth_on, float depth, int
     uint32_t db; memcpy(&db, &depth, 4);
     x->it[i].a = round1(0xc1ea4ull, db) ^ P5; x->it[i].b = rotl(round1(P3, db), 17) ^ 0xc1ea4ull;   // (the value; the page is its rectangle)
     x->it[i].rc = rc; x->it[i].ok = 1; x->it[i].clr = 1; x->it[i].depth = depth;
-    x->it[i].la = x->it[i].a; x->it[i].lb = x->it[i].b; x->it[i].lok = 1; x->it[i].wr = rc; x->it[i].samp = 0; x->it[i].seg = x->seg;   // [Р10 3.12]
+    x->it[i].la = x->it[i].a; x->it[i].lb = x->it[i].b; x->it[i].lok = 1; x->it[i].wr = rc; x->it[i].samp = 0; x->it[i].seg = x->seg; x->it[i].gw = 0;   // [Р10 3.12]
     memset(&x->it[i].sr, 0, sizeof x->it[i].sr);
     x->li[i].nr = x->li[i].nt = 0;
     SADD(S_CLR_HELD, 1);
@@ -663,6 +687,13 @@ void etr_vkn_shc_census(void) {
             (unsigned long long)D(S_SAMP_KEPT), (unsigned long long)D(S_SAMP_EV), (unsigned long long)D(S_SAMP_RAW), (unsigned long long)D(S_SAMP_WAR), (unsigned long long)D(S_SAMP_SELF),
             (unsigned long long)D(S_SAMP_BAR), (unsigned long long)D(S_SAMP_FB), (unsigned long long)D(S_LAG_KEPT), (unsigned long long)D(S_LAG_PAGES));
     }
+    if (g_mode == ETR_SHC_VERIFY || D(S_GR_SZ0) || D(S_GR_SZ0 + 1) || D(S_GR_SZ0 + 2) || D(S_GR_SZ3) || D(S_B0 + ETR_SHC_B_COPYSRC))   // [shad 3.12]
+        LOG("[vkn] shadow cache/10s [shad 3.12]: =2 each draw alone, its whole input with GPU-written bytes trusted (as the CPU sees them now): "
+            "draws %llu, equal to a draw of the previous recording's same sequence %llu (of them reading GPU-written bytes %llu, equal %llu); pages %llu, "
+            "all draws equal %llu; GPU-written range a draw reads <4 KB %llu, <64 KB %llu, <1 MB %llu, >=1 MB %llu; atlas copies with the source not found %llu",
+            (unsigned long long)D(S_PD_DRAWS), (unsigned long long)D(S_PD_EQ), (unsigned long long)D(S_PD_GW), (unsigned long long)D(S_PD_GW_EQ),
+            (unsigned long long)D(S_PD_PAGES), (unsigned long long)D(S_PD_PAGES_EQ), (unsigned long long)D(S_GR_SZ0), (unsigned long long)D(S_GR_SZ0 + 1),
+            (unsigned long long)D(S_GR_SZ0 + 2), (unsigned long long)D(S_GR_SZ3), (unsigned long long)D(S_B0 + ETR_SHC_B_COPYSRC));
     for (int k = 0; k < S_N; k++) atomic_store_explicit(&g_s_last[k], atomic_load_explicit(&g_s[k], RLX), RLX);
 }
 uint64_t etr_vkn_shc_stat(const char *name) {
@@ -677,7 +708,9 @@ uint64_t etr_vkn_shc_stat(const char *name) {
         {"gw_w_dispatch", S_GW_W0 + ETR_SHC_W_DISPATCH}, {"gw_w_copy", S_GW_W0 + ETR_SHC_W_COPY}, {"gw_w_other", S_GW_W0 + ETR_SHC_W_OTHER}, {"gw_big", S_GW_SZ0 + 2},
         {"gw_small", S_GW_SZ0}, {"vfoot", S_VFOOT}, {"vfull", S_VFULL}, {"samp_held", S_SAMP_HELD}, {"samp_raw", S_SAMP_RAW}, {"samp_war", S_SAMP_WAR},
         {"samp_self", S_SAMP_SELF}, {"samp_pages", S_SAMP_PAGES}, {"samp_kept", S_SAMP_KEPT}, {"samp_ev", S_SAMP_EV}, {"samp_bar", S_SAMP_BAR}, {"samp_fb", S_SAMP_FB},
-        {"lag_pages", S_LAG_PAGES}, {"lag_kept", S_LAG_KEPT}};
+        {"lag_pages", S_LAG_PAGES}, {"lag_kept", S_LAG_KEPT}, {"pd_draws", S_PD_DRAWS}, {"pd_eq", S_PD_EQ}, {"pd_gw", S_PD_GW}, {"pd_gw_eq", S_PD_GW_EQ},
+        {"pd_pages", S_PD_PAGES}, {"pd_pages_eq", S_PD_PAGES_EQ}, {"gr_small", S_GR_SZ0}, {"gr_64k", S_GR_SZ0 + 1}, {"gr_1m", S_GR_SZ0 + 2}, {"gr_big", S_GR_SZ3},
+        {"b_copysrc", S_B0 + ETR_SHC_B_COPYSRC}};
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, name)) return atomic_load_explicit(&g_s[t[i].k], RLX);
     return ~0ull;
 }
