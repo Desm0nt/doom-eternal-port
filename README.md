@@ -24,6 +24,18 @@ the APK from the [Releases page](../../releases/latest) (or build it with `build
 > **Snapdragon 8 Gen 2** it most likely will not be fun. Realistically only **Adreno** and **Maleoon** (Huawei) GPUs.
 > It may crash or hang in places I could not check. Read *What to expect* below.
 
+## Screenshots
+
+Captured on the phone (Xiaomi 14 Ultra, Adreno 750, Mesa Turnip), 16:9 with bars on a 20:9 screen. The counter in the
+top-left corner is the port's own FPS / frame time overlay (it can be turned off). Game text in Russian.
+
+| | |
+|---|---|
+| ![Main menu](docs/images/main_menu.jpg) | ![Fight in the ruined city](docs/images/city_fight.jpg) |
+| ![Explosion](docs/images/explosion.jpg) | ![Glory kill](docs/images/glory_kill_zombie.jpg) |
+| ![Glory kill on a demon](docs/images/glory_kill_demon.jpg) | ![Shooting in the ruins](docs/images/ruins_fight.jpg) |
+| ![Close fight](docs/images/close_fight.jpg) | ![Objective and the portal](docs/images/portal.jpg) |
+
 ## What to expect
 
 - **DOOM Eternal is a much heavier game than DOOM 2016.** An average DOOM 2016 scene issues about 2 400–3 000 draw calls
@@ -198,6 +210,8 @@ may still be used under it.
 ---
 
 ## По-русски
+
+Скриншоты — [выше](#screenshots).
 
 **DOOM Eternal Mobile — порт DOOM Eternal для Nintendo Switch на Android, настолько родной, насколько это возможно.**
 Программа игры (AArch64) исполняется прямо на процессоре телефона (без эмулятора и JIT), небольшой хост заменяет ей
