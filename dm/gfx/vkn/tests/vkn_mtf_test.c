@@ -16,6 +16,11 @@
 //             event; a waiter on another thread is released by a signal from the main thread (TSan; [Р15 3.12] signalled once it is
 //             inside its wait, opened by the poke or by the waiter's own poll of the word - never forced); a gate nobody opens is forced by a
 //             wait after gate_ms; the next begin of the buffer resets the event; the same buffers in the same order as the CPU gate;
+//   suspend   [Р27 3.12] the pause between END_FRAME's flush (its tail waits on the GPU) and the job's signal: vkn_mtf_suspend waits for the
+//             signal from another thread (opened by it, not forced), drains (the tail done, GPU idle); held: a present waits at its start, the
+//             next frame's flush submits the head and keeps the gated tail on the CPU (no GPU wait); a second suspend finds nothing; the
+//             release submits the tail with its GPU wait, the present behind it, the signal opens it; a signal that never comes: the gate set
+//             by the host after gate_wait_ms (counted), the GPU drained;
 //   prologue  recorded from 5 threads at once while frames are submitted: always first in a submit;
 //   present   the image is TRANSFER_SRC when the presenter sees it, back in its resting layout after the next submit;
 //   passes    resting layouts (every image back in rest after every submit), zero-fill at the first use (in the prologue), lazy begin,
@@ -326,6 +331,77 @@ static void test_gpu_gate(void) {
     vkn_mtf_stats_get(&s1); CHECK_EQ(s1.gg_forced - s0.gg_forced, 1); CHECK_EQ(s1.fence_timeouts - s0.fence_timeouts, 0);
     printf("gpugate: GPU-waited gates %llu, closed %.2f ms avg after their submit, max %.2f ms; mock waits behind the gate %llu\n", (unsigned long long)s1.gg_gates,
            s1.gg_gates ? s1.gg_closed_ns / 1e6 / (double)s1.gg_gates : 0.0, s1.gg_closed_max_ns / 1e6, (unsigned long long)mk_blocked_waits);
+    vkn_mtf_test_set_gpu_gate(0);
+}
+// [Р27 3.12] the pause menu in the middle of a frame: vkn_mtf_suspend between END_FRAME's QueueFlush (its tail waits on the GPU for the host
+// event) and the job's EventSignal. Before: nothing opened the gate during the pause (the game's threads stopped on the frozen clock), the GPU
+// sat in vkCmdWaitEvents until the kernel driver reset it (VK_ERROR_DEVICE_LOST, 3.12).
+typedef struct { volatile uint32_t *word; uint32_t v; int delay_us; } susp_job;
+static void *susp_signal(void *a) { const susp_job *j = a; usleep((useconds_t)j->delay_us); __atomic_store_n(j->word, j->v, __ATOMIC_RELEASE); vkn_mtf_poke(); return NULL; }
+static _Atomic int g_sp_done; static _Atomic uint64_t g_sp_serial;
+static void *susp_present(void *a) {
+    (void)a;
+    atomic_store(&g_sp_serial, vkn_mtf_present(g_win->img, g_win->d.format, 64, 32, g_win->d.levels, g_win->d.layers, vkn_rp_rest(g_win), NULL, 1));
+    atomic_store(&g_sp_done, 1); return NULL;
+}
+static void test_suspend(void) {
+    extern void vkn_mtf_test_set_gpu_gate(int);
+    static volatile uint32_t word = 900;
+    vkn_mtf_test_set_gpu_gate(1);
+    vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    vkn_mtf_susp_report r;
+    // 1. the pause lands between the flush and the signal; the job still runs (the clock freezes after the suspend) and signals 3 ms later
+    gg_frame(0, &word, word + 1); vkn_mtf_flush();
+    const uint64_t tail0 = g_slot_serial[NCTX - 1][0];
+    CHECK(!vkn_mtf_done(tail0));                                               // the GPU waits at the gate
+    susp_job j = {&word, word + 1, 3000}; pthread_t tj; pthread_create(&tj, NULL, susp_signal, &j);
+    const uint64_t t0 = vkn_now_ns();
+    CHECK_EQ(vkn_mtf_suspend(1, 200, &r), 0);
+    const uint64_t dt0 = vkn_now_ns() - t0;
+    pthread_join(tj, NULL);
+    CHECK(vkn_mtf_suspended());
+    CHECK_EQ(r.gates_closed, 1); CHECK_EQ(r.gates_signal, 1); CHECK_EQ(r.gates_forced, 0); CHECK(r.idle); CHECK(r.subs_drained >= 1);
+    CHECK(vkn_mtf_done(tail0));                                                 // nothing of ours left on the GPU
+    CHECK(dt0 < 190000000ull);                                                  // the signal opened it, not the 200 ms cap
+    // 2. held: a present waits at its start (the frame boundary); the next frame's flush submits its head, its gated tail stays on the CPU
+    atomic_store(&g_sp_done, 0); pthread_t tp; pthread_create(&tp, NULL, susp_present, NULL);
+    { const uint64_t tw = vkn_now_ns(); vkn_mtf_stats sw;   // (the present thread inside its wait: TSan may start it late)
+      for (;;) { vkn_mtf_stats_get(&sw); if (sw.susp_pres_waits > s0.susp_pres_waits || vkn_now_ns() - tw > 5000000000ull) break; usleep(100); }
+      CHECK_EQ(sw.susp_pres_waits - s0.susp_pres_waits, 1); }
+    const int sub0 = mk_submits;
+    gg_frame(1, &word, word + 1); vkn_mtf_flush();
+    CHECK_EQ(mk_submits - sub0, 1);                                             // the head only
+    CHECK(vkn_mtf_wait(g_slot_serial[NCTX - 2][1], UINT64_MAX));                // it finishes
+    CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][1]));                           // the tail: listed, not on the GPU
+    usleep(20000); CHECK(!atomic_load(&g_sp_done));                             // the present still waits for the release
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.gg_gates - s0.gg_gates, 1); CHECK_EQ(s1.susp_cpu_gates - s0.susp_cpu_gates, 1); CHECK_EQ(s1.gate_forced - s0.gate_forced, 0);
+    // a second suspend (the exit from the held pause menu): no GPU-waited gate, nothing in flight
+    CHECK_EQ(vkn_mtf_suspend(1, 200, &r), 0); CHECK_EQ(r.gates_closed, 0); CHECK_EQ(r.pres_waited, 0); CHECK(r.idle);
+    // 3. the release: the tail goes to the GPU with its GPU wait (as before the pause), the present right after it; the signal opens it
+    CHECK_EQ(vkn_mtf_suspend(0, 0, &r), 0); CHECK_EQ(r.released, 1); CHECK(!vkn_mtf_suspended());
+    __atomic_store_n(&word, word + 1, __ATOMIC_RELEASE); vkn_mtf_poke();
+    pthread_join(tp, NULL); CHECK(atomic_load(&g_sp_done));
+    const uint64_t ps = atomic_load(&g_sp_serial);
+    CHECK(ps > g_slot_serial[NCTX - 1][1]);                                     // queued behind the tail
+    CHECK(vkn_mtf_wait(ps, UINT64_MAX)); CHECK(vkn_mtf_done(g_slot_serial[NCTX - 1][1]));
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(s1.gg_gates - s0.gg_gates, 2); CHECK_EQ(s1.gg_forced - s0.gg_forced, 0); CHECK_EQ(s1.susp_gg_forced - s0.susp_gg_forced, 0);
+    CHECK_EQ(s1.susp - s0.susp, 2); CHECK_EQ(s1.susp_released - s0.susp_released, 1); CHECK_EQ(s1.susp_not_idle - s0.susp_not_idle, 0);
+    // 4. the job never signals (frozen before it could): the suspend sets the gate by the host after gate_wait_ms (red, counted), the GPU drains
+    vkn_mtf_stats_get(&s0);
+    gg_frame(0, &word, word + 1000); vkn_mtf_flush();
+    CHECK(!vkn_mtf_done(g_slot_serial[NCTX - 1][0]));
+    const uint64_t t1 = vkn_now_ns();
+    CHECK_EQ(vkn_mtf_suspend(1, 20, &r), 0);
+    const uint64_t dt1 = vkn_now_ns() - t1;
+    CHECK_EQ(r.gates_closed, 1); CHECK_EQ(r.gates_forced, 1); CHECK_EQ(r.gates_signal, 0); CHECK(r.idle);
+    CHECK(dt1 >= 19000000ull && dt1 < 1000000000ull);
+    const vkn_mtf_susp_report r4 = r;
+    CHECK(vkn_mtf_done(g_slot_serial[NCTX - 1][0]));
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.susp_gg_forced - s0.susp_gg_forced, 1); CHECK_EQ(s1.fence_timeouts - s0.fence_timeouts, 0);
+    CHECK_EQ(vkn_mtf_suspend(0, 0, &r), 0); CHECK_EQ(r.released, 0);
+    printf("suspend: signal during the suspend %.2f ms; no signal: gate %.2f ms, drain %.2f ms, %.2f ms in all (cap 20 ms)\n", dt0 / 1e6, r4.gate_ms, r4.drain_ms, dt1 / 1e6);
     vkn_mtf_test_set_gpu_gate(0);
 }
 static void test_present(void) {
@@ -1045,6 +1121,7 @@ int main(void) {
     test_early_ring();
     test_gate();
     test_gpu_gate();   // [pres 27.11]
+    test_suspend();    // [Р27 3.12]
     test_present();
     test_prologue();
     test_rules();

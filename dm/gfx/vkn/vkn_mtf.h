@@ -103,6 +103,27 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg);
 // goes to TRANSFER_SRC, the presenter shows it, the prologue takes it back to `rest`. crop {x, y, w, h} (NULL / zero size = all).
 // Returns the item serial covering the present's own submission (the acquire sync of this image; 0 = failed / no presenter).
 uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval);
+// [Р27 3.12] Suspend / resume (the pause menu, the app in the background, the exit: the port's dm_gfx_suspend), "as the Switch does": the game
+// stops at a frame boundary and the GPU holds no work that waits for the CPU. on = 1: from now on a present waits at its start until on = 0
+// (a present already past its start finishes; the suspend waits for it), and a closed event gate is never submitted as a GPU wait (the CPU
+// gate instead, its rules unchanged: submitted when its word holds the value / forced by a wait after gate_ms) - nothing new can leave the GPU
+// waiting for a host signal while the game's threads stop on the frozen clock; GPU-waited gates already submitted and still closed wait for
+// their signal (the game still runs until the caller freezes it) up to gate_wait_ms, then they are set by the host (counted, red); then every
+// submit in flight is waited for (bounded: 2 s, then red). on = 0: presents go on, gates go to the GPU again, the items that waited behind
+// a gate during the suspend are submitted (nothing is made again). Twice on = 1: the second drains again. From any thread that holds no lock
+// of vkn_mtf's (the port: its dm-hold / lifecycle / exit threads). The report (may be NULL): what this call did.
+typedef struct vkn_mtf_susp_report {
+    uint32_t pres_waited;       // presents in flight at the start (waited for)
+    uint32_t gates_closed;      // GPU-waited gates submitted and closed at the start
+    uint32_t gates_signal;      // of them: opened by their word (the signal / a poll) while the suspend waited
+    uint32_t gates_forced;      // of them: set by the host after gate_wait_ms
+    uint32_t subs_drained;      // submits in flight waited for
+    int idle;                   // 1 = nothing of ours in flight on the GPU at the end (or no device / the device lost)
+    double gate_ms, drain_ms, total_ms;   // the gate wait, the fence drain, the whole call
+    uint32_t released;          // on = 0: items submitted at the release (they waited behind a gate)
+} vkn_mtf_susp_report;
+int vkn_mtf_suspend(int on, uint32_t gate_wait_ms, vkn_mtf_susp_report *rep);
+int vkn_mtf_suspended(void);   // 1 = between vkn_mtf_suspend(1) and (0)
 
 // [2.13] Why a vkQueueSubmit happened (vkn_mtf_stats.submits_by / gate_forced_by): the engine's QueueFlush, the event signal that opened a
 // gate (the gated tail of the frame), a present (its pump of what was queued / its own transition buffer), a wait on a serial not
@@ -137,6 +158,10 @@ typedef struct vkn_mtf_stats {
     // [5.5f.1 2.12] submits counted finished by a device loss (VK_ERROR_DEVICE_LOST anywhere: a latch); [5.5f.2] vkn_mtf_gate_tick calls (the
     // presenter's GPU waits without the queue lock). fence_timeouts above: submits not finished after the cap - still held, never done
     uint64_t fence_lost, gate_ticks;
+    // [Р27 3.12] vkn_mtf_suspend: suspends, presents that waited at their start during one, gated buffers kept on the CPU gate because of one
+    // (each counted once), GPU-waited gates set by the host at a suspend (their signal did not come within gate_wait_ms), submits drained,
+    // suspends that ended with work still on the GPU (the drain cap), items submitted at the release
+    uint64_t susp, susp_pres_waits, susp_cpu_gates, susp_gg_forced, susp_drained, susp_not_idle, susp_released;
 } vkn_mtf_stats;
 // [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
 // carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,

@@ -1332,12 +1332,18 @@ static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
 static int g_susp, g_inflight_api;
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); }
 static void gfx_leave(void) { pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
+// [ETERNAL Р27 3.12] route B (DM_VK_NATIVE=1) submits and presents through its own entries (hle_etr_vkn_frame.c), never through gfx_enter
+// above, and has no translator queue: x_drain / mtl_drain are a no-op there ("mtl_drain reached the translator's door", red) and nothing
+// stopped its frame. etr_vkn_gfx_suspend (weak; 1 = route B held / released it: its presents wait, its GPU-waited gates are opened, its
+// submits drained - vkn_mtf_suspend) takes the translator's place; DM_VK_NATIVE_HOLD=0 = as before.
+int etr_vkn_gfx_suspend(int on) __attribute__((weak));
 void dm_gfx_suspend(int on) {
     pthread_mutex_lock(&g_susp_mu);
     g_susp = on != 0;
     if (on) while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
     else pthread_cond_broadcast(&g_susp_cv);
     pthread_mutex_unlock(&g_susp_mu);
+    if (etr_vkn_gfx_suspend && etr_vkn_gfx_suspend(on)) { if (on) LOG("[nvn] 图形挂起：在途 GPU 工作已清空（路径 B）"); else LOG("[nvn] 图形恢复（路径 B）"); return; }
     if (on) { x_drain(); mtl_drain(); LOG("[nvn] 图形挂起：在途 GPU 工作已清空"); } else LOG("[nvn] 图形恢复");
 }
 // 一条实时线程的声明状态：游戏主线程（取图处）与翻译线程（帧边界）各一份，按各自每帧 CPU 自动调整（见 set_time_constraint_comp）

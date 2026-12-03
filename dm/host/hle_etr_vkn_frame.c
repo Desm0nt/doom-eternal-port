@@ -55,6 +55,14 @@
 //                         order, same images; prologue entries recorded between the flush and the signal now run after the tail (census
 //                         "behind a closed gate"; the StreamUpload job's own fills already did: they are made when it returns). 0 = the CPU gate
 //                         (the present loops in 0.2 ms sleeps until the signal, the tail is a second vkQueueSubmit at the signal).
+//   DM_VK_NATIVE_HOLD [Р27 3.12] 1 (default): the pause menu / the background / the exit (gfx/nvn/hle_nvn.c dm_gfx_suspend -> etr_vkn_gfx_suspend
+//                         below -> vkn_mtf_suspend) stop route B's frame "as the Switch does": presents wait at their start until the release (the
+//                         frame boundary; the HLE's gfx_enter never saw route B's entries), no closed gate goes to the GPU as a GPU wait while
+//                         held, END_FRAME's GPU-waited gate already submitted waits for its signal (the game still runs: the clock freezes after
+//                         this) up to DM_VK_NATIVE_HOLD_GATE_MS (200), then the host sets it (red), and every submit in flight finishes - before
+//                         the clock stops. Before (3.12, three crashes): a pause between the QueueFlush and the job's EventSignal left the GPU in
+//                         vkCmdWaitEvents for the whole pause; the kernel driver's 2 s hang timeout reset it: VK_ERROR_DEVICE_LOST. The translator's
+//                         drain (x_drain / mtl_drain: a no-op on route B, a red line) is not called. 0 = as before.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
@@ -110,6 +118,7 @@ static int g_recid = 1;                 // [С4/1] DM_VK_NATIVE_RECID: 1 = the c
 static etr_vkn_rec g_rec[ETR_CTX_REC];   // [P3] the 13 + the chunk recorders (hle_etr_vkn_parrec.c)
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static int g_nowait = 1;   // [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT
+static int g_hold = 1, g_hold_gate_ms = 200;   // [Р27 3.12] DM_VK_NATIVE_HOLD, DM_VK_NATIVE_HOLD_GATE_MS
 // [5.15з 2.12] DM_VK_NATIVE_PARREC_VISBEGIN=1 (default): a chunk recorder's visibility begin (the counter's feedback of the slot's last
 // recording - hle_etr_vkn_pre2.c, ~1400 records a shading chunk - the HiZ flags, the counter's arm dispatch) runs on the chunk's own thread
 // at its start (etr_vkn_rec_chunk_start, hle_etr_vkn_parrec.c run_chunk), the chunks at once, instead of one after the other on the
@@ -505,6 +514,21 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
 
+// ---- [Р27 3.12] the suspend of route B's frame (gfx/nvn/hle_nvn.c dm_gfx_suspend: hle_hold.c's pause menu and background, hle_lifecycle.c's
+// exit). 1 = done here (the HLE skips the translator's drain), 0 = not route B's (not installed / DM_VK_NATIVE_HOLD=0): the HLE's way.
+int etr_vkn_gfx_suspend(int on);
+int etr_vkn_gfx_suspend(int on) {
+    if (!g_on || !g_hold) return 0;
+    vkn_mtf_susp_report r;
+    vkn_mtf_suspend(on, (uint32_t)g_hold_gate_ms, &r);
+    if (on) LOG("%s[vkn] hold [Р27]: route B held at the frame boundary in %.1f ms (presents wait for the release; no gate goes to the GPU as a GPU wait): "
+                "presents in flight %u; GPU-waited gates closed %u (opened by their signal %u, set by the host %u; %.1f ms); submits drained %u in %.1f ms; GPU %s",
+                r.gates_forced || !r.idle ? RED : "", r.total_ms, r.pres_waited, r.gates_closed, r.gates_signal, r.gates_forced, r.gate_ms, r.subs_drained, r.drain_ms,
+                r.idle ? "idle" : "NOT idle (work in flight after the cap)");
+    else LOG("[vkn] hold [Р27]: route B released in %.1f ms (%u buffers that waited behind a gate submitted now)", r.total_ms, r.released);
+    return 1;
+}
+
 // ---- install ----
 static int env_int(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
 int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
@@ -522,6 +546,8 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_nowait = env_int("DM_VK_NATIVE_PRESENT_NOWAIT", 1) != 0;   // [pres 27.11]
     g_chunk_vis = env_int("DM_VK_NATIVE_PARREC_VISBEGIN", 1) != 0;   // [5.15з 2.12]
     g_cbh_on = env_int("DM_VK_NATIVE_RECCUR", 1) != 0;                // [5.15з 2.12]
+    g_hold = env_int("DM_VK_NATIVE_HOLD", 1) != 0;                     // [Р27 3.12]
+    g_hold_gate_ms = env_int("DM_VK_NATIVE_HOLD_GATE_MS", 200); if (g_hold_gate_ms <= 0) g_hold_gate_ms = 200;
     const vkn_mtf_cfg cfg = {.nctx = ETR_CTX_ALL, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
                              .gpu_gate = g_nowait};
     if (vkn_mtf_init(&cfg)) return -1;
@@ -542,12 +568,14 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_on = 1;
     LOG("%s[vkn] frame (package 2.1): %u native entries (begin / end / submit / fences / flush / waits / event wait / acquire / present) + EventSignal alongside; "
         "DM_VK_NATIVE_SUBMIT=%d (%s), DM_VK_NATIVE_GATE_MS=%d; [2.13] DM_VK_NATIVE_FENCEMARK=%d (%s), DM_VK_NATIVE_PRESENT_REST=%d (%s); "
-        "[С4/1] DM_VK_NATIVE_RECID=%d (%s); [pres] DM_VK_NATIVE_PRESENT_NOWAIT=%d (%s)", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
+        "[С4/1] DM_VK_NATIVE_RECID=%d (%s); [pres] DM_VK_NATIVE_PRESENT_NOWAIT=%d (%s); [Р27] DM_VK_NATIVE_HOLD=%d (%s), DM_VK_NATIVE_HOLD_GATE_MS=%d", bad ? RED : "", (unsigned)(sizeof k_nat / sizeof k_nat[0]), g_submit,
         g_submit ? "one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush" : "one vkQueueSubmit per buffer, as the game", g_gate_ms,
         g_fmark, g_fmark ? "CommandBufferFenceSync signals where it stands in the buffer: a VkEvent" : "at the end of its submit", g_prest,
         g_prest ? "the presenter takes the image from its resting layout, no submit of ours" : "a transition submit a present",
         g_recid, g_recid ? "a recording = command buffer + its serial: bindings bound again in every recording" : "a recording = its command buffer only (the 26.11 crash; the compute guard rebinds)",
-        g_nowait, g_nowait ? "END_FRAME's event wait on the GPU (VkEvent set at EventSignal), the present never waits for it" : "the CPU gate: the present waits for the signal");
+        g_nowait, g_nowait ? "END_FRAME's event wait on the GPU (VkEvent set at EventSignal), the present never waits for it" : "the CPU gate: the present waits for the signal",
+        g_hold, g_hold ? "a pause / the background / the exit stop route B at the frame boundary, its GPU-waited gate opened and its submits drained before the clock stops" : "the translator's drain, as before (route B's frame is not stopped)",
+        g_hold_gate_ms);
     return bad ? -1 : 0;
 }
 
@@ -598,6 +626,13 @@ void etr_vkn_frame_census(void) {
             (unsigned long long)(s.gg_fallback - p.gg_fallback), (unsigned long long)(s.presents_waited - p.presents_waited), (double)(s.present_gate_ns - p.present_gate_ns) / n / 1e6,
             (unsigned long long)(s.gg_pro_behind - p.gg_pro_behind));
     }
+    if (s.susp != p.susp || s.susp_pres_waits != p.susp_pres_waits || s.susp_cpu_gates != p.susp_cpu_gates || s.susp_gg_forced != p.susp_gg_forced || s.susp_not_idle != p.susp_not_idle)
+        LOG("%s[vkn] hold/10s [Р27]: DM_VK_NATIVE_HOLD=%d; suspends %llu (since start %llu): presents that waited for the release %llu, gated buffers kept on the CPU gate %llu, "
+            "GPU-waited gates set by the host (no signal in %d ms) %llu, submits drained %llu, suspends with work left on the GPU %llu, buffers submitted at the release %llu",
+            s.susp_gg_forced != p.susp_gg_forced || s.susp_not_idle != p.susp_not_idle ? RED : "", g_hold, (unsigned long long)(s.susp - p.susp), (unsigned long long)s.susp,
+            (unsigned long long)(s.susp_pres_waits - p.susp_pres_waits), (unsigned long long)(s.susp_cpu_gates - p.susp_cpu_gates), g_hold_gate_ms,
+            (unsigned long long)(s.susp_gg_forced - p.susp_gg_forced), (unsigned long long)(s.susp_drained - p.susp_drained), (unsigned long long)(s.susp_not_idle - p.susp_not_idle),
+            (unsigned long long)(s.susp_released - p.susp_released));
     {   // [fps 29.11] the counter's CPU time
         static uint64_t pw, pww, pfr, pnf;
         const uint64_t w = atomic_load(&c_cpu_win), ww = atomic_load(&c_cpu_waits), fr = atomic_load(&c_cpu_frames), nf = atomic_load(&c_cpu_nofl), dfr = fr - pfr;

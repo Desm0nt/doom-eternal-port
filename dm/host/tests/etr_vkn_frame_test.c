@@ -21,12 +21,16 @@
 //             2 s (an acquire's pace sleep of up to a period lies between the flush and the present), every gate held at the flush and
 //             opened by its word (gated_flushes 12, forced 0), whichever thread saw it; a lock cycle between the present's wait and the
 //             signal still forces the gate (counted) or trips the alarm.
+//   hold      [Р27 3.12] the pause menu between frame 2's QueueFlush and its job's EventSignal (etr_vkn_gfx_suspend, the door of the HLE's
+//             dm_gfx_suspend): the gate opened by the signal, the GPU drained, the present waits for the release, the game goes on;
+//             hold_frozen: no signal - the gate set by the host after DM_VK_NATIVE_HOLD_GATE_MS (red); hold0: =0 leaves it to the HLE.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <math.h>
 #include "../../gfx/vkn/tests/vkn_mock_vk.h"
+#include <stdatomic.h>   // [Р27]
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../hle.h"
@@ -460,6 +464,68 @@ static void run_marks0(void) {   // DM_VK_NATIVE_FENCEMARK=0: the 2.1 rule (done
     vkn_mtf_stats s; vkn_mtf_stats_get(&s); CHECK(s.marks == 0);
     CHECK(mk_val_errors == 0 && mk_errors == 0);
 }
+// ---- [Р27 3.12] the pause menu in the middle of a frame through the HLE's door (gfx/nvn/hle_nvn.c dm_gfx_suspend -> etr_vkn_gfx_suspend):
+// frame 2's QueueFlush is done (END_FRAME's tail waits on the GPU for its event), the job's EventSignal comes 3 ms later on its own thread (the
+// clock is not frozen yet) - the suspend returns with the gate opened by that signal and the GPU drained; held, the frame's present waits on
+// another thread until the release; frames 3..5 go on with the same objects. run_hold_frozen: the job never signals (frozen on the clock):
+// the gate set by the host after DM_VK_NATIVE_HOLD_GATE_MS (red), the GPU drained, the game goes on after the release. run_hold0:
+// DM_VK_NATIVE_HOLD=0 leaves it to the HLE (the translator's drain, as before).
+int etr_vkn_gfx_suspend(int on);
+typedef struct { uint32_t v; int delay_us; } hjob;
+static void *hold_signal(void *a) { const hjob *j = a; usleep((useconds_t)j->delay_us); evsig(&g_event, j->v); return NULL; }
+static _Atomic int g_hp_done;
+static void *hold_present(void *a) { (void)a; present(&g_win, acquire(&g_win, &g_acq_sync)); atomic_store(&g_hp_done, 1); return NULL; }
+static void hold_to_flush(int f) {   // frame_nowait up to its QueueFlush
+    const int slot = f & 1;
+    for (int c = 0; c < CTX_N; c++) { CHECK(swait(&g_slot_sync[c][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); begin(cbuf(c, slot)); }
+    for (int c = 0; c < CTX_N; c++) record(c, f);
+    waitev(cbuf(CTX_N - 1, slot), &g_event, ++g_event_n);
+    for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
+    qfence(&g_frame_sync[slot]); flush();
+    CHECK(swait(&g_slot_sync[CTX_N - 1][slot], 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);   // END_FRAME: the GPU waits at its gate
+}
+static void hold_case(int signal_ms) {
+    setup(NULL);
+    alarm(20);   // a deadlock kills the child (exit 99)
+    for (int f = 0; f < 2; f++) frame_nowait(f, 1, 1);
+    hold_to_flush(2);
+    pthread_t tj = 0; hjob j = {g_event_n, signal_ms * 1000};
+    if (signal_ms >= 0) pthread_create(&tj, NULL, hold_signal, &j);
+    CHECK(etr_vkn_gfx_suspend(1) == 1);
+    if (signal_ms >= 0) pthread_join(tj, NULL);
+    CHECK(swait(&g_slot_sync[CTX_N - 1][0], 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);   // drained: nothing of ours on the GPU
+    CHECK(vkn_mtf_suspended());
+    atomic_store(&g_hp_done, 0); pthread_t tp; pthread_create(&tp, NULL, hold_present, NULL);
+    usleep(30000); CHECK(!atomic_load(&g_hp_done));                                           // the frame's present waits for the release
+    if (signal_ms < 0) evsig(&g_event, g_event_n);                                            // (the frozen job's signal, late: its gate is set already)
+    CHECK(etr_vkn_gfx_suspend(0) == 1);
+    pthread_join(tp, NULL); CHECK(atomic_load(&g_hp_done)); CHECK(!vkn_mtf_suspended());
+    for (int f = 3; f < 6; f++) frame_nowait(f, 1, 1);
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    alarm(0);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.susp == 1 && s.susp_not_idle == 0 && s.susp_pres_waits == 1 && s.presents_rest == 6 && s.fence_timeouts == 0 && s.submit_fail == 0);
+    CHECK(signal_ms >= 0 ? s.susp_gg_forced == 0 && s.gg_forced == 0 : s.susp_gg_forced == 1 && s.gg_forced == 1);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_hold(void) { hold_case(3); }
+static void run_hold_frozen(void) { setenv("DM_VK_NATIVE_HOLD_GATE_MS", "30", 1); hold_case(-1); }
+static void run_hold0(void) {   // the old way: nothing stops route B - the pause leaves END_FRAME's tail waiting on the GPU (the 3.12 crash)
+    setenv("DM_VK_NATIVE_HOLD", "0", 1);
+    setup(NULL);
+    for (int f = 0; f < 2; f++) frame_nowait(f, 1, 1);
+    hold_to_flush(2);
+    CHECK(etr_vkn_gfx_suspend(1) == 0);
+    usleep(60000);   // the "pause": 3 x DM_VK_NATIVE_GATE_MS, nobody polls (no stats call below polls the GPU)
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.susp == 0 && s.gg_gates == 3 && s.gg_open_poke + s.gg_open_poll + s.gg_forced == 2);   // one gate still closed on the GPU
+    fprintf(stderr, "hold0: GPU-waited gates still closed after a 60 ms pause: %llu\n", (unsigned long long)(s.gg_gates - s.gg_open_poke - s.gg_open_poll - s.gg_forced));
+    evsig(&g_event, g_event_n); CHECK(etr_vkn_gfx_suspend(0) == 0);
+    present(&g_win, acquire(&g_win, &g_acq_sync));
+    CHECK(swait(&g_frame_sync[0], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -507,6 +573,14 @@ int main(void) {
     CHECK(run(run_marks, "run_marks", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=1 (CommandBufferFenceSync signals where it stands");
     HAS("set at the fence 3, at the end of the buffer (fenced in a pass) 3"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     CHECK(run(run_marks0, "run_marks0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_FENCEMARK=0 (at the end of its submit)");
+    // [Р27 3.12] the pause in the middle of a frame
+    CHECK(run(run_hold, "run_hold", out, sizeof out) == 0); HAS("DM_VK_NATIVE_HOLD=1 (a pause / the background / the exit stop route B at the frame boundary");
+    HAS("[vkn] hold [Р27]: route B held at the frame boundary in "); HAS("GPU-waited gates closed 1 (opened by their signal 1, set by the host 0;"); HAS("; GPU idle");
+    HAS("[vkn] hold [Р27]: route B released in "); HAS("[vkn] hold/10s [Р27]: DM_VK_NATIVE_HOLD=1; suspends 1"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(strstr(out, RED "[vkn] hold") == NULL);
+    CHECK(run(run_hold_frozen, "run_hold_frozen", out, sizeof out) == 0); HAS("GPU-waited gates closed 1 (opened by their signal 0, set by the host 1;");
+    HAS(RED "[vkn] mtf: the GPU-waited event gate of context 12"); HAS(": the suspend - its signal did not come"); HAS("; GPU idle"); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    CHECK(run(run_hold0, "run_hold0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_HOLD=0 (the translator's drain, as before"); HAS("hold0: GPU-waited gates still closed after a 60 ms pause: 1");
     CHECK(run(run_paced, "run_paced", out, sizeof out) == 0); HAS("[vkn] pace: DM_VK_NATIVE_PACE=1"); HAS("[vkn] pace/10s: presents 12"); HAS("paced: 12 frames in ");   // [pace 26.11]
     CHECK(strstr(out, "VAL 0 MK 0") != NULL); { const char *p_ = strstr(out, "paced: 12 frames in "); if (p_) printf("  %.30s\n", p_); }
     if (g_fails) { printf("etr_vkn_frame_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
