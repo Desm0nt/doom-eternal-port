@@ -3346,7 +3346,20 @@ static int shc_try(dctx *c, etr_vkn_rec *r, int i, VkCommandBuffer cb, const uin
         wr = (VkRect2D){{(int32_t)vx0, (int32_t)vy0}, {(uint32_t)(vx1 - vx0), (uint32_t)(vy1 - vy0)}};
     }
     VkRect2D sr; const int have_sr = copy && shc_copy_src(g, rs, &wr, W, H, &sr);
-    if (copy && !have_sr) { etr_vkn_shc_dirty(i, ETR_SHC_B_ATLAS); return 0; }   // (the offset not readable: as before)
+    if (copy && !have_sr) {   // (the offset not readable: as before) [shad 3.12] its own reason + the program's bindings once (s70: no copy was ever held)
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, RLX)) {
+            char t[640]; int o = 0; t[0] = 0;
+            for (uint32_t k = 0; rs && k < rs->nd && (int)k < g->nb && o < (int)sizeof t - 64; k++) {
+                o += snprintf(t + o, sizeof t - (size_t)o, "%s#%u src %u stage %u slot %u type %d range %llu", k ? "; " : "", k, (unsigned)g->b[k].source, (unsigned)g->bst[k],
+                              (unsigned)g->b[k].slot, (int)g->b[k].type, (unsigned long long)rs->d[k].range);
+                if (rs->d[k].src && rs->d[k].range >= 8) { float f[2]; memcpy(f, rs->d[k].src, sizeof f); o += snprintf(t + o, sizeof t - (size_t)o, " (%.1f, %.1f)", f[0], f[1]); }
+            }
+            LOG("[vkn] shadow cache [shad 3.12]: the page restore %016llx - its source offset (c3[0].xy: uniform, fragment stage, slot 3) not found; bindings: %s",
+                (unsigned long long)g->skey[4], o ? t : "-");
+        }
+        etr_vkn_shc_dirty(i, ETR_SHC_B_COPYSRC); return 0;
+    }
     etr_vkn_shc_h h; shc_sig(c, i, g, rs, ims, atlas, q, prim, itype, count, ib, isz, ns, have_sr ? &sr : NULL, &h);
     if (etr_vkn_shc_h_wrect) etr_vkn_shc_h_wrect(&h, &wr);
     if (!etr_vkn_shc_hold(i, r, cb, atlas, q, &h, &rect)) return 0;
