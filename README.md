@@ -49,7 +49,7 @@ the APK from the [Releases page](../../releases/latest) (or build it with `build
 |---|---|
 | **Adreno** (Snapdragon) | expected to work; tested on Adreno 750. The APK carries its own Mesa Turnip driver build and uses it by default ([drivers/README.md](drivers/README.md)) |
 | **Maleoon** (Huawei) | expected to work |
-| **Mali**, **PowerVR**, **Xclipse** (Samsung) | **not promised.** Getting the game even barely playable took a lot of optimisation tricks that lean on the GPU and its driver forgiving everything; Adreno and Maleoon do, these are much pickier. Expect artifacts, crashes or no start at all. GPUs without BC textures get them converted to ASTC on the GPU while loading, so there is nothing extra to copy |
+| **Mali**, **PowerVR**, **Xclipse** (Samsung) | **not promised.** Getting the game even barely playable took a lot of optimisation tricks that lean on the GPU and its driver forgiving everything; Adreno and Maleoon do, these are much pickier. Expect artifacts, crashes or no start at all. Of course, I tried to add fixes for the known problem areas, but the optimizations most likely created many new ones. |
 
 If something does not work, [open an issue](../../issues) and attach the log (see *Logs* below), your phone model,
 GPU and Android version, and where it happens. You are my only testers.
@@ -244,7 +244,7 @@ Vulkan-рендер вырос из рендера DOS2, а оболочка, д
 |---|---|
 | **Adreno** (Snapdragon) | должно работать; проверено на Adreno 750. В APK свой драйвер Mesa Turnip, он включён по умолчанию ([drivers/README.md](drivers/README.md)) |
 | **Maleoon** (Huawei) | должно работать |
-| **Mali**, **PowerVR**, **Xclipse** (Samsung) | **не обещаю.** Чтобы игра хоть как-то шла, понадобилось много оптимизационного шаманства, которое опирается на всеядность видеокарты и драйвера: Adreno и Maleoon прощают всё, эти — гораздо привередливее. Ждите артефактов, падений или того, что игра не запустится вовсе. Где нет BC-текстур, они переводятся в ASTC на видеокарте при загрузке, так что ничего дополнительно копировать не нужно |
+| **Mali**, **PowerVR**, **Xclipse** (Samsung) | **не обещаю.** Чтобы игра хоть как-то шла, понадобилось много оптимизационного шаманства, которое опирается на всеядность видеокарты и драйвера: Adreno и Maleoon прощают всё, эти — гораздо привередливее. Ждите артефактов, падений или того, что игра не запустится вовсе. Конечно, я постарался добавить исправления для известных проблемных мест, но оптимизации, скорее всего, создали много новых. |
 
 Если что-то не работает — [откройте issue](../../issues) и приложите лог
 (`Android/data/org.doometernal.port/files/dm/boot.log` во внутренней памяти телефона; с ПК по USB эта папка обычно видна,
