@@ -61,6 +61,13 @@ uint64_t front_game_res(int docked) {
     }
     return docked ? 900ull << 32 | 1600 : 720ull << 32 | 1280;
 }
+// [ETERNAL wide 3.12] The game view's size, landscape (the long side first), also narrower than 16:9 (hle_etr_wide.c: DM_ETERNAL_ASPECT=auto).
+// DmActivity hands the view's size (nativeSurface) before nativeStart, and only once the view has one.
+int front_screen_size(int *w, int *h) {
+    int a = atomic_load(&g_screen_w), b = atomic_load(&g_screen_h);
+    if (a < b) { const int t = a; a = b; b = t; }
+    *w = a; *h = b; return a > 0 && b > 0;
+}
 
 #ifdef DM_GAME_DOOM
 // ---------------- [DOOM] game controllers ----------------

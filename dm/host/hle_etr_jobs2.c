@@ -101,7 +101,7 @@ int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t counters, uin
     return N;
 }
 // The priority table lookup at job creation (26 words). Entry from 0x2d17200: x1 = the declaration, w2 = the priority; x9-x17 free.
-int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t tab) {
+int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t tab, int lse) {
     enum { L_LOOP = 5, L_HIT = 11, L_DONE = 15, A_TAB = 22, A_BACK = 24, N = 26 };
     if (cap < N) return 0;
     t[0] = e_ldrlit(16, 0, A_TAB);           // ldr x16, tab
@@ -116,9 +116,15 @@ int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t tab) {
     t[9] = e_bcond(C_NE, 9, L_LOOP);
     t[10] = e_b(10, L_DONE);
     t[11] = 0xb9403962u;                     // hit: ldr w2, [x11, #56]   prio[i] (x11 = &fn[i + 1])
+    if (lse) {
     t[12] = 0x9102220du;                     // add x13, x16, #136      &hits
     t[13] = 0xd280002eu;                     // mov x14, #1
     t[14] = 0xf82e01bfu;                     // stadd x14, [x13]
+    } else {   // [relmods 3.12, APP-04] ARMv8.0 cores (no LSE: stadd = SIGILL): the same 3 words as ldr / add / str (a diagnostic count; a rare lost hit is fine)
+    t[12] = 0xf940460eu;                     // ldr x14, [x16, #136]
+    t[13] = 0x910005ceu;                     // add x14, x14, #1
+    t[14] = 0xf900460eu;                     // str x14, [x16, #136]
+    }
     t[15] = etr_j2_prio_words[0]; t[16] = etr_j2_prio_words[1]; t[17] = etr_j2_prio_words[2]; t[18] = etr_j2_prio_words[3];   // done: the prologue
     t[19] = e_ldrlit(16, 19, A_BACK); t[20] = BR16; t[21] = NOP;
     lit64(t, A_TAB, tab); lit64(t, A_BACK, mb + ETR_J2_PRIO_BACK);
@@ -280,6 +286,7 @@ int etr_j2_prof_line(etr_j2_prof *p, uint64_t hz, char *b, size_t n) {
 // ======================================================================== the phone (Eternal, aarch64)
 #if defined(DM_GAME_ETERNAL) && defined(__aarch64__) && !defined(DM_J2_HOSTTEST)
 #include "dm.h"
+#include "dm_cpu.h"   // [relmods 3.12] port-common lse-select (APP-04)
 #include "hle_etr_jobs.h"
 #include <errno.h>
 #include <pthread.h>
@@ -414,10 +421,11 @@ void dm_etr_jobs2_patch(module_t *m) {
     g_prio_n = pl && *pl ? etr_j2_parse_list(pl, g_prio_fn, g_prio_p, ETR_J2_PRIO_MAX) : 0;
     g_prio_ab = env_i("DM_JOB_PRIO_AB", 0);
     if (g_prio_n && memcmp(m->base + ETR_J2_PRIO_SITE, etr_j2_prio_words, 16)) { LOG("[jobs2] prio: main+%#x is not the expected build: off", ETR_J2_PRIO_SITE); g_prio_n = 0; }
-    if (g_prio_n) { prio_apply(g_prio_ab <= 0); prio = etr_j2_prio_tramp(t + 64, 32, mb, (uint64_t)(uintptr_t)&g_prio); }
+    if (g_prio_n) { prio_apply(g_prio_ab <= 0); prio = etr_j2_prio_tramp(t + 64, 32, mb, (uint64_t)(uintptr_t)&g_prio, dm_cpu_lse()); }
     if (env_i("DM_ETR_JOBPROF", 0) > 0) {
         uint64_t ne = 0;
         if (!dm_jobtrace_ring || !dm_jobtrace_mode || dm_jobtrace_mode() != 1 || !dm_jobtrace_ring(&ne) || !ne || (ne & (ne - 1))) LOG("[jobs2] chain census: needs the full job trace (DM_JOBTRACE=1): off");
+        else if (!dm_cpu_lse()) LOG("[jobs2] chain census: its entry takes the ring index with the LSE ldadd, this CPU has no LSE (ARMv8.0; APP-04): off");
         else if (memcmp(m->base + ETR_J2_WRAP, etr_j2_wrap_words, 16)) LOG("[jobs2] prof: the wrapper main+%#x is not the expected build: off", ETR_J2_WRAP);
         else if (etr_j2_prof_init(&g_prof, mb)) LOG("[jobs2] prof: no memory: off");
         else prof = etr_j2_inner_tramp(t + 96, 32, mb, (uint64_t)(uintptr_t)dm_jobtrace_ring(&ne));

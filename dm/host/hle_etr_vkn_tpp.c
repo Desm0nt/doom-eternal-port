@@ -161,7 +161,7 @@ int etr_vkn_tpp_scan(const etr_vkn_tpp_in *in, etr_vkn_tpp_res *r, char out[4][2
     const float fov = F32(fovp, 0x28), fov2 = F32(fovp, 0x2c), cam[3] = {F32(vp, 0xb0), F32(vp, 0xb4), F32(vp, 0xb8)};
     const float tn = tanf(fov * 0.5f * 0.017453292f);
     const float k = in->mode_width > 0 && tn > 0 ? in->lod_scale * ((float)in->mode_width * 0.5f / tn) : 0.0f;
-    const float k_sw = tn > 0 ? 1.0f * (1920.0f * 0.5f / tn) : 0.0f;
+    const float k_sw = tn > 0 ? 1.0f * (1920.0f * (in->w > 0 ? (float)in->w / 1280.0f : 1.0f) * 0.5f / tn) : 0.0f;   // [wide 3.12] the Switch's k at the same vertical FOV (fov = the wider fovX of a Hor+ output W: r_lodModeWidth 1920 x W / 1280, hle_etr_wide.c)
     const double W = in->w > 0 ? in->w : 1280, H = in->h > 0 ? in->h : 720, screen = W * H, f = tn > 0 ? W * 0.5 / (double)tn : 0.0;
     const double pxt = in->pxt > 0 ? in->pxt : 4.0;
     r->fov = fov; r->k = k; r->k_sw = k_sw;
@@ -325,6 +325,7 @@ int etr_vkn_tpp_install(uint8_t *base, uint64_t size) {
     return g_bias;
 }
 
+unsigned dm_etr_wide_w(void) __attribute__((weak));   // [wide 3.12] hle_etr_wide.c: the output width (1280 = the Switch's)
 void etr_vkn_tpp_census(void) {
     if (!g_mode) return;
     const uint64_t p = etr_vkn_lod_param(0), runs = etr_vkn_lod_runs(0);
@@ -332,7 +333,7 @@ void etr_vkn_tpp_census(void) {
     if (runs == g_runs) { LOG("[vkn] tpp [5.9]: the LOD job did not run since the last walk (menu / load): no walk"); return; }
     g_runs = runs;
     etr_vkn_tpp_in in; memset(&in, 0, sizeof in);
-    in.param = p; in.bias = g_bias; in.w = 1280; in.h = 720; in.pxt = g_pxt; in.detail = g_mode;
+    in.param = p; in.bias = g_bias; in.w = dm_etr_wide_w ? (int)dm_etr_wide_w() : 1280; in.h = 720; in.pxt = g_pxt; in.detail = g_mode;   // [wide 3.12] the output width
     if (g_base) {
         const uint64_t mw = U64((uint64_t)(uintptr_t)g_base, CV_MODEW), sc = U64((uint64_t)(uintptr_t)g_base, CV_SCALE), fv = U64((uint64_t)(uintptr_t)g_base, CV_FOV);
         if (mw) in.mode_width = (int)U32(mw, 8);

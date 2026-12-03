@@ -23,7 +23,7 @@ static int target(const uint32_t *t, int i) {
 }
 static void t_tramps(const char *out) {
     uint32_t p[64], s[32], r[32], j[4], in[32];
-    const int np = etr_j2_park_tramp(p, 64, MB, CELL, 0), ns = etr_j2_sleep_tramp(s, 32, MB, CNT, CELL), nr = etr_j2_prio_tramp(r, 32, MB, TAB);
+    const int np = etr_j2_park_tramp(p, 64, MB, CELL, 0), ns = etr_j2_sleep_tramp(s, 32, MB, CNT, CELL), nr = etr_j2_prio_tramp(r, 32, MB, TAB, 1);
     const int ni = etr_j2_inner_tramp(in, 32, MB, CNT + 0x800);
     CHECK(np == 36); CHECK(ns == 22); CHECK(nr == 26); CHECK(ni == 28);
     CHECK(lit(in, 24) == CNT + 0x800); CHECK(lit(in, 26) == MB + ETR_J2_WRAP + 16); CHECK(target(in, 0) == 24); CHECK(target(in, 22) == 26);
@@ -44,6 +44,11 @@ static void t_tramps(const char *out) {
     CHECK(lit(r, 22) == TAB); CHECK(lit(r, 24) == MB + ETR_J2_PRIO_BACK); CHECK(target(r, 0) == 22); CHECK(target(r, 2) == 15); CHECK(target(r, 7) == 11);
     CHECK(target(r, 9) == 5); CHECK(target(r, 10) == 15); CHECK(target(r, 19) == 24);
     for (int k = 0; k < 4; k++) CHECK(r[15 + k] == etr_j2_prio_words[k]);
+    {   // [relmods 3.12, APP-04] the ARMv8.0 form: the same words but the hit count (ldr / add / str x14 at [x16, #136], no stadd)
+        uint32_t r8[32]; CHECK(etr_j2_prio_tramp(r8, 32, MB, TAB, 0) == 26);
+        CHECK(r[14] == 0xf82e01bfu); CHECK(r8[12] == 0xf940460eu && r8[13] == 0x910005ceu && r8[14] == 0xf900460eu);
+        for (int k = 0; k < 26; k++) if (k < 12 || k > 14) CHECK(r8[k] == r[k]);
+    }
     CHECK(offsetof(etr_j2_prio_tab, fn) == 8); CHECK(offsetof(etr_j2_prio_tab, prio) == 72); CHECK(offsetof(etr_j2_prio_tab, hits) == 136);
     CHECK(offsetof(etr_j2_cell, help) == 8); CHECK(offsetof(etr_j2_cell, help_fn) == 16); CHECK(sizeof(etr_j2_cell) == 64);
     etr_j2_absjump(j, 0x1122334455667788ull); CHECK(j[0] == 0x58000050u && j[1] == 0xd61f0200u && j[2] == 0x55667788u && j[3] == 0x11223344u);

@@ -21,6 +21,7 @@ static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s);
 #ifdef DM_GAME_ETERNAL
 #include "hle_etr_vkn_tick.h"   // [ETERNAL route B, owner 26.11] etr_vkn_tick_range: the adaptive tick range at DM_VK_NATIVE=1 uncapped
 #include "hle_etr_shstale.h"    // [shad 3.12] etr_shstale_args
+#include "hle_etr_wide.h"        // [wide 3.12] dm_etr_wide_args
 // [ETERNAL ui2] Which 3D scale the game renders at. Inputs: the gear menu's scale (DM_DOOM_RES, 0.67..0.85; unset = 100%), its DRS checkbox
 // (DM_DOOM_DRS=1), and the developer overrides in dm/env: DM_ETERNAL_RES=<0.25..1> (a fixed scale) and DM_ETERNAL_DRS=0/1.
 //   DRS: DM_ETERNAL_DRS when set, else the checkbox.
@@ -175,6 +176,7 @@ static void build(void) {
       if (!drs_on) { add("+set"); add("rs_enable"); add("0"); } }   // also with a fixed scale: the game keeps rs_enable in its saved config
     if (dm_etr_forward()) { add("+set"); add("r_deferred"); add("0"); }   // [5.3 30.11] DM_ETR_FORWARD=1 (above)
     etr_shstale_args(add);   // [shad 3.12] the shadow update throttle, always set (archive cvar); DM_ETR_SHSTALE in hle_etr_shstale.c
+    dm_etr_wide_args(add);   // [wide 3.12] r_lodModeWidth 1.5 W at a Hor+ output W x 720 (hle_etr_wide.c; DM_ETERNAL_WIDE_LOD=0: not set)
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {

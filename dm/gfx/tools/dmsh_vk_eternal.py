@@ -163,6 +163,59 @@ NS['add_format_caps'] = add_format_caps_eternal
 
 OPT, VAL = (os.environ.get(k, d) for k, d in (('SPIRV_OPT', 'spirv-opt'), ('SPIRV_VAL', 'spirv-val')))
 INLINE_CS = os.environ.get('DM_VK_INLINE_CS') == '1'
+# [Eternal hangfix] XLATE_LOOP_GUARD: bound loops of the selected shaders (spv_loop_guard.py). XLATE_LOOP_GUARD_MODE: 'retry'
+# (default: only innermost atomic retry loops whose exit depends on the atomic result, own counter per loop, reset on entry; CAS
+# sub-word-store loops excluded), 'all' (every loop, per-loop counters) or 'shared' (first version: one budget over all loops; it
+# tripped in normal play on the device: corpses vanished in a white flash). At XLATE_LOOP_GUARD_CAP back edges (default 1<<20)
+# the guarded loop exits. Values: '' (off, default), 'cs' (every compute
+# shader), 'all' (every stage), or shader keys separated by commas / '@file' (keys listed in a file). Off = byte-identical output.
+import spv_loop_guard
+LOOP_GUARD = os.environ.get('XLATE_LOOP_GUARD', '').strip()
+LOOP_GUARD_CAP = int(os.environ.get('XLATE_LOOP_GUARD_CAP', str(1 << 20)), 0)
+LOOP_GUARD_MODE = os.environ.get('XLATE_LOOP_GUARD_MODE', 'retry')
+LOOP_GUARD_KEYS = set(k for a in LOOP_GUARD.split(',') if a and a not in ('cs', 'all') for k in (open(a[1:]).read().split() if a.startswith('@') else [a]))
+def loop_guard_on(key, stage):
+    return bool(LOOP_GUARD) and ('all' in LOOP_GUARD.split(',') or ('cs' in LOOP_GUARD.split(',') and stage == 'cs') or key in LOOP_GUARD_KEYS)
+guard_stats = {}
+# [Eternal] XLATE_REDUCED_STAGES / XLATE_REDUCED_SAFE: where XLATE_REDUCED=1 (Ryujinx ReducedPrecision: no NoContraction on FP
+# add / mul, so the driver may fuse them into FMA, plus Invariant gl_Position) may apply. A pack built with it everywhere lost
+# Doomguy's lobby pedestal and level walls / gates: two vertex shaders of one object (depth pre-pass and shading) fused the same
+# position math differently, the low bits differ and the EQUAL depth test drops the pixels. XLATE_REDUCED_STAGES=ps,cs (a comma
+# list of vs / gs / ps / cs; unset = every stage, the old behaviour) keeps the other stages exact. XLATE_REDUCED_SAFE=1 also
+# translates exact any reduced shader whose output can change what is visible or what other passes read:
+#   ps: writes FragDepth / SampleMask (or a depth execution mode), discards (OpKill / OpTerminateInvocation / demote: alpha
+#       test, the pre-pass and the shading pass must agree), or writes storage buffers / images / atomics;
+#   cs: writes storage buffers or texel buffers, or uses atomics (culling, skinning, indirect arguments, lists); compute that
+#       only writes storage images (post-processing, lighting) may stay reduced.
+RED_STAGES = os.environ.get('XLATE_REDUCED_STAGES')
+RED_SAFE = os.environ.get('XLATE_REDUCED_SAFE') == '1'
+
+
+def reduced_role(spv, stage):
+    """'' when reduced precision is harmless for this shader's outputs, else the reason (XLATE_REDUCED_SAFE)"""
+    w = list(struct.unpack('<%dI' % (len(spv) // 4), spv))
+    ptr, bb, sb_vars, chains, img_types, res_type = {}, set(), set(), set(), {}, {}
+    for i, op, a in NS['insts'](w):
+        if op == 71 and len(a) >= 2 and a[1] == 3: bb.add(a[0])                      # BufferBlock struct
+        elif op == 32: ptr[a[0]] = (a[1], a[2])                                        # OpTypePointer
+        elif op == 25: img_types[a[0]] = a[2]                                          # OpTypeImage: dim
+        elif op == 61: res_type[a[1]] = a[0]                                           # OpLoad result type
+    for i, op, a in NS['insts'](w):
+        if op == 59:
+            t = ptr.get(a[0])
+            if t and (a[2] == 12 or (a[2] == 2 and t[1] in bb)): sb_vars.add(a[1])   # StorageBuffer / Uniform BufferBlock
+        elif op in (65, 66) and a[2] in sb_vars: chains.add(a[1])
+    for i, op, a in NS['insts'](w):
+        if 227 <= op <= 242 or op in (4426, 5615, 5616, 6035): return 'atomic'
+        if op == 62 and a[0] in chains: return 'storage buffer write'
+        if stage == 'ps':
+            if op == 71 and len(a) >= 3 and a[1] == 11 and a[2] in (20, 22): return 'writes SampleMask/FragDepth'
+            if op == 16 and len(a) >= 2 and a[1] in (12, 14, 15, 16): return 'depth execution mode'
+            if op in (252, 4416, 5380): return 'discards'
+            if op == 99: return 'image write'
+        elif stage == 'cs':
+            if op == 99 and img_types.get(res_type.get(a[0])) == 5: return 'texel buffer write'
+    return '' if stage in ('ps', 'cs') else 'stage ' + stage
 
 
 # ---- capability trim fallback (spirv-opt without --trim-capabilities) ----
@@ -206,6 +259,7 @@ def py_trim(spv):
 
 
 def opt_has_trim():
+    if not shutil.which(OPT): return False   # [setup] SPIRV-Tools are optional (as dmsh_vk_doom.py): without spirv-opt the Python trim
     r = subprocess.run([OPT, '--help'], capture_output=True, text=True, errors='replace')
     return '--trim-capabilities' in r.stdout + r.stderr
 
@@ -296,6 +350,7 @@ def sha16(data): return hashlib.sha256(data).hexdigest()[:16]
 
 
 def tool_version(exe):
+    if not shutil.which(exe): return 'missing'
     r = subprocess.run([exe, '--version'], capture_output=True, text=True, errors='replace')
     t = (r.stdout.strip() or r.stderr.strip())
     return t.splitlines()[0] if t else 'missing'
@@ -352,18 +407,33 @@ def main():
     if link:
         for key in keys:
             if nxt.get(key): jobs[key]['next'] = [{'key': p, 'code': jobs[p]['code'], 'c1': jobs[p]['c1']} for p in nxt[key]]
+    if RED_STAGES is not None:   # [Eternal] XLATE_REDUCED_STAGES
+        red_allowed = {x.strip() for x in RED_STAGES.split(',') if x.strip()}
+        for key in keys: jobs[key]['reduced'] = bool(jobs[key].get('reduced')) and jobs[key]['stage'] in red_allowed
+    red_redone = {}
     chunks = [keys[i::NJ] for i in range(NJ)]
 
     def xl(ch):
         jp = os.path.join(work, f'job_{ch[0]}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
         return subprocess.run([xlate, jp, work], capture_output=True)
     with cf.ThreadPoolExecutor(NJ) as ex: xr = list(ex.map(xl, [c for c in chunks if c]))
+    # [Eternal] XLATE_REDUCED_SAFE: reduced shaders whose outputs feed visibility / other passes are translated again, exact
+    if RED_SAFE:
+        for key in keys:
+            sp = os.path.join(work, key + '.spv')
+            if jobs[key].get('reduced') and os.path.exists(sp):
+                why = reduced_role(open(sp, 'rb').read(), jobs[key]['stage'])
+                if why: red_redone[key] = why; jobs[key]['reduced'] = False
+        redo = sorted(red_redone)
+        if redo:
+            with cf.ThreadPoolExecutor(NJ) as ex: xr += list(ex.map(xl, [c for c in (redo[i::NJ] for i in range(NJ)) if c]))
     xerr = {}
     for r in xr:   # dmsh_xlate prints "【红】<key>：<Exception>：<message>"; the console code page may mangle the CJK marks
         for ln in r.stderr.decode('utf-8', 'replace').splitlines():
             m = re.search(r'([0-9a-f]{16})\W{0,3}(\w+(?:Exception|Error)\W{0,3}.*)', ln)
             if m: xerr[m.group(1)] = re.sub(r'[^\x20-\x7e]+', ': ', m.group(2))[:200]
     use_opt = opt_has_trim()
+    have_opt, have_val = bool(shutil.which(OPT)), bool(shutil.which(VAL))   # [setup] spirv-val only checks; output is the same without it
     trim_stats = collections.Counter(); spvs = {}
 
     def one(key):
@@ -379,13 +449,17 @@ def main():
             t, dropped = py_trim(spv); open(f2, 'wb').write(t)
             for c in dropped: trim_stats[c] += 1
         if INLINE_CS and stage == 'cs' and NS['helper_has_subgroup'](open(f2, 'rb').read()):
+            if not have_opt: return key, 'spirv-opt inline failed', 'DM_VK_INLINE_CS=1 needs spirv-opt', None
             f3 = os.path.join(work, key + '.i.spv')
             r = subprocess.run([OPT, '--merge-return', '--inline-entry-points-exhaustive', '--eliminate-dead-functions', f2, '-o', f3], capture_output=True, text=True, errors='replace')
             if r.returncode: return key, 'spirv-opt inline failed', r.stderr.strip()[:200], None
             os.replace(f3, f2)
-        spv = NS['add_format_caps'](open(f2, 'rb').read()); open(f2, 'wb').write(spv)
-        r = subprocess.run([VAL, '--target-env', 'vulkan1.1', f2], capture_output=True, text=True, errors='replace')
-        if r.returncode: return key, 'spirv-val failed', (r.stderr.strip() or r.stdout.strip() or '?').splitlines()[0][:200], None
+        spv = NS['add_format_caps'](open(f2, 'rb').read())
+        if loop_guard_on(key, stage):   # [Eternal hangfix] XLATE_LOOP_GUARD: bounded loops (spv_loop_guard.py)
+            spv, ng, gsk = spv_loop_guard.guard_bytes(spv, LOOP_GUARD_CAP, LOOP_GUARD_MODE); guard_stats[key] = (ng, gsk)
+        open(f2, 'wb').write(spv)
+        r = subprocess.run([VAL, '--target-env', 'vulkan1.1', f2], capture_output=True, text=True, errors='replace') if have_val else None
+        if r and r.returncode: return key, 'spirv-val failed', (r.stderr.strip() or r.stdout.strip() or '?').splitlines()[0][:200], None
         res = json.load(open(os.path.join(work, key + '.res.json'), encoding='utf-8'))
         try: vk = NS['export'](key, stage, c1s[key], spv, res)
         except (ValueError, KeyError) as e: return key, 'export failed', re.sub(r'[^\x20-\x7e]+', ' ', str(e))[:200], None
@@ -423,12 +497,21 @@ def main():
         lines.append(f'notes, {label}: {sum(any(x.startswith("translator: ") == tr for x in r[3]["notes"]) for r in ok)} stages')
         for e, n in nt.most_common(10): lines.append(f'  {n:5d}  {e}')
     lines.append(f'stage linking: {"on" if link else "off"}; linked stages {sum(r[3]["linked"] is not None for r in ok)}')
+    if RED_STAGES is not None or RED_SAFE:
+        lines.append(f'reduced precision: stages {RED_STAGES or "all"}, safe filter {"on" if RED_SAFE else "off"}: {sum(1 for k in keys if jobs[k].get("reduced"))} reduced, '
+                     f'{len(red_redone)} translated exact again (' + ', '.join(f'{w} {n}' for w, n in collections.Counter(red_redone.values()).most_common()) + ')')
+        json.dump({'reduced': sorted(k for k in keys if jobs[k].get('reduced')), 'redone': red_redone}, open(os.path.join(out, '_reduced.json'), 'w'), indent=0)
+    if LOOP_GUARD:
+        lines.append(f'loop guard ({LOOP_GUARD[:60]}, mode {LOOP_GUARD_MODE}, cap {LOOP_GUARD_CAP}): {sum(1 for v in guard_stats.values() if v[0])} stages, {sum(v[0] for v in guard_stats.values())} back edges'
+                     + ''.join(chr(10) + f'  {k}: {v[0]} back edges' + (f', skipped {v[1]}' if v[1] else '') for k, v in sorted(guard_stats.items())))
     lines.append(f'c1 guard: {sum(r[3]["c1_dynamic"] > 0 for r in ok)} stages index c1 dynamically' + (' (c1 padded to 64 KiB)' if c1_guard else ' (not padded)'))
     ic, ib = iface_check(progs, spvs)
     lines.append('interface check (pixel inputs vs the stage before): ' + ', '.join(f'{k} {v}' for k, v in ic.items()))
     for b in ib[:12]: lines.append('  ' + b)
     man = chain_manifest(xlate, jobs_dir, {'debug': os.environ.get('XLATE_DEBUG', '1') != '0', 'reduced': os.environ.get('XLATE_REDUCED', '1') == '1',
-                                           'link': link, 'c1_guard': c1_guard, 'inline_cs': INLINE_CS, 'trim': 'spirv-opt' if use_opt else 'py_trim'})
+                                           'link': link, 'c1_guard': c1_guard, 'inline_cs': INLINE_CS, 'trim': 'spirv-opt' if use_opt else 'py_trim',
+                                           **({'loop_guard': LOOP_GUARD, 'loop_guard_cap': LOOP_GUARD_CAP, 'loop_guard_mode': LOOP_GUARD_MODE} if LOOP_GUARD else {}),
+                                           **({'reduced_stages': RED_STAGES, 'reduced_safe': RED_SAFE} if RED_STAGES is not None or RED_SAFE else {})})
     json.dump(man, open(os.path.join(out, '_chain.json'), 'w'), indent=1, sort_keys=True)
     lines.append(f'chain {man["chain"]} (translator source {man["xlate_source"]}, ryujinx {man["ryujinx_src"]} + patch {man["ryujinx_patch"]}, pools {man["pools"]})')
     print('\n'.join(lines))

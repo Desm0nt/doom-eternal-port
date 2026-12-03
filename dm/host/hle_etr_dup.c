@@ -29,6 +29,7 @@
 #include <sys/mman.h>
 #endif
 #include "hle_etr_dup.h"
+#include "dm_cpu.h"   // [relmods 3.12] port-common lse-select (APP-04)
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
@@ -43,7 +44,8 @@ const uint32_t etr_dup_tc_orig[ETR_DUP_TC_N][4] = {
 
 // ---------------------------------------------------------------- the words (aarch64; built on any host for the tests)
 enum { LDRB16 = 0x39400210, BR16 = 0xd61f0200, NOP = 0xd503201f, MOVW12Z = 0x2a1f03ec, LDRX15CTX = 0xf9400f8f, LDRW15LIM = 0xb9403def,
-       CMPW14W15 = 0x6b0f01df, MOVX15ONE = 0xd280002f, STADDX15 = 0xf82f021f, CMPW16_3 = 0x71000e1f };
+       CMPW14W15 = 0x6b0f01df, MOVX15ONE = 0xd280002f, STADDX15 = 0xf82f021f, CMPW16_3 = 0x71000e1f,
+       LDRX15X16 = 0xf940020f, ADDX15ONE = 0x910005ef, STRX15X16 = 0xf900020f };   // [relmods] the ARMv8.0 count: ldr / add / str x15 at [x16]
 static uint32_t ldrlit16(int from, int to) { return 0x58000000u | ((uint32_t)(to - from) & 0x7ffff) << 5 | 16u; }
 static uint32_t bcond(int from, int to, unsigned c) { return 0x54000000u | ((uint32_t)(to - from) & 0x7ffff) << 5 | c; }
 static uint32_t cbzw16(int from, int to) { return 0x34000000u | ((uint32_t)(to - from) & 0x7ffff) << 5 | 16u; }
@@ -54,7 +56,7 @@ enum { C_EQ = 0, C_LT = 0xb };
 
 void etr_dup_tc_entry(uint32_t w[4], uint64_t tramp) { w[0] = 0x58000050u; w[1] = BR16; lit(w + 2, tramp); }
 
-int etr_dup_tc_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t flag, uint64_t cnt, uint32_t off[ETR_DUP_TC_N]) {
+int etr_dup_tc_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t flag, uint64_t cnt, uint32_t off[ETR_DUP_TC_N], int lse) {
     (void)at;
     memset(t, 0, ETR_DUP_TC_WORDS * 4);
     for (int i = 0; i < ETR_DUP_TC_N; i++) {
@@ -68,6 +70,10 @@ int etr_dup_tc_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t flag, uin
             p[7] = cbzw16(7, RET);                                // flag 0: done
             p[8] = LDRX15CTX; p[9] = LDRW15LIM; p[10] = CMPW14W15; p[11] = bcond(11, RET, C_LT);   // old + count < limit: a slot
             p[12] = ldrlit16(12, LC); p[13] = MOVX15ONE; p[14] = STADDX15;                       // the original refused a slot here
+            if (!lse) {   // [relmods 3.12, APP-04] no LSE (stadd = SIGILL): ldr x15, [x16], then out of line (words 26..28: the free tail) add / str, back
+                enum { V80 = 26 };
+                p[13] = LDRX15X16; p[14] = bto(14, V80); p[V80] = ADDX15ONE; p[V80 + 1] = STRX15X16; p[V80 + 2] = bto(V80 + 2, RET);
+            }
             p[RET] = ldrlit16(RET, LR); p[16] = BR16;
             p[SKIP] = MOVW12Z; p[18] = bto(18, RET);
             lit(p + LF, flag); lit(p + LC, cnt); lit(p + LR, base + site + 16);
@@ -220,7 +226,7 @@ int etr_dup_install(uint8_t *base, uint64_t size, uint64_t text_end) {
         if (t == MAP_FAILED) { LOG(RED "[dup] tcrec: no trampoline page (errno %d): off", errno); g_mode = 0; goto prof; }
         uint32_t off[ETR_DUP_TC_N];
         atomic_store(&g_tcflag, (uint8_t)g_mode);
-        etr_dup_tc_build(t, (uint64_t)(uintptr_t)t, (uint64_t)(uintptr_t)base, (uint64_t)(uintptr_t)&g_tcflag, (uint64_t)(uintptr_t)&g_limit_hits, off);
+        etr_dup_tc_build(t, (uint64_t)(uintptr_t)t, (uint64_t)(uintptr_t)base, (uint64_t)(uintptr_t)&g_tcflag, (uint64_t)(uintptr_t)&g_limit_hits, off, dm_cpu_lse());
         if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG(RED "[dup] tcrec: trampoline mprotect errno %d: off", errno); g_mode = 0; goto prof; }
         __builtin___clear_cache((char *)t, (char *)(t + ETR_DUP_TC_WORDS));
         for (int i = 0; i < ETR_DUP_TC_N; i++) {
