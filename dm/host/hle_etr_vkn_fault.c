@@ -14,8 +14,8 @@
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 #define RLX memory_order_relaxed
 void etr_vkn_view_census(void) __attribute__((weak));   // hle_etr_vkn_view.c (the report adds its counts)
-extern int dm_nvn_depth_mode __attribute__((weak));     // gfx/nvn/hle_nvn.c: nvnDeviceSetDepthMode (1 NEAR_IS_ZERO, 0 NEAR_IS_MINUS_W, -1 never)
-extern int dm_nvn_window_origin __attribute__((weak));  // gfx/nvn/hle_nvn.c: nvnDeviceSetWindowOriginMode (1 UPPER_LEFT)
+extern int dm_nvn_depth_mode __attribute__((weak));     // gfx/nvn/nvn_host.c (7.3б; set by nvnDeviceSetDepthMode) (1 NEAR_IS_ZERO, 0 NEAR_IS_MINUS_W, -1 never)
+extern int dm_nvn_window_origin __attribute__((weak));  // gfx/nvn/nvn_host.c (7.3б; set by nvnDeviceSetWindowOriginMode) (1 UPPER_LEFT)
 
 static int g_fc = -1, g_sink = -1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;

@@ -22,7 +22,6 @@
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
 #include "../../host/hle.h"
 #include "nvn_protos.h"
-#include "longframe_diag.h"   // [longframe-diag] PNH-C11: DM_LONGFRAME=1 names the busiest threads of a long frame (port-common/modules/longframe-diag)
 #include "nvn_pool_flags_registry.h"
 #include "nvn_count.h"
 #include "nvn_tex.h"
@@ -32,6 +31,7 @@
 #include "nvn_adaptive_pace.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
+#include "nvn_present.h"   // [7.3б] the present service (nvn_present.c)
 #include "../tex/nvn_deswizzle.h"
 #ifdef DM_GAME_DOOM
 #include "../vulkan/engine/xbg_draw_plan.h"   // xbg_draw_call record (OP_X_DRAW_CALL)
@@ -78,13 +78,7 @@ void nvn_trace_entry(void);
 static struct { uint32_t i, tid; uint64_t a, b, c, ra; } g_trace[NVN_TRACE_N]; static _Atomic uint32_t g_trace_at;
 void nvn_bigstack_entry(void);
 void *nvn_real_big[NVN_NFUNC];
-static __thread uint8_t *t_big;
-#define NVN_BIGSTACK (1u << 20)
-// [1.1 27.11] DM_VK_NATIVE_DIRECT=1 (host/hle_etr_vkn_direct.c): a guest thread runs on its own host stack (its pthread stack, the game's
-// stack + 1 MiB) and registers it here: sp on it = "on the host stack already" (the wrappers left run in place, no mmap).
-static __thread uintptr_t t_own_lo, t_own_hi;
-void nvn_bigstack_adopt(uintptr_t lo, uintptr_t hi) { t_own_lo = lo; t_own_hi = hi; }
-int nvn_bigstack_owned(void) { return t_own_hi != 0; }   // [1.1b 27.11] the census of the switches (host/hle_etr_vkn_stack.c)
+// [7.3б 3.12] a guest thread's host stack (nvn_bigstack_adopt / _owned / _on / _top: 1.1's registry, the big-stack thunk nvn_entry.S): nvn_host.c
 // [1.1b 27.11] calls that went through the counting thunks so far (at DM_VK_NATIVE_DIRECT=1: only the entries the game did not get as
 // our functions), the most called one and its count (host/hle_etr_vkn_direct.c census)
 uint64_t nvn_thunk_calls(const char **top, uint64_t *top_n);
@@ -94,18 +88,6 @@ uint64_t nvn_thunk_calls(const char **top, uint64_t *top_n) {
     if (top) *top = nm;
     if (top_n) *top_n = m;
     return t;
-}
-int nvn_bigstack_on(uintptr_t sp) { return (t_own_hi && sp > t_own_lo && sp <= t_own_hi) || (t_big && sp >= (uintptr_t)t_big && sp <= (uintptr_t)t_big + NVN_BIGSTACK); }
-void *nvn_bigstack_top(uintptr_t sp) {   // the top of this thread's 1 MiB host stack, or NULL when sp already runs on it
-    if (t_own_hi && sp > t_own_lo && sp <= t_own_hi) return NULL;   // [1.1] (sp 0, the self-test's "make one", never matches)
-    if (!t_big) {
-        uint8_t *m = mmap(NULL, NVN_BIGSTACK + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (m == MAP_FAILED) die("NVN big stack mmap");
-        mprotect(m, 0x4000, PROT_NONE);   // guard page below the stack
-        t_big = m + 0x4000;
-    }
-    if (sp >= (uintptr_t)t_big && sp <= (uintptr_t)t_big + NVN_BIGSTACK) return NULL;
-    return t_big + NVN_BIGSTACK;
 }
 void nvn_trace_c(uint64_t i, uint64_t a, uint64_t b, uint64_t c, uint64_t ra) {
     uint32_t k = atomic_fetch_add(&g_trace_at, 1) % NVN_TRACE_N;
@@ -141,7 +123,7 @@ typedef struct { const char *name; void *fn; } nvn_impl;
     static ret h_##name(__VA_ARGS__)
 
 static int g_log;
-uint64_t nvn_new_serial(void) { static _Atomic uint64_t n; return ++n; }
+uint64_t nvn_new_serial(void);   // nvn_host.c (7.3б)
 static unsigned g_nsem;                          // 语义实现个数（nvn_init_slots 填） | Number of semantic implementations (filled by nvn_init_slots)
 #define OLOG(...) do { if (g_log) LOG("[nvn] " __VA_ARGS__); } while (0)
 
@@ -346,12 +328,9 @@ NVN(nvnDeviceGetSeparateSamplerHandle, NVNseparateSamplerHandle, const NVNdevice
 NVN(nvnDeviceInstallDebugCallback, void, NVNdevice *d, const PFNNVNDEBUGCALLBACKPROC cb, void *data, uint32_t enable) {
     dev_t_ *o = (dev_t_ *)d; o->dbg_cb = B(enable) ? (void *)cb : NULL; o->dbg_data = data;
 }
-// The window origin the game chose (0 = NVN's default LOWER_LEFT, 1 = UPPER_LEFT): the engine's lower-left emulation
-// (DM_GFX_TAA_FIX bit 2, built for DOOM 2016, which never sets it) must not run for a game that asks for UPPER_LEFT (Eternal).
-int dm_nvn_window_origin = 0;
-int dm_nvn_queue_origin = -1;   // [ETERNAL] origin latched at nvnQueueInitialize (-1: no queue yet)
+// The window origin / depth mode the game chose (nvn_host.c since 7.3б: route B sets them too)
+extern int dm_nvn_window_origin, dm_nvn_queue_origin, dm_nvn_depth_mode;
 NVN(nvnDeviceSetWindowOriginMode, void, NVNdevice *d, NVNwindowOriginMode m) { ((dev_t_ *)d)->origin = m; dm_nvn_window_origin = (int)m; LOG("[nvn] 窗口原点 %s", m ? "左上（同 D3D / Metal）" : "左下（GL）"); }
-int dm_nvn_depth_mode = -1;   // [ETERNAL route B С4/1 fast28] the depth mode the game chose (1 = NEAR_IS_ZERO; -1 never set): route B's census
 NVN(nvnDeviceSetDepthMode, void, NVNdevice *d, NVNdepthMode m) { ((dev_t_ *)d)->depth_mode = m; dm_nvn_depth_mode = (int)m; LOG("[nvn] 深度模式 %s", m ? "近=0（同 D3D / Metal）" : "近=-w（GL）"); }
 NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
 
@@ -391,8 +370,10 @@ int nvn_pool_flags(const void *addr, size_t len) {
 void xbg_zc_pool_map(const void *owner, void *p, size_t n);
 void xbg_zc_pool_unmap(const void *owner, void *p, size_t n);
 #ifdef DM_GAME_ETERNAL
-static void vpool_init(pool_t *o); static void vpool_fini(pool_t *o); static void phys_share(pool_t *o); static void phys_unshare(const pool_t *o);   // [ETERNAL] sparse pools, see nvnMemoryPoolMapVirtual
-static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n);
+// [ETERNAL] sparse pools (gfx/nvn/nvn_sparse.c since 7.3б): op 0 a virtual pool's host range, 1 a physical pool's shared pages, 2 / 3 their finalize
+int nvn_sparse_pool(void *pool, int op);
+uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n);
+NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq);
 #endif
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
@@ -402,8 +383,8 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     // its pages into virtual ranges. Physical pools have no GPU address of their own: no zero-copy mapping (it would replace the
     // shared pages the aliases point at). See the sparse pools at nvnMemoryPoolMapVirtual.
     o->vp = NULL;
-    if (!o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) vpool_init(o);
-    else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) phys_share(o);
+    if (!o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) nvn_sparse_pool(o, 0);
+    else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) nvn_sparse_pool(o, 1);
     else if (o->mem) xbg_zc_pool_map(p, o->mem, o->size);
     if (o->mem && !o->vp) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); pool_flags_add(p,o->mem, o->size, o->flags); }
 #else
@@ -418,8 +399,8 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { pool_t *o = (pool_t *)p; pool_flags_del(p);
     // Synchronous ownership release: a deferred pool-delete by VA could otherwise delete a newer pool generation.
     if (o->mem) xbg_zc_pool_unmap(p, o->mem, o->size);
-    if (o->vp) vpool_fini(o);   // [ETERNAL] its range, aliases and page table (it was never dirty-tracked)
-    else if (o->mem) { nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); if (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) phys_unshare(o); }
+    if (o->vp) nvn_sparse_pool(o, 2);   // [ETERNAL] its range, aliases and page table (it was never dirty-tracked)
+    else if (o->mem) { nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); if (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) nvn_sparse_pool(o, 3); }
     o->magic = 0; }
 #else
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { pool_flags_del(p); if (((pool_t *)p)->mem) { xbg_zc_pool_unmap(p, ((pool_t *)p)->mem, ((pool_t *)p)->size); nvn_dirty_remove_range(((pool_t *)p)->mem); mtl_pool_del(((pool_t *)p)->mem); } ((pool_t *)p)->magic = 0; }
@@ -650,7 +631,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
 #ifdef DM_GAME_ETERNAL
-    if (s->pool && s->pool->vp) o->mem = vpool_host(s->pool, s->off, o->L.size);   // [ETERNAL] NULL beyond the virtual pool's host range (left empty, logged by the engine)
+    if (s->pool && s->pool->vp) o->mem = nvn_vpool_host(s->pool, s->off, o->L.size);   // [ETERNAL] NULL beyond the virtual pool's host range (left empty, logged by the engine)
 #endif
     o->serial = nvn_new_serial();
     OLOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)t, o->d.width, o->d.height, o->d.depth,
@@ -1320,38 +1301,15 @@ static uint64_t thr_sys_ns(void) {
     mach_port_deallocate(mach_task_self(), me); return r;
 }
 static _Atomic uint64_t g_cum_sub_cyc, g_cum_sub_sys_ns, g_cum_sub_wall_ns;
-static int frame_rec(void);
 static _Atomic uint64_t g_nvn_ns;   // 本帧在提交 / 出图里花的宿主时间（回放编码 + 出图），计时埋点用 | Host time spent in submit / present this frame (replay encoding + present), used by the timing instrumentation
 
-// ---------- 生命周期：dm_gfx_suspend（iOS 进后台前调用；等效 Switch 挂起） ----------
-// on=1：之后的提交 / 出图阻塞到 on=0；返回前等正在进行的提交 / 出图调用退出、并等所有在途 GPU 工作完成（iOS 要求后台无 GPU 工作）。
-// ---------- Lifecycle: dm_gfx_suspend (called before iOS goes to the background; equivalent to Switch suspend) ----------
-// on=1: subsequent submits / presents block until on=0; before returning, wait for in-progress submit / present calls to exit and for all in-flight GPU work to complete (iOS requires no GPU work in the background).
-static pthread_mutex_t g_susp_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
-static int g_susp, g_inflight_api;
-static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); }
-static void gfx_leave(void) { pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
-// [ETERNAL Р27 3.12] route B (DM_VK_NATIVE=1) submits and presents through its own entries (hle_etr_vkn_frame.c), never through gfx_enter
-// above, and has no translator queue: x_drain / mtl_drain are a no-op there ("mtl_drain reached the translator's door", red) and nothing
-// stopped its frame. etr_vkn_gfx_suspend (weak; 1 = route B held / released it: its presents wait, its GPU-waited gates are opened, its
-// submits drained - vkn_mtf_suspend) takes the translator's place; DM_VK_NATIVE_HOLD=0 = as before.
-int etr_vkn_gfx_suspend(int on) __attribute__((weak));
-void dm_gfx_suspend(int on) {
-    pthread_mutex_lock(&g_susp_mu);
-    g_susp = on != 0;
-    if (on) while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
-    else pthread_cond_broadcast(&g_susp_cv);
-    pthread_mutex_unlock(&g_susp_mu);
-    if (etr_vkn_gfx_suspend && etr_vkn_gfx_suspend(on)) { if (on) LOG("[nvn] 图形挂起：在途 GPU 工作已清空（路径 B）"); else LOG("[nvn] 图形恢复（路径 B）"); return; }
-    if (on) { x_drain(); mtl_drain(); LOG("[nvn] 图形挂起：在途 GPU 工作已清空"); } else LOG("[nvn] 图形恢复");
-}
-// 一条实时线程的声明状态：游戏主线程（取图处）与翻译线程（帧边界）各一份，按各自每帧 CPU 自动调整（见 set_time_constraint_comp）
-// Declaration state of one real-time thread: one each for the game main thread (at acquire) and the translation thread (at frame boundaries), each adjusted automatically from its own per-frame CPU (see set_time_constraint_comp)
-typedef struct { const char *who; double comp_ms, period_ms; uint64_t last; double win[120]; int n; } rt_decl;   // comp_ms：当前声明的计算量（0 = 未声明） | comp_ms: currently declared computation (0 = not declared)
-static rt_decl g_rt_main = {"出图线程"}, g_rt_xlat = {"翻译线程"};
-static void set_time_constraint(rt_decl *d, uint64_t period_ns);
-static void rt_comp_tick(rt_decl *d, uint64_t period_ns);
+// ---------- 生命周期：dm_gfx_suspend（nvn_host.c since 7.3б）：the HLE's submits / presents pass its gate (nvn_gfx_enter / _leave) ----------
+void nvn_gfx_enter(void); void nvn_gfx_leave(void);
+#define gfx_enter nvn_gfx_enter
+#define gfx_leave nvn_gfx_leave
+// 一条实时线程的声明状态：游戏主线程（取图处）与翻译线程（帧边界）各一份，按各自每帧 CPU 自动调整（见 nvn_present.c set_time_constraint_comp）
+// Declaration state of one real-time thread: one each for the game main thread (at acquire, nvn_present.c nvn_ps_rt_main) and the translation thread (at frame boundaries), each adjusted automatically from its own per-frame CPU
+static nvn_rt_decl g_rt_xlat = {.who = "翻译线程"};
 // ---------- 翻译队列（B 方案第二期）：提交 / 出图 / 设帧号按序排给翻译线程，游戏线程只登记、立刻返回 ----------
 // 游戏逻辑与上一帧的翻译（回放 + Metal 编码）重叠。栅栏值 = 已入队的提交数：Metal 层每次提交恰好 ++g_fence、g_done 只在已提交的命令缓冲
 // 完成时推进，所以等栅栏 f 就是等「f 翻译完且 GPU 做完」——游戏按栅栏回收命令内存、改写对象时翻译线程早已读完。
@@ -1370,12 +1328,10 @@ static xjob g_xq[XQ]; static uint64_t g_xq_in, g_xq_done, g_xsub_done;   // g_xs
 static struct { uint64_t job, tk; } g_xtk[XTK];               // 出图任务号 → 出图线程票号 | Present job number -> present thread ticket
 static pthread_mutex_t g_xmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_xcv = PTHREAD_COND_INITIALIZER;
 #ifdef __OHOS__
-// 只在队列锁下传递诊断帧号，不从翻译线程读取游戏线程的 g_frame。
-// Propagate the diagnostic frame epoch under the queue lock; never read the game's g_frame from translation.
+// 只在队列锁下传递诊断帧号，不从翻译线程读取游戏线程的 nvn_ps_frame。
+// Propagate the diagnostic frame epoch under the queue lock; never read the game's nvn_ps_frame from translation.
 static uint64_t g_x_trace_frame;
 #endif
-static int pace_adapt_enabled(void);
-static _Atomic double g_pa_xcpu_ms = -1;   // 最近60个翻译帧的真实线程CPU（不含任何等待）| Actual thread CPU per frame over the latest 60 translation frames, excluding waits
 static int g_x_sync; static pthread_t g_x_thr; static mach_port_t g_x_port;   // 翻译线程（策略读数用） | Translation thread (for policy readings)
 #ifdef __ANDROID__
 // [ETERNAL][cpu-pin] vulkan_present.cpp: re-pin the translation thread at the start of every submit (DM_PIN_KICK, default on) and register it for DM_PIN_TRACE. Weak: absent builds skip it.
@@ -1436,17 +1392,17 @@ static void x_run(const xjob *j, uint64_t job) {
         XTRACE_BEGIN("dm-x-frame");
         // 按同一线程的累计CPU差统计整个翻译帧（回放、出图均含）；不把GPU/交换链等待当CPU负载。
         // Difference this thread's cumulative CPU across whole translation frames (replay and present); GPU/swapchain waits are not CPU load.
-        if (!g_x_sync && pace_adapt_enabled()) {
+        if (!g_x_sync && nvn_ps_pace_adapt_enabled()) {
             static nvn_frame_cpu_window sample; double ms;
             uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-            if (!cpu || cpu < sample.previous) atomic_store(&g_pa_xcpu_ms, -1);   // 读钟失败/重置后不沿用旧负载 | Do not retain stale load after clock failure/reset
-            if (nvn_frame_cpu_sample(&sample, cpu, &ms)) atomic_store(&g_pa_xcpu_ms, ms);
+            if (!cpu || cpu < sample.previous) atomic_store(&nvn_ps_xcpu_ms, -1);   // 读钟失败/重置后不沿用旧负载 | Do not retain stale load after clock failure/reset
+            if (nvn_frame_cpu_sample(&sample, cpu, &ms)) atomic_store(&nvn_ps_xcpu_ms, ms);
         }
         mtl_set_frame(j->frame);
         // 翻译线程与游戏主线程同级：时间约束（实时）线程，周期 = 出图周期，计算量按本线程每帧 CPU 的 p90 自动声明（同取图处的主线程；确定性时钟下不声明）
         // The translation thread has the same standing as the game main thread: a time-constraint (real-time) thread, period = present period, computation declared automatically from the p90 of this thread's per-frame CPU (same as the main thread at acquire; not declared under the deterministic clock)
         uint64_t pn = (uint64_t)(j->period * 1e9); static uint64_t rt_p;
-        if (!g_x_sync && !dm_detclock_enabled()) { if (pn && rt_p != pn) { rt_p = pn; set_time_constraint(&g_rt_xlat, pn); } rt_comp_tick(&g_rt_xlat, pn); }
+        if (!g_x_sync && !dm_detclock_enabled()) { if (pn && rt_p != pn) { rt_p = pn; nvn_ps_rt_declare(&g_rt_xlat, pn); } nvn_ps_rt_tick(&g_rt_xlat, pn); }
         XTRACE_END();
     }
 }
@@ -1525,6 +1481,8 @@ static int x_wait_for(uint64_t job, uint64_t timeout) {
     pthread_mutex_unlock(&g_xmu); return ok;
 }
 static void x_drain(void) { pthread_mutex_lock(&g_xmu); uint64_t job = g_xq_in; pthread_mutex_unlock(&g_xmu); x_wait(job); }
+void nvn_hle_gfx_drain(void);
+void nvn_hle_gfx_drain(void) { x_drain(); mtl_drain(); }   // [7.3б] nvn_host.c dm_gfx_suspend (the HLE path): the translation queue + the translator's GPU work
 static uint64_t x_fence(void) { return atomic_load(&g_x_subs); }
 // 等翻译线程把第 sub 次提交翻完（栅栏值 ≤ 已翻译数才去问引擎）；timeout 纳秒，超时返回 0。同步翻译模式提交当场执行，不用等
 // Wait until the translation thread has translated submit number `sub` (the engine is asked about a fence only once it has been translated); timeout in ns, returns 0 on timeout.
@@ -1658,17 +1616,12 @@ NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     if (memcmp(o->crop, v, sizeof v)) LOG("[nvn] WindowCrop %d,%d %dx%d", x, y, ww, hh);
     memcpy(o->crop, v, sizeof v);
 }
-static void trow(uint64_t f, const char *name, double v);
-static void sleep_until_ns(uint64_t dl);
-static uint64_t present_period(const win_t *o);
+uint64_t dm_nvn_pace_now(void); uint64_t dm_nvn_pace_acquire(NVNwindow *w, uint64_t at, uint64_t now); uint64_t dm_nvn_pace_period(const NVNwindow *w, int tick);   // nvn_present.c
+void dm_nvn_frame_mark(void); void dm_frame_cpu_feed(double ms, int kind);
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // 宿主 hle_thread.c 提供真值；图形单测里为 0 | The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
 __attribute__((weak)) void dm_hle_wake_counts(uint64_t *wakes, uint64_t *skips) { *wakes = 0; *skips = 0; }
 extern uint32_t mtl_present_qos(void);
-static uint64_t g_frame;
-static uint64_t g_pa_wait;   // 本帧取图里节拍等待（自适应出图档用） | pacing wait inside acquire this frame (for the adaptive present tier)
-static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // 取图里节拍等待 / 等出图队列归还的累计，出图时按帧记（一帧内可有多次取图） | Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
-uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同基） | Host process start point (main.c; same base as the UIMSG timestamps)
 // [ETERNAL] DM_NVN_AHEAD=3 (one frame of GPU run-ahead, bounded 50 ms) is the default since the owner's 2026-11-03 test: the white one-frame
 // flashes on walls (the game rewriting per-frame uniform rings the zero-copy GPU still reads) nearly vanished, waits ~0 ms per acquire.
@@ -1685,29 +1638,7 @@ extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同�
 static _Atomic uint64_t g_last_present_job;   // [ETERNAL] translation job of the latest present (DM_NVN_AHEAD)
 static _Atomic uint64_t g_prev_present_job;   // [ETERNAL cmp16] translation job of the present before the latest (DM_NVN_AHEAD=4)
 // [ETERNAL nx2b] DM_CTL helpers (dm_ctl_get / dm_ctl_gen / ctl_getenv): declared with the sync section above ([ETERNAL cmp16] moved, nvnSyncWait uses them)
-// [ETERNAL route B pace 26.11] The pacing wait of an acquire, moved out of nvnWindowAcquireTexture unchanged so that our own driver
-// (DM_VK_NATIVE=1, host/hle_etr_vkn_pace.c) waits exactly as the HLE does: the texture can be acquired again at `at` (its display slot +
-// one period, nvn_pace_present); the acquiring thread sleeps until then (no spin), declares itself a time-constraint thread, and under
-// DM_DETCLOCK does not sleep for `at` (DM_DETCLOCK_PACE steps instead). now: dm_nvn_pace_now(). Returns the wait (ns, 0 = none).
-uint64_t dm_nvn_pace_now(void) { return dm_detclock_enabled() ? guest_ns() : now_ns(); }
-uint64_t dm_nvn_pace_acquire(NVNwindow *w, uint64_t at, uint64_t now) {
-    win_t *o = (win_t *)w; const uint64_t wait = nvn_pace_wait_ns(at, now);
-    if (!dm_detclock_enabled()) {   // 取图线程登记为时间约束线程（不再只在「来早了」时才登记：热态一直落后时也要声明） | Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
-        static uint64_t rt_period; uint64_t period = present_period(o);
-        if (period && rt_period != period) { rt_period = period; set_time_constraint(&g_rt_main, period); }
-        rt_comp_tick(&g_rt_main, period);
-        if (mtl_link_active()) { if (!mtl_link_wait_tick(period ? 2 * period : 33333333ull) && wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
-        else if (wait) sleep_until_ns(at);
-    } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
-               // 机器满载时帧只会更慢、后台得到的墙钟只会更多，所以「消息后第 N 帧」截到的画面与负载无关
-               // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
-        static int pace = -1; static uint64_t step, last;
-        if (pace < 0) { const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK"); step = d ? strtoull(d, 0, 0) : 0; pace = e && atoi(e) && step; }
-        if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
-    }
-    g_acq_wait_ns += wait; g_pa_wait += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
-    return wait;
-}
+// [ETERNAL route B pace 26.11] The pacing wait of an acquire is dm_nvn_pace_acquire (nvn_present.c since 7.3б): route B calls the same one.
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     *idx = o->ntex ? o->next++ % o->ntex : 0;
@@ -1718,7 +1649,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // 该张上一次出图还没被出图线程处理完（显示跟不上、落后一整轮交换链）：等它归还，再交给游戏画
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
-    if (tk) { uint64_t w0 = now_ns(), rt = x_present_ticket(tk); if (rt) mtl_present_wait(rt); g_pq_wait_ns += now_ns() - w0; atomic_fetch_add(&g_pace_ctr[PC_TICKET_NS], now_ns() - w0); }   // [cmp16 counter] tk 是翻译队列的出图任务号 | tk is the translation queue's present job number
+    if (tk) { uint64_t w0 = now_ns(), rt = x_present_ticket(tk); if (rt) mtl_present_wait(rt); nvn_ps_pq_wait_ns += now_ns() - w0; atomic_fetch_add(&g_pace_ctr[PC_TICKET_NS], now_ns() - w0); }   // [cmp16 counter] tk 是翻译队列的出图任务号 | tk is the translation queue's present job number
 #ifdef DM_GAME_ETERNAL
     // [ETERNAL] DM_NVN_AHEAD (default 0 = off: with it the title -> menu transition hit VK_ERROR_DEVICE_LOST 3 of 4 times, and in game it
     // only capped the frame rate; kept for experiments) = 1: the game starts a frame only once translation has taken in the previous frame's present.
@@ -1744,7 +1675,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
       int xok = 1;   // [ETERNAL cmp16] AHEAD=4 skips the GPU poll when the translation wait already timed out (its fence would not be translated)
       static _Atomic uint64_t timeouts; if (ahead > 0 && !g_x_sync && xjob) { uint64_t w0 = now_ns(); xok = x_wait_for(xjob, ahead_ns); if (!xok) atomic_fetch_add(&g_pace_ctr[PC_XWAIT_TO], 1);
           if (!xok && atomic_fetch_add(&timeouts, 1) % 100 == 0) LOG("[nvn] DM_NVN_AHEAD=%d: translation still behind after %llu ms (%llu times)", ahead, (unsigned long long)(ahead_ns / 1000000), (unsigned long long)atomic_load(&timeouts));
-          const uint64_t dw = now_ns() - w0; g_pq_wait_ns += dw; atomic_fetch_add(&g_pace_ctr[PC_XWAIT_NS], dw); }
+          const uint64_t dw = now_ns() - w0; nvn_ps_pq_wait_ns += dw; atomic_fetch_add(&g_pace_ctr[PC_XWAIT_NS], dw); }
 #ifndef __OHOS__
       // [ETERNAL light-flicker] DM_NVN_AHEAD=2 / 3: besides translation, wait until the GPU has finished the previous present's frame (2) or the one before it (3,
       // one frame of run-ahead), bounded by DM_NVN_AHEAD_MS. The game then rewrites its per-frame uniform rings (light / shadow tables the zero-copy GPU reads in place)
@@ -1753,7 +1684,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
       static uint64_t st_n, st_gpu_ns, st_gpu_to;
       if (ahead >= 2 && !g_x_sync && (ahead != 4 || (xok && xjob))) { uint64_t fence = ahead == 2 ? atomic_load(&g_pf0) : atomic_load(&g_pf1), g0 = now_ns();
           if (fence && !(ahead == 4 ? gpu_wait_poll(fence, ahead_ns) : mtl_wait(fence, ahead_ns))) { st_gpu_to++; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_TO], 1); }   // [ETERNAL cmp16] 4: lock-free poll
-          const uint64_t dg = now_ns() - g0; st_gpu_ns += dg; g_pq_wait_ns += dg; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_NS], dg); }
+          const uint64_t dg = now_ns() - g0; st_gpu_ns += dg; nvn_ps_pq_wait_ns += dg; atomic_fetch_add(&g_pace_ctr[PC_GWAIT_NS], dg); }
       if (ahead >= 2 && ++st_n >= 300) { LOG("[nvn] AHEAD=%d gpu wait %.2f ms/acquire, %llu timeouts of %llu", ahead, st_gpu_ns / 1e6 / (double)st_n, (unsigned long long)st_gpu_to, (unsigned long long)st_n); st_n = st_gpu_ns = st_gpu_to = 0; }
 #endif
     }
@@ -1768,16 +1699,16 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
 
 // 帧边界：每次出图打印 / 落盘本帧各 NVN 函数调用次数
 // Frame boundary: on each present, print / write to disk the call count of each NVN function for this frame
+// [7.3б 3.12] the frame counter, the TSV file and the rest of the boundary are the present service's (nvn_present.c dump_frame, which calls
+// this first; frame = the number before it moves on)
 static uint64_t g_prev[NVN_NFUNC];
-static FILE *g_tsv;
-static void dump_frame(void) {
+void nvn_hle_frame_calls(uint64_t frame, FILE *g_tsv);
+void nvn_hle_frame_calls(uint64_t frame, FILE *g_tsv) {
     static int inited, nframes = 3, calls = 1;
     if (!inited) {
         inited = 1;
         const char *e = getenv("DM_NVN_FRAMES"); if (e) nframes = atoi(e);
         const char *c = getenv("DM_NVN_TSV_CALLS"); if (c) calls = atoi(c);   // 0 = 只写 @ 计时行（真机拉文件有大小上限，调用计数行占约 2/3） | 0 = write only the @ timing rows (pulling files from a real device has a size limit, and the call-count rows take about 2/3)
-        const char *t = getenv("DM_NVN_TSV"); if (t && !(g_tsv = fopen(t, "w"))) LOG("【红】打不开 %s", t);
-        if (g_tsv) fprintf(g_tsv, "# kind: nvn-per-frame  name 为 NVN 函数名时值 = 调用次数；@ 开头为计时埋点（ms / 个）\nframe\tname\tvalue\n");
     }
     uint64_t total = 0; unsigned nfn = 0;
     char line[8192]; size_t o = 0; line[0] = 0;
@@ -1786,31 +1717,19 @@ static void dump_frame(void) {
         g_prev[i] = c;
         if (!d) continue;
         total += d; nfn++;
-        if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
-        if (g_frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
+        if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", frame, nvn_names[i], d);
+        if (frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
     }
     if (g_tsv) fflush(g_tsv);
-    if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu：%u 个函数 %llu 次调用 |%s", g_frame ? "帧" : "初始化", g_frame, nfn, total, line);
-    else if (g_frame % 300 == 0) LOG("[nvn] 帧 %llu：%u 个函数 %llu 次调用", g_frame, nfn, total);
-    g_frame++; cs_dump();
-    // 每 300 帧读一次常驻内存，交图形层打内存读数行（mtl_mem_stat，低频封顶）。内存看门狗：常驻超过上限就报红自行退出——只在 Mac 宿主上缺省开（24 GB：宿主内存失控
-    // 会把整机拖进内核崩溃，同机别的程序两次如此），或测试时用 DM_MEM_CAP_GB=<整数> 指定；玩家的 iOS 包不设上限（被系统杀之前自己退没有意义，反而多一种闪退）
-    // Every 300 frames read resident memory and hand it to the graphics layer to print the memory readout line (mtl_mem_stat, low frequency, capped). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own. On by default only on the Mac host (24 GB: runaway host memory
-    // drags the whole machine into a kernel panic, which happened twice with other programs on the same machine), or set for tests with DM_MEM_CAP_GB=<integer>; the player's iOS app has no cap (exiting before the system kills it is pointless and only adds another kind of crash)
-    if (g_frame % 300 == 0) { task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) { unsigned long long mb = (unsigned long long)(vi.phys_footprint >> 20); unsigned long long ht = 0, hf = 0, hm = 0; int dm_guest_heap_stat(unsigned long long *, unsigned long long *, unsigned long long *); int hok = dm_guest_heap_stat(&ht, &hf, &hm);
-            void mtl_mem_stat(unsigned long long, unsigned long long, int, unsigned long long, unsigned long long, unsigned long long); mtl_mem_stat(g_frame, mb, hok, ht, hf, hm);
-            static long cap = -1; if (cap < 0) { const char *e = getenv("DM_MEM_CAP_GB"); cap = e ? atol(e) : DM_MEM_CAP_DEFAULT_GB; }
-            if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("【红】内存看门狗：常驻 %llu MB 超过上限 %ld GB（帧 %llu），自行退出", mb, cap, (unsigned long long)g_frame); _exit(86); } } }
-    dm_guest_frame_tick();   // 确定性客体时钟（DM_DETCLOCK，宿主 hle_os.c）：每次出图推进固定步长；未开为空操作 | Deterministic guest clock (DM_DETCLOCK, host hle_os.c): each present advances a fixed step; a no-op when not enabled
+    if (frame <= (uint64_t)nframes) LOG("[nvn] %s %llu：%u 个函数 %llu 次调用 |%s", frame ? "帧" : "初始化", frame, nfn, total, line);
+    else if (frame % 300 == 0) LOG("[nvn] 帧 %llu：%u 个函数 %llu 次调用", frame, nfn, total);
+    cs_dump();
 }
 // ---------- 计时埋点（逐帧行写进 DM_NVN_TSV：frame / @指标 / 值；每 300 帧汇总 p50 / p95 / 最大） ----------
 // ---------- Timing instrumentation (per-frame rows written to DM_NVN_TSV: frame / @metric / value; every 300 frames a summary of p50 / p95 / max) ----------
-#define TWIN 300
+#define TWIN NVN_PS_TWIN
 static double g_tw[6][TWIN]; static unsigned g_tn[6];
-static double g_pres_iv[TWIN]; static unsigned g_presn;   // 上屏间隔（ms；−1 = 被系统丢弃，0 = 无读数） | Present interval (ms; -1 = dropped by the system, 0 = no reading)
 __attribute__((weak)) double dm_brightness_now(void) { return -1; }
-__attribute__((weak)) void dm_perf_present(double iv_ms) { (void)iv_ms; }   // 缺省（单测）；宿主 diag.c 的强定义：常开性能记录 perf.txt | Default (unit tests); strong definition in the host's diag.c: always-on performance record perf.txt
 uint64_t dm_nvn_sub_cpu_ns(void) { return atomic_load(&g_cum_sub_cpu_ns); }   // 提交（不含出图）累计 CPU 纳秒 | Cumulative CPU nanoseconds of submit (excluding present)
 static uint64_t sub_cyc(void) { return atomic_load(&g_cum_sub_cyc); }
 extern uint64_t (*g_ub_sub_cpu_ns)(void), (*g_ub_sub_cyc)(void);
@@ -1825,46 +1744,6 @@ __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 static const char *const g_tname[6] = {"帧时间", "出帧工作", "NVN 提交+出图", "GPU", "翻译层录制期", "翻译层提交期"};
 static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
-// 发热归因（iOS DM_HEAT）：每帧 GPU 毫秒另存一圈，取「上次取数以来」的均值 / p95（最多最近 HRN 帧），与计时汇总的 300 帧窗口互不干扰
-// Thermal attribution (iOS DM_HEAT): per-frame GPU milliseconds are kept in a separate ring, taking the mean / p95 "since the last read" (at most the last HRN frames), without interfering with the timing summary's 300-frame window
-#define HRN 1024
-static double g_hr[HRN]; static uint64_t g_hn, g_hn_read;
-// [DOOM] On-screen frame counter (DoomPadView via jni nativeFrameStats): every 0.5 s of presents -> fps, mean / max frame interval
-// and mean GPU time of the frames completed in that window.
-// [fps-counter] (KB FE-FPS3, port-common/modules/fps-counter) six numbers: + [4] the CPU time of the frames finished in the window
-// (dm_frame_cpu_feed: the port's frame start -> its last submit, minus the waits it could take out; < 0 unknown) and [5] what [4] is (0 =
-// the waits for GPU / present / pacing taken out, 1 = with some waits in: an upper bound, the counter prints "C<="). GPU [3]: the frame's GPU
-// busy time (the translator: hud::gpu of xbg_game.cpp, the union of its slot spans with fps-counter; route B: vkn_mprof_gpu_last).
-enum { FS_N = 6 };
-static _Atomic float g_fs[FS_N] = {0, 0, 0, -1, -1, 0}; static double g_fs_gsum, g_fs_csum; static unsigned g_fs_gn, g_fs_cn; static int g_fs_ckind;
-void dm_frame_stats(float out[4]);
-// [fps-counter] the first n (<= 6) numbers (jni nativeFrameStats: as many as the Java array holds; the rest -1); the first 4 through
-// dm_frame_stats, so a port's own source of them (DOS2 route B: dm_vkn_nonvn_frame_stats) still answers
-void dm_frame_stats_n(float *out, int n) { float v[4]; dm_frame_stats(v); for (int i = 0; i < n && i < FS_N; i++) out[i] = i < 4 ? v[i] : atomic_load(&g_fs[i]); for (int i = FS_N; i < n; i++) out[i] = -1.f; }
-// [fps-counter] one frame's CPU time (ms) into the window, kind as g_fs[5]; the presenting thread (fstat_present's), as the GPU time
-void dm_frame_cpu_feed(double ms, int kind) { if (ms >= 0) { g_fs_csum += ms; g_fs_cn++; g_fs_ckind = kind; } }
-static void fstat_present(void) {
-    static int64_t last, win0; static unsigned n; static double sum, mx;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t t = ts.tv_sec * 1000000000LL + ts.tv_nsec;
-    if (last) { double ms = (t - last) / 1e6; sum += ms; if (ms > mx) mx = ms; n++; }
-    last = t; if (!win0) win0 = t;
-    if (t - win0 >= 500000000LL && n) {
-        atomic_store(&g_fs[0], (float)(n * 1e9 / (t - win0))); atomic_store(&g_fs[1], (float)(sum / n)); atomic_store(&g_fs[2], (float)mx);
-        atomic_store(&g_fs[3], g_fs_gn ? (float)(g_fs_gsum / g_fs_gn) : -1.f);
-        atomic_store(&g_fs[4], g_fs_cn ? (float)(g_fs_csum / g_fs_cn) : -1.f); atomic_store(&g_fs[5], (float)g_fs_ckind);   // [fps-counter]
-        { static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("fps-counter", 1, "the counter: frame, CPU %s (%s), GPU %s", g_fs_cn ? "known" : "unknown", g_fs_ckind ? "an upper bound" : "waits taken out", g_fs_gn ? "known" : "unknown"); } }   // [pc]
-        win0 = t; n = 0; sum = mx = 0; g_fs_gsum = 0; g_fs_gn = 0; g_fs_csum = 0; g_fs_cn = 0;
-    }
-}
-void dm_frame_stats(float out[4]) { for (int i = 0; i < 4; i++) out[i] = atomic_load(&g_fs[i]); }
-
-static int dcmp(const void *a, const void *b);
-void nvn_gpu_recent(double *avg, double *p95, unsigned *n) {
-    uint64_t hi = g_hn, lo = g_hn_read > hi ? hi : g_hn_read; if (hi - lo > HRN) lo = hi - HRN; g_hn_read = hi;
-    unsigned c = (unsigned)(hi - lo); static double v[HRN]; double s = 0;
-    for (unsigned i = 0; i < c; i++) { v[i] = g_hr[(lo + i) % HRN]; s += v[i]; }
-    qsort(v, c, sizeof *v, dcmp); *n = c; *avg = c ? s / c : -1; *p95 = c ? v[(c * 95) / 100 < c ? (c * 95) / 100 : c - 1] : -1;
-}
 static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static void tsummary(uint64_t frame) {
     char line[1024]; size_t o = 0;
@@ -1877,15 +1756,15 @@ static void tsummary(uint64_t frame) {
     { unsigned n = g_tn[0] < TWIN ? g_tn[0] : TWIN, over = 0; double v[TWIN];   // 帧间隔另起一行（M1 基线）：本窗口 > 16.7 ms 帧数与 p99 | frame interval gets its own line (M1 baseline): number of frames > 16.7 ms in this window and p99
       if (n) { memcpy(v, g_tw[0], n * sizeof *v); qsort(v, n, sizeof *v, dcmp); for (unsigned i = 0; i < n; i++) over += v[i] > 16.7;
         LOG("[nvn] 帧间隔 至帧 %llu：>16.7ms %u / %u 帧，p99 %.2f ms", frame, over, n, v[(n * 99) / 100 < n ? (n * 99) / 100 : n - 1]); } }
-    { unsigned n = g_presn < TWIN ? g_presn : TWIN, k = 0, drop = 0, discard = 0; double v[TWIN];   // 上屏：掉帧 = 间隔 > 16.7 × 1.5 ms 或被丢弃 | on-screen present: dropped frame = interval > 16.7 × 1.5 ms or discarded
-      for (unsigned i = 0; i < n; i++) { double x = g_pres_iv[i]; if (x < 0) { drop++; discard++; } else if (x > 0) { v[k++] = x; drop += x > 25.0; } }
+    { unsigned n = nvn_ps_presn < TWIN ? nvn_ps_presn : TWIN, k = 0, drop = 0, discard = 0; double v[TWIN];   // 上屏：掉帧 = 间隔 > 16.7 × 1.5 ms 或被丢弃 | on-screen present: dropped frame = interval > 16.7 × 1.5 ms or discarded
+      for (unsigned i = 0; i < n; i++) { double x = nvn_ps_pres_iv[i]; if (x < 0) { drop++; discard++; } else if (x > 0) { v[k++] = x; drop += x > 25.0; } }
       task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT; double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS ? vi.phys_footprint / 1048576.0 : -1;
       double br = dm_brightness_now();   // footprint / 亮度随上屏行带出：不依赖拍入口观测门（营地局也有） | footprint / brightness are carried on the on-screen present row: does not depend on the tick-entry observation gate (camp runs have it too)
       // 上屏间隔 p5 / p50 / p95：整除的帧率三个数相同（144 Hz 屏 72 帧都是 13.9）；不整除时两档交替（60 帧在 144 Hz 屏上 13.9 / 20.8）
       // Present interval p5 / p50 / p95: with an evenly dividing frame rate all three are equal (72 fps on a 144 Hz screen is 13.9 for all); otherwise two tiers alternate (60 fps on a 144 Hz screen gives 13.9 / 20.8)
       if (k) { qsort(v, k, sizeof *v, dcmp); LOG("[nvn] 上屏 至帧 %llu：%u 帧，掉帧 %u（丢弃 %u），间隔 p5 %.2f / p50 %.2f / p95 %.2f，p99 %.2f ms；footprint %.0f MiB；亮度 %.2f；温控 %d", frame, k + discard, drop, discard,
           v[(k * 5) / 100], v[k / 2], v[(k * 95) / 100 < k ? (k * 95) / 100 : k - 1], v[(k * 99) / 100 < k ? (k * 99) / 100 : k - 1], fp, br, dm_thermal_now()); }
-      g_presn = 0; }
+      nvn_ps_presn = 0; }
     { static uint64_t pi, pc, pd, pf; uint64_t ci = atomic_load(&g_cum_sub_instr), cc = atomic_load(&g_cum_sub_cpu_ns), ps_, dr_; mtl_stats(&ps_, &dr_);   // 翻译层 | translation layer
       if (pf && frame > pf && dr_ > pd) LOG("[nvn] 翻译 至帧 %llu：每次绘制 %.0f 条指令，每帧提交 %.2f M 条 / CPU %.3f ms，每帧绘制 %.0f", frame,
           (double)(ci - pi) / (double)(dr_ - pd), (ci - pi) / 1e6 / (double)(frame - pf), (cc - pc) / 1e6 / (double)(frame - pf), (double)(dr_ - pd) / (double)(frame - pf));
@@ -1895,11 +1774,11 @@ static void tsummary(uint64_t frame) {
           uint64_t aw = 0, ag = 0; int an = 0; void mtl_alloc_stats(uint64_t *, uint64_t *, int *); mtl_alloc_stats(&aw, &ag, &an);
           static uint64_t pyn, pyns; uint64_t yn = 0, yns = 0; dm_main_yield_stats(&yn, &yns);
           LOG("[nvn] 翻译细项 至帧 %llu：每帧提交 周期 %.2f M（每条指令 %.2f 周期）、CPU %.3f ms 其中内核态 %.3f ms、墙钟 %.3f ms；平均主频 %.2f GHz（周期 / CPU 时间）；本线程 QoS %#x；分配器池 %d 个、累计等 GPU %llu 次；实时声明计算 %.2f ms；主线程让出 每帧 %.0f 次 / %.3f ms", frame,
-              cyc / 1e6 / nf, cyc / (double)(ci - pi), cpu / 1e6 / nf, (double)(ck - pk) / 1e6 / nf, (double)(cw - pw) / 1e6 / nf, cpu > 0 ? cyc / cpu : 0, (unsigned)qc, an, (unsigned long long)aw, g_rt_main.comp_ms, (double)(yn - pyn) / nf, (double)(yns - pyns) / 1e6 / nf); pyn = yn; pyns = yns; }
+              cyc / 1e6 / nf, cyc / (double)(ci - pi), cpu / 1e6 / nf, (double)(ck - pk) / 1e6 / nf, (double)(cw - pw) / 1e6 / nf, cpu > 0 ? cyc / cpu : 0, (unsigned)qc, an, (unsigned long long)aw, nvn_ps_rt_main.comp_ms, (double)(yn - pyn) / nf, (double)(yns - pyns) / 1e6 / nf); pyn = yn; pyns = yns; }
 #ifdef __APPLE__
         if (frame % 300 == 0) { unsigned wn = 0; uint32_t wq = dm_guest_work_qos(&wn); thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT; int okx = thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS;
             thread_time_constraint_policy_data_t tp; mach_msg_type_number_t tc = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t def = 0; int rt_live = thread_policy_get(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tp, &tc, &def) == KERN_SUCCESS && !def;   // def = 1：实时策略没在生效（没设上 / 被撤） | def = 1: the real-time policy is not in effect (never set / revoked)
-            LOG("[nvn] 线程策略：主线程 实时 计算 %.2f ms / 周期 %.2f ms，实时策略%s，当前优先级 %d（基础 %d，调度类 %d）；工作线程 %u 条 QoS %#x；出图 QoS %#x", g_rt_main.comp_ms, g_rt_main.period_ms, rt_live ? "在生效" : "未生效", okx ? xi.pth_curpri : -1, okx ? xi.pth_priority : -1, okx ? xi.pth_policy : -1, wn, wq, mtl_present_qos());
+            LOG("[nvn] 线程策略：主线程 实时 计算 %.2f ms / 周期 %.2f ms，实时策略%s，当前优先级 %d（基础 %d，调度类 %d）；工作线程 %u 条 QoS %#x；出图 QoS %#x", nvn_ps_rt_main.comp_ms, nvn_ps_rt_main.period_ms, rt_live ? "在生效" : "未生效", okx ? xi.pth_curpri : -1, okx ? xi.pth_priority : -1, okx ? xi.pth_policy : -1, wn, wq, mtl_present_qos());
             if (g_x_port) {   // 翻译线程：声明、实时策略在不在生效、当前 / 基础优先级、QoS（降级看这几项；在不在大核看「翻译细项」行的平均主频） | Translation thread: declaration, whether the real-time policy is in effect, current / base priority, QoS (check these for demotion; for whether it is on a performance core, see the average clock on the "translation detail" line)
                 thread_extended_info_data_t yi; mach_msg_type_number_t yc = THREAD_EXTENDED_INFO_COUNT; int oky = thread_info(g_x_port, THREAD_EXTENDED_INFO, (thread_info_t)&yi, &yc) == KERN_SUCCESS;
                 thread_time_constraint_policy_data_t yp; mach_msg_type_number_t ytc = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t ydef = 0; int y_live = thread_policy_get(g_x_port, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&yp, &ytc, &ydef) == KERN_SUCCESS && !ydef;
@@ -1932,236 +1811,6 @@ static void tsummary(uint64_t frame) {
         (long long)atomic_load(&g_tex_n), atomic_load(&g_tex_live) / 1048576.0, atomic_load(&g_tex_peak) / 1048576.0, atomic_load(&g_tex_cube_live) / 1048576.0);
     memset(g_tn, 0, sizeof g_tn);
 }
-// DM_SLOWFRAME=1（测试开关，真机经日志端口读）：逐帧计时先存近 16 帧环；滞后 8 帧（GPU / 上屏时刻已回）判掉帧，
-// 只对掉帧写一行「[slowframe]\t帧号\t@名=值…」进日志，另每 300 帧一行分母。不写逐帧文件：日志 tee 每行 fsync，逐行写会扰动读数
-// DM_SLOWFRAME=1 (test switch, read over the log port on a real device): per-frame timings are first stored in a ring of the last 16 frames; dropped frames are judged 8 frames late (GPU / on-screen present times are back by then),
-// and only for dropped frames is one line "[slowframe]\t<frame number>\t@<name>=<value>..." written to the log, plus one denominator line every 300 frames. No per-frame file is written: the log tee fsyncs every line, and writing line by line would disturb the readings
-#define SRN 16
-static struct { uint64_t f; int n; const char *k[64]; double v[64]; } g_sr[SRN];
-static int g_slow = -1;
-static int slow_on(void) { if (g_slow < 0) g_slow = getenv("DM_SLOWFRAME") != NULL; return g_slow; }
-static int frame_rec(void) { return g_tsv || slow_on(); }
-static void trow(uint64_t f, const char *name, double v) {
-    if (g_tsv) fprintf(g_tsv, "%llu\t%s\t%.3f\n", f, name, v);
-    if (slow_on()) { __typeof__(g_sr[0]) *r = &g_sr[f % SRN]; if (r->f != f) { r->f = f; r->n = 0; } if (r->n < 64) { r->k[r->n] = name; r->v[r->n++] = v; } }
-}
-static double srow(uint64_t f, const char *name, double dflt) {
-    __typeof__(g_sr[0]) *r = &g_sr[f % SRN];
-    if (r->f == f) for (int i = 0; i < r->n; i++) if (!strcmp(r->k[i], name)) return r->v[i];
-    return dflt;
-}
-// 掉帧口径：上屏间隔 > 16.7×1.5 ms 或 −1；无窗口（无上屏时刻）退回出图调用间隔
-// Dropped-frame definition: on-screen present interval > 16.7×1.5 ms or −1; without a window (no on-screen present time) fall back to the present call interval
-static void slow_emit(uint64_t f) {
-    static uint64_t judged, slow;
-    double pm = srow(f, "@presented_ms", 0), fr = srow(f, "@frame_ms", 0), lim = 1000.0 / 60 * 1.5;
-    int has = mtl_has_window(), bad = has ? (pm > lim || pm < 0) : fr > lim;
-    if (has ? pm != 0 : fr != 0) judged++;
-    if (bad) {
-        slow++;
-        char b[4096]; size_t o = snprintf(b, sizeof b, "[slowframe]\t%llu", f);
-        __typeof__(g_sr[0]) *r = &g_sr[f % SRN];
-        for (int i = 0; i < r->n && o < sizeof b - 64; i++) o += snprintf(b + o, sizeof b - o, "\t%s=%.3f", r->k[i], r->v[i]);
-        double m = 0; for (uint64_t p = f >= 3 ? f - 3 : 0; p < f; p++) { double x = srow(p, "@frame_ms", 0); if (x > m) m = x; }
-        snprintf(b + o, sizeof b - o, "\t@prev3_max_frame_ms=%.3f", m);
-        fprintf(stderr, "%s\n", b);
-    }
-    if (f % 300 == 0) fprintf(stderr, "[slowframe]\t#\t至帧 %llu\tjudged=%llu\tslow=%llu\t判据=%s\n", f, judged, slow, has ? "上屏间隔" : "出图调用间隔（无窗口）");
-}
-// 时间约束（实时）线程的声明：周期 = 出图周期，约束 = 周期，计算 = 这条线程每帧实际要用的 CPU 时间。
-// 原先计算量写死 2 ms，而游戏主线程（游戏逻辑 + 录制 + 提交回放）热态每帧约 10 ms——声明与实际差 5 倍：
-// 实时线程超出自己声明的计算量会被系统降级处理，性能控制器也按声明定频（系统就是靠这份声明得知帧期限和工作量的）。
-// DM_RT_COMP=<毫秒> 固定声明；缺省 auto = 每 120 帧取本线程每帧 CPU 时间的 p90，与已声明值差 > 15% 就重新声明（上限 0.9 × 周期）。
-// Declaration for the time-constraint (real-time) thread: period = present period, constraint = period, computation = the CPU time this thread actually needs per frame.
-// The computation used to be hard-coded at 2 ms, while the game main thread (game logic + recording + submit replay) takes about 10 ms per frame when hot - a 5× gap between declared and actual:
-// a real-time thread that exceeds its declared computation gets demoted by the system, and the performance controller also sets frequency from the declaration (this declaration is how the system learns the frame deadline and the workload).
-// DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the p90 of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
-static void set_time_constraint_comp(rt_decl *d, uint64_t period_ns, uint64_t comp_ns) {
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    if (comp_ns < 1000000ull) comp_ns = 1000000ull; if (comp_ns > period_ns * 9 / 10) comp_ns = period_ns * 9 / 10;
-#ifdef __APPLE__
-    thread_time_constraint_policy_data_t p = {
-        .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
-        .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
-    kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-#else
-    // 安卓没有时间约束线程策略：同一份声明（帧期限 + 每帧工作量）交给前端走系统性能提示（APerformanceHint），未实现时视为失败
-    // Android has no time-constraint thread policy: the same declaration (frame deadline + per-frame workload) is handed to the front end for the system performance hint (APerformanceHint); treated as failure when not implemented
-    int front_perf_hint(uint64_t period_ns, uint64_t comp_ns) __attribute__((weak));
-    kern_return_t kr = front_perf_hint && !front_perf_hint(period_ns, comp_ns) ? KERN_SUCCESS : KERN_FAILURE;
-#endif
-    if (kr == KERN_SUCCESS) { d->comp_ms = comp_ns / 1e6; d->period_ms = period_ns / 1e6; }
-    LOG("[nvn] %s时间约束策略（周期 %.3f ms、计算 %.3f ms）%s", d->who, period_ns / 1e6, comp_ns / 1e6, kr == KERN_SUCCESS ? "已设" : "设置失败");
-}
-static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
-static void set_time_constraint(rt_decl *d, uint64_t period_ns) { int f = rt_comp_fixed_ms(); set_time_constraint_comp(d, period_ns, f > 0 ? (uint64_t)f * 1000000ull : 2000000ull); }   // 首次：固定值，或 auto 的起始值 2 ms | first time: the fixed value, or auto's starting value of 2 ms
-// 每帧在取图处调：记本线程自上次以来的 CPU 时间；auto 模式下按 p90 重新声明
-// Called every frame at acquire: records this thread's CPU time since the last call; in auto mode re-declares based on p90
-static void rt_comp_tick(rt_decl *d, uint64_t period_ns) {   // 在被声明的那条线程上调（读本线程 CPU 时钟） | Call on the thread being declared (reads this thread's CPU clock)
-    if (rt_comp_fixed_ms() > 0 || !period_ns || !d->comp_ms) return;
-    uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); if (!d->last) { d->last = c; return; }
-    d->win[d->n++] = (double)(c - d->last) / 1e6; d->last = c;
-    if (d->n < 120) return;
-    double v[120]; memcpy(v, d->win, sizeof v); qsort(v, 120, sizeof *v, dcmp); d->n = 0;
-    double p90 = v[107], comp = p90 * 1.25, cap = period_ns * 0.9 / 1e6; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
-    if (comp > d->comp_ms * 1.15 || comp < d->comp_ms * 0.85) set_time_constraint_comp(d, period_ns, (uint64_t)(comp * 1e6));
-}
-static void sleep_until_ns(uint64_t dl) {   // 单调时钟上的绝对时刻 | absolute time on the monotonic clock
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    uint64_t now = now_ns(); if (dl <= now) return;
-    mach_wait_until(mach_absolute_time() + (dl - now) * tb.denom / tb.numer);
-}
-// 出图固定 60 Hz：自适应机制在 24/24 份真机日志第 60 帧退档且不再回升，本期先以 60 帧为硬底。
-// DM_PRESENT_HZ=0（不限帧率）只作显式的性能剖析开关：游戏部分界面逻辑按帧计数（同存档不限帧率时
-// SaveIndicatorPanel 4181 条、限 60 帧时 0 条，与真值一致），不限帧率在语义上是错的跑法，不能作判据 / 对拍 / 缺省。单测用 nvn_present_config 直接设
-// Present is fixed at 60 Hz: the adaptive mechanism stepped down at frame 60 in 24/24 real-device logs and never came back up, so for this phase 60 fps is the hard floor.
-// DM_PRESENT_HZ=0 (uncapped frame rate) serves only as an explicit performance profiling switch: some of the game's UI logic counts frames (with the same save, uncapped gives
-// 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
-static _Atomic int g_pa = -1; static int g_pa_k; static double g_pa_ema, g_pa_screen_hz; static unsigned g_pa_up; static uint64_t g_pa_last;
-static int pace_adapt_enabled(void) {
-    // [ETERNAL nx2a] DM_FRAME_PACING=1 (vulkan_present.cpp: display-timed presents that count real misses) turns the adaptive tier on unless DM_PACE_ADAPT says otherwise
-    if (g_pa < 0) { const char *e = getenv("DM_PACE_ADAPT"); if (e) g_pa = *e == '1'; else { const char *fp = getenv("DM_FRAME_PACING"); g_pa = fp && atoi(fp) > 0; } }
-    return g_pa;
-}
-static double present_auto_hz(double screen_hz) {
-#ifdef __ANDROID__
-    // Android has no Metal display-link pacer, so apply the power-saving target here.
-    if (mtl_fps_target() == 30) return dm_pace_hz(screen_hz, 30);
-#endif
-    // 自适应目标是最高60，而旧Apple策略是至少60；两者不共用取整方向。首帧/刷新率改变也受上限约束。
-    // Adaptive pacing caps at 60; the legacy Apple policy has a floor of 60. Cap the first frame and refresh changes too.
-    if (pace_adapt_enabled() && screen_hz > 0) return screen_hz / nvn_adaptive_divisor(screen_hz, g_pa_k, g_pa_screen_hz);
-    return dm_pace_hz(screen_hz, 60);
-}
-static int g_hz = -1, g_display_mode, g_hz_auto;   // g_hz_auto：有窗口、没用 DM_PRESENT_HZ 钉住——帧率跟着窗口所在屏的刷新率取整除档（每帧重读，换屏即换） | g_hz_auto: has a window and not pinned by DM_PRESENT_HZ; the frame rate takes the evenly dividing tier of the refresh rate of the screen the window is on (re-read every frame, changes with the screen)
-void nvn_present_config(int hz, int display_mode) { g_hz = hz; g_display_mode = display_mode; g_hz_auto = 0; }
-// [pace-vote] The frame cap the player / the game chose (Hz; 0 = uncapped), not the tier the pacer runs at now (DM_PACE_ADAPT's adaptive tier
-// is not a cap: 60 here): the ADPF target's period and the window's vote (perf_android.c, port-common/modules/pace-vote). [ETERNAL] own
-// version (the module's reads DM_PRESENT_MAX_HZ, which Eternal does not have): DM_PRESENT_HZ pinned = that rate (0 = uncapped), eco 30, else 60;
-// DM_VK_NATIVE=1 unpaced (DM_VK_NATIVE_PACE=0, the default; owner 26.11: no frame cap) = 0, so =1 keeps the marker vote and a 16.67 ms target.
-// [fps-limit 3.12] ... unless the player set the gear's limit (host/hle_etr_vkn_pace.c etr_vkn_pace_limit_hz): then that limit (the ADPF target is
-// its period; the vote 60 Hz for 30, the 90 Hz mode for 45 / 90 in perf_android.c).
-int etr_vkn_pace_level(void) __attribute__((weak));
-int etr_vkn_pace_limit_hz(void) __attribute__((weak));
-double dm_pace_cap_hz(void) {
-    if (etr_vkn_mode() == 1 && !(etr_vkn_pace_level && etr_vkn_pace_level())) return etr_vkn_pace_limit_hz ? etr_vkn_pace_limit_hz() : 0;
-    if (g_hz >= 0 && !g_hz_auto) return g_hz;
-#ifdef __ANDROID__
-    if (mtl_fps_target() == 30) return 30;
-#endif
-    return 60;
-}
-double front_display_refresh(char *name, size_t n);
-static void present_cfg(const win_t *o) {
-    if (g_hz >= 0) return;
-    // 有窗口仍缺省 display 间隔模式；无窗口缺省 game 模式。环境变量可覆盖固定 60 Hz。
-    // With a window the default is still display interval mode; without a window the default is game mode. Environment variables can override the fixed 60 Hz.
-    int scr = mtl_display_hz();
-    const char *e = getenv("DM_PRESENT_HZ"); g_hz = e ? atoi(e) : 60; g_hz_auto = !e && scr > 0;
-    if (!g_hz) LOG("[nvn] 【警告】DM_PRESENT_HZ=0：不限帧率，帧节奏非真机，界面逻辑可能偏离（仅供性能剖析，不能用于判据 / 对拍）");
-    // 剪口（有意偏离原版行为）：DM_PRESENT_INTERVAL=display 时不按游戏设的出图间隔，每个节拍出一帧，
-    // 固定 60 帧硬底；逻辑 25 拍不变，且客户端按帧计数的界面逻辑不受影响——
-    // 同存档同输入下两模式 UI 消息流逐条一致。证明（选角前）：r9 game / display 60 ×3 / display 120 ×2 共 6 组 uicmp 一致
-    // （存档指示按时序竞态豁免），关键消息时刻差在 game 自身噪声带内；进局后的证明尚缺，待动作脚本覆盖
-    // Cut (intentional deviation from the original game's behavior): with DM_PRESENT_INTERVAL=display the present interval set by the game is not followed and one frame is presented per display-link tick,
-    // with a fixed hard floor of 60 fps; the logic stays at 25 ticks, and the client's frame-counted UI logic is unaffected -
-    // with the same save and the same input, the UI message streams of the two modes match message by message. Proof (before character select): r9 game / display 60 ×3 / display 120 ×2, 6 groups in total, uicmp consistent
-    // (the save indicator is exempted as a timing race), and the timing differences of key messages are within game mode's own noise band; proof after entering a run is still missing, pending action script coverage
-    const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : scr > 0;
-    char name[128]; front_display_refresh(name, sizeof name);
-    if (g_hz_auto) LOG("[nvn] 出图节拍 %.2f Hz，间隔模式 %s（游戏设的出图间隔 %d；屏幕 %s，刷新率 %.2f Hz，取整除的一档）", present_auto_hz(mtl_display_refresh()), g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        *name ? name : "主屏", mtl_display_refresh());
-    else LOG("[nvn] 出图节拍 %d Hz，间隔模式 %s（游戏设的出图间隔 %d；%s）", g_hz, g_display_mode ? "display（每节拍一帧，剪口）" : "game（原版语义）", o->interval,
-        e ? "DM_PRESENT_HZ 钉住" : "无窗口，固定 60 Hz");
-}
-// 自适应出图档（DM_PACE_ADAPT=1；鸿蒙缺省开）：跑不到 60 档时，原节拍器从不起作用，游戏帧的开始时刻跟着 GPU 栅栏忽早忽晚（实测 8 / 48 ms 交替），
-// 游戏按墙钟推进动画，屏上就是「卡一下、快进一下」。这里按屏幕刷新率的整数分之一（120 Hz：60 / 40 / 30 / 24 / 20）选当前撑得住的最高一档，
-// 让节拍器按这一档均匀放行游戏帧。撑不住的判据取整条流水线的瓶颈：max（游戏线程每帧 CPU 的均值，翻译线程真实每帧 CPU，GPU 每帧时间）。
-// 降档：瓶颈超过本档周期 3% 立即降；升档：瓶颈低于上一档周期的 88%、连续 90 帧才升，避免来回跳。
-// Adaptive present tier (DM_PACE_ADAPT=1; on by default on HarmonyOS): below the 60 tier the original pacer never engages, so game frame starts follow the GPU fences early
-// or late (measured alternating 8 / 48 ms); the game advances animation by wall clock, so the screen shows "stall, then fast-forward". This picks, among integer fractions of
-// the screen refresh (120 Hz: 60 / 40 / 30 / 24 / 20), the highest tier currently sustainable and lets the pacer release game frames evenly at it. "Sustainable" uses the
-// whole pipeline's bottleneck: max(mean game-thread CPU per frame, actual translation-thread CPU per frame, GPU time per frame).
-// Step down at once when the bottleneck exceeds this tier's period by 3%; step up only after 90 consecutive frames below 88% of the faster tier's period, to avoid flapping.
-__attribute__((weak)) uint64_t dm_present_late_count(void) { return 0; } __attribute__((weak)) double xbg_recent_gpu_ms(void) { return -1; }   // 空的弱定义（不是弱声明）：苹果链接器要求弱引用链接时有定义；Vulkan 后端 / 鸿蒙平台层给强定义 | empty weak definitions (not declarations): Apple's linker needs a weak reference to resolve; the Vulkan backend / HarmonyOS platform give the strong ones
-static void pace_adapt_tick(double screen_hz) {
-    if (!pace_adapt_enabled() || screen_hz <= 0) return;
-    // 游戏侧取本线程 CPU 时间（不含任何等待）：墙钟减节拍等待会把下游等待（合成器按时放帧 → 翻译线程等交换链 → 游戏等翻译）算进去，形成越降越慢的正反馈
-    // Game side uses this thread's CPU time (no waits at all): wall clock minus pacing wait would count downstream waits (compositor releasing frames on time → translation waits for
-    // the swapchain → game waits for translation), a positive feedback loop that keeps lowering the tier
-    uint64_t now = now_ns(), cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); static uint64_t pcpu; g_pa_wait = 0;
-    if (!g_pa_last || !pcpu || !cpu || cpu < pcpu) { g_pa_last = now; pcpu = cpu; return; }   // 差值前校验，避免无符号下溢 | Validate before unsigned subtraction
-    double iv = (now - g_pa_last) / 1e6, busy = (cpu - pcpu) / 1e6; g_pa_last = now; pcpu = cpu;
-    if (iv > 250) return;   // 读取画面 / 卡住的帧不计 | loading-screen / stuck frames are not counted
-    g_pa_ema += (busy - g_pa_ema) / 16;
-    // 同步翻译运行在游戏线程上，其CPU已含在游戏帧CPU里，不再作为另一条流水线重复统计。
-    // Synchronous translation runs on the game thread and is already included in the game's frame CPU.
-    double need = g_pa_ema, gm = xbg_recent_gpu_ms ? xbg_recent_gpu_ms() : -1, cm = g_x_sync ? -1 : atomic_load(&g_pa_xcpu_ms);
-    if (gm > need) need = gm; if (cm > need) need = cm;
-    int kmin = nvn_adaptive_min_divisor(screen_hz), kmax = nvn_adaptive_max_divisor(screen_hz);
-    g_pa_k = nvn_adaptive_divisor(screen_hz, g_pa_k, g_pa_screen_hz);   // 刷新率变了（LTPO）：保持周期不变 | refresh rate changed (LTPO): keep the period
-    g_pa_screen_hz = screen_hz;
-    double per = g_pa_k * 1000.0 / screen_hz;
-    // 按「实际是否赶上上屏节拍」决定档位，不按负载时间：降到慢档后系统会降 GPU / CPU 频率，负载时间随之拉长（Mate90：GPU 15 → 28 ms），
-    // 按负载判升档就永远回不去（DVFS 锁死）。降档：最近 60 帧里错过节拍 ≥ 6 帧；升档：稳定一段时间后试快一档，先放 20 帧让频率爬升，
-    // 再看 60 帧，错过 ≥ 4 帧就退回且下次试升间隔翻倍（3 s 起，最多 60 s）。错过节拍由平台出图计数（dm_present_late_count），没有就按游戏帧间隔超出周期 25% 计。
-    // Decide the tier by whether frames actually make their display slots, not by load times: after stepping down the system lowers GPU / CPU clocks and load times stretch
-    // (Mate90: GPU 15 → 28 ms), so a load-based step-up never fires again (DVFS lock-in). Step down: >= 6 of the last 60 frames missed their slot; step up: after a stable period try
-    // the faster tier, skip 20 frames while clocks ramp, then judge 60 frames; >= 4 misses reverts and doubles the next probe interval (from 3 s, at most 60 s). Misses come from the
-    // platform present counter (dm_present_late_count); without it, a game frame interval 25% over the period counts as a miss.
-    static unsigned wn, skip, misses_local; static int probing; static uint64_t late0, stable_since, backoff = 3000000000ull;
-    uint64_t lc = dm_present_late_count ? dm_present_late_count() : 0;
-    if (!dm_present_late_count && iv > per * 1.25) misses_local++;
-    if (!stable_since) { stable_since = now; late0 = lc; }
-    if (skip) { skip--; late0 = lc; wn = 0; misses_local = 0; return; }
-    if (++wn < 60) return;
-    unsigned misses = dm_present_late_count ? (unsigned)(lc - late0) : misses_local; wn = 0; late0 = lc; misses_local = 0;
-    if (probing) {
-        probing = 0; stable_since = now;
-        if (misses >= 4 && g_pa_k < kmax) { g_pa_k++; backoff = backoff * 2 > 60000000000ull ? 60000000000ull : backoff * 2; LOG("[nvn] 出图档 试升失败，退回 %.1f FPS（60 帧错过 %u 帧；下次 %.0f s 后再试）", screen_hz / g_pa_k, misses, backoff / 1e9); }
-        else { backoff = 3000000000ull; LOG("[nvn] 出图档 ↑ %.1f FPS 站稳（60 帧错过 %u 帧；游戏 %.1f / 翻译 %.1f / GPU %.1f ms）", screen_hz / g_pa_k, misses, g_pa_ema, cm, gm); }
-    } else if (misses >= 6 && g_pa_k < kmax) { g_pa_k++; stable_since = now; LOG("[nvn] 出图档 ↓ %.1f FPS（60 帧错过 %u 帧；游戏 %.1f / 翻译 %.1f / GPU %.1f ms）", screen_hz / g_pa_k, misses, g_pa_ema, cm, gm); }
-    else if (g_pa_k > kmin && now - stable_since > backoff) { g_pa_k--; probing = 1; skip = 20; LOG("[nvn] 出图档 试升 %.1f FPS", screen_hz / g_pa_k); }
-    (void)need; (void)per;
-}
-static uint64_t present_period(const win_t *o) {
-    present_cfg(o);
-    int itv = g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; double hz = g_hz_auto ? present_auto_hz(mtl_display_refresh()) : g_hz;
-    return hz > 0 ? (uint64_t)(itv * 1e9 / hz) : 0;
-}
-// [ETERNAL route B pace 26.11] The pacing and statistics steps of nvnQueuePresentTexture as functions, so that DM_VK_NATIVE=1 (our own
-// present, host/hle_etr_vkn_pace.c) runs the same ones. dm_nvn_pace_period: the period of the next present (DM_PRESENT_HZ / the screen's
-// tier, DM_PRESENT_INTERVAL, the window's interval, eco 30 fps, the adaptive tier: tick = 1 once a present moves it on).
-uint64_t dm_nvn_pace_period(const NVNwindow *w, int tick) { if (tick && g_hz_auto && !dm_detclock_enabled()) pace_adapt_tick(mtl_display_refresh()); return present_period((const win_t *)w); }
-static void display_feed(uint64_t f, uint64_t slot, uint64_t period) {
-    static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // 屏幕上相邻两帧的显示间隔（掉帧看这个） | display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
-}
-// the presented times (s) of presents n-8 / n-9 (0 = no reading, a_ < 0 = dropped): @presented_ms, the ring tsummary reports, DM_NVN_UB,
-// dm_perf_present (perf.txt, dm_3d_scale_feed)
-static void presented_feed(uint64_t f, double a_, double b_) {
-    if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", (a_ - b_) * 1e3);
-    g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
-    { double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0); mtl_ub_present(iv_); }   // 同进程交替测量（DM_NVN_UB）按相统计上屏间隔；没开时只是一次原子读 | same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
-    dm_perf_present(a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0));   // 上屏间隔另存一圈，tsummary 每 300 帧报掉帧（M1 判据） | on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
-    if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6);   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
-}
-// DM_VK_NATIVE=1: a present of our own driver (nvnQueuePresentTexture of the HLE does not run): the on-screen counter (fstat_present ->
-// dm_frame_stats -> jni nativeFrameStats; gpu_ms: GPU time of a completed frame, < 0 = none), @display_ms, and with have the presented
-// interval of the present 8 back (a_ / b_ as mtl_presented_time gives them). Call before dm_nvn_frame_mark (the frame number).
-void dm_nvn_present_feed(uint64_t slot, uint64_t period, int have, double a_, double b_, double gpu_ms) {
-    const uint64_t f = g_frame;
-    // [longframe-diag] [ETERNAL route B] DM_VK_NATIVE=1 never runs the HLE present's @frame_ms row: the same hook on our presents (the interval
-    // between two feeds; period 0 = uncapped, judged against 60 fps as the header does)
-    { static uint64_t lf_prev; const uint64_t lf_now = now_ns(); if (dm_lfd_on() && lf_prev) dm_lfd_frame(f, lf_now - lf_prev, period); lf_prev = lf_now;
-      static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("longframe-diag", dm_lfd_on(), "%s (route B presents)", dm_lfd_why()); } }   // [pc]
-    fstat_present();
-    if (gpu_ms >= 0) { g_hr[g_hn++ % HRN] = gpu_ms; g_fs_gsum += gpu_ms; g_fs_gn++; }
-    display_feed(f, slot, period);
-    if (have && f >= 8) presented_feed(f, a_, b_);
-}
-// [ETERNAL route B 2.1] DM_VK_NATIVE=1 presents without nvnQueuePresentTexture of the HLE (host/hle_etr_vkn_frame.c): the frame boundary
-// (frame counter, per-frame dumps; the host command segments are reclaimed by it) still moves on
-void dm_nvn_frame_mark(void) { dump_frame(); }
 int (*g_nvn_loadscreen_up)(void);   // 宿主登记：读取画面此刻是否开着（diag.c 订阅界面消息时填；图形单测里为空 = 不设闸） | host registration: whether the loading screen is up right now (filled in when diag.c subscribes to UI messages; null in graphics unit tests = no gate)
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
@@ -2179,11 +1828,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     // Loading screen on first entering a run: if the background pipeline warm-up has not finished, wait for it here (the loading screen stays a bit longer), so that after entering the run no pipelines are compiled on the fly on the submit thread. When warm-up finished long ago this passes with a single check
     { static int gate;
       if (!gate && g_nvn_loadscreen_up && g_nvn_loadscreen_up()) { gate = 1; int ms = mtl_warm_wait(15000); if (ms) LOG("[nvn] 进局读取画面等管线预热 %d ms", ms); } }
-    present_cfg(o);
+    nvn_ps_present_cfg(o);
     gfx_enter();
     uint64_t t0 = now_ns();
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // 只入队，立即返回；ticket 存翻译队列的任务号 | Enqueue only and return at once; ticket holds the translation queue's job number
-        xjob j = {XJ_PRESENT, 0, NULL, snap_tex(o->tex[idx]), present_period(o) / 1e9}; memcpy(j.crop, o->crop, sizeof j.crop);
+        xjob j = {XJ_PRESENT, 0, NULL, snap_tex(o->tex[idx]), nvn_ps_present_period(o) / 1e9}; memcpy(j.crop, o->crop, sizeof j.crop);
         o->ticket[idx] = x_push(&j); o->done[idx] = x_fence(); atomic_store(&g_prev_present_job, atomic_load(&g_last_present_job)); g_last_present_job = o->ticket[idx];   // [ETERNAL cmp16] prev: DM_NVN_AHEAD=4
 #ifndef __OHOS__
         atomic_store(&g_pf1, atomic_load(&g_pf0)); atomic_store(&g_pf0, o->done[idx]);   // frame-age classes for nvnSyncWait (DM_NVN_SYNC_LAG / GW stats)
@@ -2191,62 +1840,61 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     }
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
-    uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
+    uint64_t f = nvn_ps_frame, ps, dr; mtl_stats(&ps, &dr);
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF：录制期 = 除提交外全部已实现函数耗时；提交期 = QueueSubmitCommands | DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}
         uint64_t rec = 0, sub = 0;
         static uint64_t acc[NVN_NFUNC];
         for (unsigned i = 0; i < NVN_NFUNC; i++) { uint64_t t = atomic_exchange(&nvn_prof_ticks[i], 0); acc[i] += t; if (i == isub) sub = t; else rec += t; }
-        if ((g_frame + 1) % TWIN == 0) {   // 每 300 帧列出耗时最多的 5 个函数 | every 300 frames list the 5 most time-consuming functions
+        if ((nvn_ps_frame + 1) % TWIN == 0) {   // 每 300 帧列出耗时最多的 5 个函数 | every 300 frames list the 5 most time-consuming functions
             char line[1024]; size_t o = 0;
             for (int k = 0; k < 5; k++) { unsigned best = 0; for (unsigned i = 1; i < NVN_NFUNC; i++) if (acc[i] > acc[best]) best = i;
                 if (!acc[best]) break; o += snprintf(line + o, sizeof line - o, " %s %.2f ms；", nvn_names[best] + 3, acc[best] * tb.numer / tb.denom / 1e6); acc[best] = 0; }
             LOG("[nvn] 翻译层耗时前 5（近 300 帧合计）：%s", line); memset(acc, 0, sizeof acc);
         }
-        trow(g_frame, "@rec_ms", rec * tb.numer / tb.denom / 1e6); trow(g_frame, "@submit_ms", sub * tb.numer / tb.denom / 1e6);
+        nvn_ps_trow(nvn_ps_frame, "@rec_ms", rec * tb.numer / tb.denom / 1e6); nvn_ps_trow(nvn_ps_frame, "@submit_ms", sub * tb.numer / tb.denom / 1e6);
         tpush(4, rec * tb.numer / tb.denom / 1e6); tpush(5, sub * tb.numer / tb.denom / 1e6);
     }
     if (prev_in) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv); XTRACE_COUNT("dm-game-frame", f); XTRACE_COUNT("dm-frame-ms", (int64_t)fr);
-        trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv);
-        dm_frame_cpu_feed(wk - (g_acq_wait_ns + g_pq_wait_ns) / 1e6, 1);   // [fps-counter] the game thread's frame (end of the last present -> this one)
+        nvn_ps_trow(f, "@frame_ms", fr); nvn_ps_trow(f, "@work_ms", wk); nvn_ps_trow(f, "@nvn_ms", nv);
+        dm_frame_cpu_feed(wk - (nvn_ps_acq_wait_ns + nvn_ps_pq_wait_ns) / 1e6, 1);   // [fps-counter] the game thread's frame (end of the last present -> this one)
         // minus its pacing sleep and its wait for the present queue; the game's SyncWait polls stay in (timing them would cost): an upper bound, "C<="
-        if (dm_lfd_on()) dm_lfd_frame(f, t0 - prev_in, present_period(o));   // [longframe-diag] a frame >= DM_LONGFRAME_X (2) x the period: the sampler logs its top 3 threads
-        { static int pcd; if (!pcd) { pcd = 1; void pc_note(const char *id, int applied, const char *fmt, ...); pc_note("longframe-diag", dm_lfd_on(), "%s", dm_lfd_why()); } }   // [pc]
+        nvn_ps_longframe(f, t0 - prev_in, nvn_ps_present_period(o));   // [longframe-diag] a frame >= DM_LONGFRAME_X (2) x the period: the sampler logs its top 3 threads (nvn_present.c)
         // 慢帧归因（只在开 DM_NVN_TSV 时取）：本帧出图线程 CPU 时间（换线程记 −1）、进程全部线程 CPU、取图等待按帧累计、出图调用时刻（与 GPU / 上屏时刻同基：进程起点 ms）
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
-        trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
-        if (frame_rec()) {
+        nvn_ps_trow(f, "@wait_ms", nvn_ps_acq_wait_ns / 1e6); nvn_ps_trow(f, "@pq_wait_ms", nvn_ps_pq_wait_ns / 1e6);
+        if (nvn_ps_frame_rec()) {
             static pthread_t pth; static uint64_t pcpu, pproc;
             uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
-            trow(f, "@cpu_ms", pcpu && pthread_equal(th, pth) ? (c - pcpu) / 1e6 : -1); pth = th; pcpu = c;
+            nvn_ps_trow(f, "@cpu_ms", pcpu && pthread_equal(th, pth) ? (c - pcpu) / 1e6 : -1); pth = th; pcpu = c;
             struct rusage ru; getrusage(RUSAGE_SELF, &ru);
             uint64_t pc = (uint64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000000ull + (uint64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1000ull;
-            if (pproc) trow(f, "@proc_cpu_ms", (pc - pproc) / 1e6); pproc = pc;
-            trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
+            if (pproc) nvn_ps_trow(f, "@proc_cpu_ms", (pc - pproc) / 1e6); pproc = pc;
+            nvn_ps_trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
         }
-        trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
+        nvn_ps_trow(f, "@passes", (double)(ps - prev_pass)); nvn_ps_trow(f, "@draws", (double)(dr - prev_draw));
         static uint64_t pl, pst, pf, pudc; uint64_t l, st, fu; mtl_bw(&l, &st, &fu);
-        trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
-        uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
+        nvn_ps_trow(f, "@rt_load_mb", (l - pl) / 1048576.0); nvn_ps_trow(f, "@rt_store_mb", (st - pst) / 1048576.0); nvn_ps_trow(f, "@pass_full_rw", (double)(fu - pf));
+        uint64_t udc = mtl_udc_saved_bytes(); nvn_ps_trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
         pl = l; pst = st; pf = fu; pudc = udc;
         static uint64_t pae, par; uint64_t ae_, ar_; mtl_args_stats(&ae_, &ar_);
-        trow(f, "@args_enc", (double)(ae_ - pae)); trow(f, "@args_reuse", (double)(ar_ - par)); pae = ae_; par = ar_;
+        nvn_ps_trow(f, "@args_enc", (double)(ae_ - pae)); nvn_ps_trow(f, "@args_reuse", (double)(ar_ - par)); pae = ae_; par = ar_;
         static uint64_t puc, pus; uint64_t uc_, us_; mtl_use_stats(&uc_, &us_);
-        static uint64_t pdo; uint64_t do_ = mtl_ds_omit(); trow(f, "@ds_omit", (double)(do_ - pdo)); pdo = do_;
-        trow(f, "@use_call", (double)(uc_ - puc)); trow(f, "@use_skip", (double)(us_ - pus)); puc = uc_; pus = us_;
+        static uint64_t pdo; uint64_t do_ = mtl_ds_omit(); nvn_ps_trow(f, "@ds_omit", (double)(do_ - pdo)); pdo = do_;
+        nvn_ps_trow(f, "@use_call", (double)(uc_ - puc)); nvn_ps_trow(f, "@use_skip", (double)(us_ - pus)); puc = uc_; pus = us_;
         static uint64_t pfa, pre_; uint64_t fa_, pr_, up_, re_; nvn_dirty_stats(&fa_, &pr_); mtl_pkg_stats(&up_, &re_);
-        trow(f, "@faults", (double)(fa_ - pfa)); trow(f, "@reuploads", (double)(re_ - pre_)); pfa = fa_; pre_ = re_;
+        nvn_ps_trow(f, "@faults", (double)(fa_ - pfa)); nvn_ps_trow(f, "@reuploads", (double)(re_ - pre_)); pfa = fa_; pre_ = re_;
         static uint64_t pmc, pmp, pmn; uint64_t mc_, mpg_, mn_; nvn_dirty_mp_stats(&mc_, &mpg_, &mn_);
-        trow(f, "@mprotect_calls", (double)(mc_ - pmc)); trow(f, "@mprotect_pages", (double)(mpg_ - pmp)); trow(f, "@mprotect_ms", (mn_ - pmn) / 1e6); pmc = mc_; pmp = mpg_; pmn = mn_;
-        double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
-        trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
+        nvn_ps_trow(f, "@mprotect_calls", (double)(mc_ - pmc)); nvn_ps_trow(f, "@mprotect_pages", (double)(mpg_ - pmp)); nvn_ps_trow(f, "@mprotect_ms", (mn_ - pmn) / 1e6); pmc = mc_; pmp = mpg_; pmn = mn_;
+        double up_ms = mtl_upload_ns_take() / 1e6; nvn_ps_trow(f, "@upload_ms", up_ms);
+        nvn_ps_trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
         // 分账：本帧提交线程同步创建数 + 与 UIMSG 同一时钟的时刻（离线按读取画面区间把帧分成 前端 / 读取 / 局内）
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; mtl_create_stats(&lib_, &pso_);
-        trow(f, "@lib_new", (double)(lib_ - plib)); trow(f, "@pso_new", (double)(pso_ - ppso));
+        nvn_ps_trow(f, "@lib_new", (double)(lib_ - plib)); nvn_ps_trow(f, "@pso_new", (double)(pso_ - ppso));
         {   // 长帧日志：本帧各项先记进环，等 8 帧后 GPU 时间到了再决定打不打（见下） | long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; mtl_create_ns(&lns, &pns); mtl_pkg_stats(&up, &rup); ub = mtl_upload_bytes();
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->ls = g_nvn_loadscreen_up ? g_nvn_loadscreen_up() : 0; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
@@ -2254,19 +1902,19 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             plns = lns; ppns = pns; pup = up; prup = rup; pub = ub;
         }
         plib = lib_; ppso = pso_;
-        trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
+        nvn_ps_trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
         // 单调时钟的绝对秒数：按时间轮换的进程内对照（gfx-ab-toggle、DM_HLE_SPIN_AB）据此给每帧分相位
         // absolute monotonic seconds, so time-based in-process A/B runs (gfx-ab-toggle, DM_HLE_SPIN_AB) can split frames by phase
-        { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); trow(f, "@mono_s", ts.tv_sec + ts.tv_nsec / 1e9); }
+        { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); nvn_ps_trow(f, "@mono_s", ts.tv_sec + ts.tv_nsec / 1e9); }
         // 客体线程唤醒次数，及其中目标在自旋、省掉信号的次数（hle_thread.c 的 wake）
         // Guest thread wakes, and those whose target was spinning so no signal was sent (hle_thread.c's wake)
-        { static uint64_t pw, pk; uint64_t w, k; dm_hle_wake_counts(&w, &k); trow(f, "@wakes", (double)(w - pw)); trow(f, "@wake_skips", (double)(k - pk)); pw = w; pk = k; }
-        trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
-        trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
+        { static uint64_t pw, pk; uint64_t w, k; dm_hle_wake_counts(&w, &k); nvn_ps_trow(f, "@wakes", (double)(w - pw)); nvn_ps_trow(f, "@wake_skips", (double)(k - pk)); pw = w; pk = k; }
+        nvn_ps_trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
+        nvn_ps_trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); nvn_ps_trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); nvn_ps_trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
     } else atomic_store(&g_nvn_ns, 0);
-    g_acq_wait_ns = g_pq_wait_ns = 0;
-    fstat_present();
-    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; g_fs_gsum += g; g_fs_gn++; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
+    nvn_ps_acq_wait_ns = nvn_ps_pq_wait_ns = 0;
+    nvn_ps_fstat_present();
+    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); nvn_ps_trow(f - 8, "@gpu_ms", g); nvn_ps_gpu_feed(g); }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
           // 「长」是相对近况说的：稳定跑在 30 帧（菜单 / 无窗口宿主）或持续过载时每帧都 > 20 ms，那不是长帧，不刷屏——要比近 16 帧的滑动均值高出四成才算
@@ -2285,27 +1933,27 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
               const lf_rec *pv = &g_lf[(f - 9) % LFN]; int hidden = r->ls || (f >= 9 && pv->f == f - 9 && pv->ls);
               if (hidden) strlcat(b, "；接读取画面，不可见", sizeof b);
               dm_longframe_note(b); } }
-        uint64_t g0, g1; if (frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
+        uint64_t g0, g1; if (nvn_ps_frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { nvn_ps_trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); nvn_ps_trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
     prev_in = t0; prev_pass = ps; prev_draw = dr;
-    dump_frame();
-    if (g_frame % TWIN == 0) tsummary(g_frame);
+    dm_nvn_frame_mark();
+    if (nvn_ps_frame % TWIN == 0) tsummary(nvn_ps_frame);
     { static uint64_t pc, py, pf; uint64_t i_, y_, c_ = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); thr_counts(&i_, &y_);   // 主线程（游戏线程）的每帧 CPU 与平均主频：与「翻译细项」行的翻译线程对照，分「整机降频」还是「翻译线程被放小核」 | Per-frame CPU and average clock of the main (game) thread: compared with the translation thread on the "translation detail" line, to tell "whole-chip downclocking" from "translation thread placed on an efficiency core"
-      if (g_frame % TWIN == 0) { if (pf && g_frame > pf && c_ > pc) { double gh = (double)(y_ - py) / (double)(c_ - pc); const char *src = "周期 / CPU 时间";
+      if (nvn_ps_frame % TWIN == 0) { if (pf && nvn_ps_frame > pf && c_ > pc) { double gh = (double)(y_ - py) / (double)(c_ - pc); const char *src = "周期 / CPU 时间";
 #ifdef __ANDROID__
           if (y_ == py && dm_cpu_cur_khz) { int k = dm_cpu_cur_khz(sched_getcpu()); if (k > 0) { gh = k / 1e6; src = "当前核 cpufreq，无周期计数器"; } }   // [ETERNAL][measure] A0: the cycle counters read 0 on Android
 #endif
-          LOG("[nvn] 主线程 至帧 %llu：每帧 CPU %.2f ms，平均主频 %.2f GHz（%s）", (unsigned long long)g_frame, (c_ - pc) / 1e6 / (double)(g_frame - pf), gh, src); } pc = c_; py = y_; pf = g_frame; } }
-    { xjob j = {XJ_FRAME}; j.frame = g_frame; j.period = present_period(o) / 1e9; x_push(&j); }   // 帧号随队列生效（见翻译队列说明） | The frame number takes effect in queue order (see the translation queue notes)
+          LOG("[nvn] 主线程 至帧 %llu：每帧 CPU %.2f ms，平均主频 %.2f GHz（%s）", (unsigned long long)nvn_ps_frame, (c_ - pc) / 1e6 / (double)(nvn_ps_frame - pf), gh, src); } pc = c_; py = y_; pf = nvn_ps_frame; } }
+    { xjob j = {XJ_FRAME}; j.frame = nvn_ps_frame; j.period = nvn_ps_present_period(o) / 1e9; x_push(&j); }   // 帧号随队列生效（见翻译队列说明） | The frame number takes effect in queue order (see the translation queue notes)
     // 真机语义：出图只入队、立即返回；本帧显示时刻按节拍器排，该贴图到「显示时刻 + 一个周期」才可再获取（阻塞在 AcquireTexture）
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     // [ETERNAL route B pace 26.11] the same steps, shared with DM_VK_NATIVE=1 (host/hle_etr_vkn_pace.c): dm_nvn_pace_period (adaptive tier +
     // the period), nvn_pace_present (the slot, avail), display_feed / presented_feed (above)
     const uint64_t period = dm_nvn_pace_period(w, 1), slot = nvn_pace_present(&o->pace, o->avail, idx, dm_nvn_pace_now(), period);
-    display_feed(f, slot, period);
+    nvn_ps_display_feed(f, slot, period);
     // 实际呈现间隔（窗口模式）：滞后 8 次出图取（呈现回调已到），第 n 次与第 n−1 次之差；−1 = 被丢弃
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
-    if (o->presents > 9) { uint64_t n = o->presents - 8; presented_feed(f, mtl_presented_time(n), mtl_presented_time(n - 1)); }
-    if (f >= 8 && slow_on()) slow_emit(f - 8);
+    if (o->presents > 9) { uint64_t n = o->presents - 8; nvn_ps_presented_feed(f, mtl_presented_time(n), mtl_presented_time(n - 1)); }
+    if (f >= 8 && nvn_ps_slow_on()) nvn_ps_slow_emit(f - 8);
     prev_out = now_ns();
 }
 
@@ -2336,7 +1984,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
         return 0;
     }
 #ifdef DM_GAME_ETERNAL
-    if (s->pool->vp && !vpool_host(s->pool, s->off, s->size)) {   // [ETERNAL] beyond the host range reserved for a virtual pool (see vpool_init)
+    if (s->pool->vp && !nvn_vpool_host(s->pool, s->off, s->size)) {   // [ETERNAL] beyond the host range reserved for a virtual pool (see vpool_init)
         LOG("【红】BufferInitialize: virtual pool %p has no host range at %#llx+%#llx", (void *)s->pool, (long long)s->off, (unsigned long long)s->size);
         return 0;
     }
@@ -2801,44 +2449,10 @@ NVN_NOPROTO(nvnProgramSetSampleShading, void, NVNprogram *p, int mode) { (void)p
 
 #ifdef DM_GAME_ETERNAL
 // ---------- [ETERNAL] Sparse (virtual) memory pools ----------
-// Design ported from nxnative (MIT, https://github.com/seedds/nxnative, dm/gfx/nvn/hle_nvn.c: vpool_reserve / vpool_map / vpt_* /
-// nvn_sparse_* / nvnMemoryPoolMapVirtual), adapted from macOS vm_remap to Linux / Android shared memory.
-// A virtual pool (flags 0x200) is a GPU address range with no storage; nvnMemoryPoolMapVirtual maps 4 KB pages of physical pools
-// (flags 0x100) into it. id Tech 7 streams textures that way: they are created in a virtual pool, their pages mapped later.
-// Host approach:
-//  - Initialize gives every virtual pool a host address range of its own (vpool_init: anonymous, MAP_NORESERVE, read / write), so
-//    nvnMemoryPoolGetBufferAddress / texture and buffer storage are real host addresses. Pages never mapped read as zero, as
-//    NVN_DEVICE_INFO_SUPPORTS_ZERO_FROM_UNMAPPED_VIRTUAL_POOL_PAGES (1) promises; a host write there lands in private pages.
-//    The range is registered as one GPU pool (mtl_pool_add). It is not dirty-tracked: the CPU writes physical pages, not these.
-//  - A physical pool's storage is moved onto a memfd at Initialize (phys_share: its bytes copied, the same address mapped
-//    MAP_SHARED), so a mapping request mmaps the same file pages over its part of the virtual range (MAP_FIXED): both addresses then
-//    read and write the same memory, as the GPU page table does on hardware (nxnative: vm_remap). Unmapping puts zero pages back.
-//    Where a physical page cannot be aliased (no memfd: zero-copy pool, failed memfd, host page not 4 KB) its bytes are copied in
-//    instead and refreshed from the physical pages before a texture upload (nvn_sparse_refresh); buffers there see the copy.
-//  - Every request is also kept in a 4 KB page table (the physical memory behind each virtual page, the mapping generation that
-//    set it), as in nxnative: the engine re-checks a texture of a virtual pool only when a mapping in its range changed or the CPU
-//    wrote a physical page behind it since its upload (nvn_sparse_since; the physical pools are dirty-tracked).
-// NVNmappingRequest is 0x28 bytes: {physical pool, physical offset, virtual offset, size, storage class} (nxnative's layout; the
-// storage class is ignored: the host has no page kinds).
-#include <sys/syscall.h>
-#include <errno.h>
-#ifndef MFD_CLOEXEC
-#define MFD_CLOEXEC 1u
-#endif
-typedef struct { NVNmemoryPool *phys; int64_t poff, voff; uint64_t size; int32_t storage_class, _pad; } map_req;
-_Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
-enum { VPT_LEAF = 512 };                               // a page-table leaf covers 2 MB
-#define VP_MAX_HOST (64ull << 30)                      // host range reserved per virtual pool at most (address space only)
-typedef struct { const uint8_t *phys; uint64_t gen; uint32_t alias; } vpte;   // alias: the host page is the physical page (else a copy)
-struct vpool { pool_t *pool; uint8_t *base; uint64_t len, size, nleaf, top; vpte **pt; };   // len: host range; size: the pool's
-struct pshare { const pool_t *pool; uint8_t *mem; uint64_t size; int fd; uint64_t *rev; int dmabuf; uint64_t fo; };   // [ETERNAL route B 3.4] fo: mem lies at fd offset fo (a slice of route B's arena)   // a physical pool on a memfd; rev: see rev_set (bindless-events); [ETERNAL route B 2.13] dmabuf: fd is an AHB chunk's dma-buf
-static void rev_clear(const uint8_t *phys, uint64_t vp);   // [ETERNAL] bindless-events reverse map, below
-static struct vpool **g_vp; static int g_nvp, g_cvp;   // under g_vp_mu
-static struct pshare *g_ps; static int g_nps, g_cps;
-static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t g_vp_gen;                      // bumped per mapping request
-static _Atomic uint64_t g_vp_calls, g_vp_reqs, g_vp_aliased, g_vp_copied, g_vp_unmapped, g_vp_retired;
-static uint64_t host_pg(void) { static uint64_t pg; if (!pg) pg = (uint64_t)sysconf(_SC_PAGESIZE); return pg; }
+// [7.3б 3.12] The host memory of the sparse pools is gfx/nvn/nvn_sparse.c (DOOM Eternal builds without this file; route B keeps it). What
+// stays here is the translator's part of them, the doors nvn_sparse.c asks when the HLE NVN is built (nvn_hle_sparse_*, weak there):
+// the translator's pool list (mtl_pool_add / _del), the pool-flags registry, its zero-copy sparse buffer (DM_GFX_ZC_VIRTUAL) and the
+// physical pools' AHardwareBuffer chunks, its write tracker. dm_nvn_sparse_notr = 1 (route B's install) leaves them out (nvn_sparse.c).
 // [ETERNAL] DM_GFX_ZC_VIRTUAL (xbg_game.cpp namespace zcv): zero-copy GPU access to virtual pools through sparse buffers. The Vulkan engine gives the strong
 // definitions; these weak empty ones keep a build without it on the memfd / copy path (weak definitions, not declarations: see xbg_wtrack_remapped).
 //  xbg_zcv_enabled: mapping ops wanted; xbg_zcv_phys_map: a physical pool on AHardwareBuffer chunks, their dma-buf fds out (0 = keep the memfd path);
@@ -2847,400 +2461,28 @@ __attribute__((weak)) int xbg_zcv_enabled(void) { return 0; }
 __attribute__((weak)) int xbg_zcv_phys_map(const void *owner, void *p, size_t n, int *fds, int cap, size_t *chunk_bytes) { (void)owner; (void)p; (void)n; (void)fds; (void)cap; (void)chunk_bytes; return 0; }
 __attribute__((weak)) void xbg_zcv_vpool_map(const void *owner, void *base, size_t len, size_t size) { (void)owner; (void)base; (void)len; (void)size; }
 __attribute__((weak)) void xbg_zcv_ops(const void *vbase, const uint64_t (*op)[4], int n) { (void)vbase; (void)op; (void)n; }
-static uint8_t *vpool_host(const pool_t *o, int64_t off, uint64_t n) {   // host address of [off, off+n) of a virtual pool, NULL beyond its host range
-    const struct vpool *v = (const struct vpool *)o->vp;
-    if (!v || off < 0 || (uint64_t)off > v->len || n > v->len - (uint64_t)off) return NULL;
-    return v->base + off;
-}
-// [ETERNAL route B 3.1] DM_VK_NATIVE=1 + DM_VK_NATIVE_CREATE (host/hle_etr_vkn_make.c): route B answers nvnMemoryPoolInitialize / Finalize
-// itself and keeps only the HOST memory of the sparse pools here (nvn_sparse_pool). dm_nvn_sparse_notr = 1 (set once at route B's
-// install, before any pool exists; never at DM_VK_NATIVE=0) leaves the translator's part of the virtual pools out: its pool list
-// (mtl_pool_add / _del), the pool-flags registry and its sparse buffer (xbg_zcv_vpool_map; MapVirtual's xbg_zcv_ops). The physical
-// pools' AHardwareBuffer chunks (xbg_zcv_phys_map) stay: route B imports their dma-bufs (hle_etr_vkn_pool.c phys_import, 2.13).
-int dm_nvn_sparse_notr;
-// [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 1 (host/hle_etr_vkn_nonvn.c, set once at route B's install, before any pool
-// exists; never at DM_VK_NATIVE=0 / 2): a physical pool's pages go on route B's own exportable memory (phys_map: fds[0] = its dma-buf for the
-// whole pool, *fd_off = where the pool's pages start in it (a slice of an arena), returns 1; 0 = refused -> memfd), and its Finalize tells
-// route B (phys_unmap).
-int (*dm_nvn_phys_map_hook)(const void *owner, void *p, size_t n, int *fd, uint64_t *fd_off);
-void (*dm_nvn_phys_unmap_hook)(const void *owner);
-// op 0: a virtual pool's host range (1 = made); 1: a physical pool's shared pages; 2: virtual finalize; 3: physical finalize.
-int nvn_sparse_pool(void *pool, int op);
-int nvn_sparse_pool(void *pool, int op) {
-    pool_t *o = (pool_t *)pool;
-    switch (op) { case 0: vpool_init(o); return o->vp != NULL; case 1: phys_share(o); return 1; case 2: vpool_fini(o); return 1; case 3: phys_unshare(o); return 1; default: return -1; }
-}
-uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n);
-uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n) { return vpool_host((const pool_t *)pool, off, n); }
-static void vpool_init(pool_t *o) {
-    uint64_t pg = host_pg(), len = o->size < VP_MAX_HOST ? o->size : VP_MAX_HOST;
-    len = (len + pg - 1) & ~(pg - 1);
-    if (!len) { LOG("【红】virtual pool %p: size 0", (void *)o); return; }
-    void *dm_mmap_low40(size_t len, int prot, int flags);   // hle_svc.c: GPU addresses must fit the game's 40 bits
-    void *a = dm_mmap_low40(len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
-    if (a == MAP_FAILED) { LOG("【红】virtual pool %p: cannot reserve %#llx bytes of address space (errno %d): not backed", (void *)o, (unsigned long long)len, errno); return; }
-    struct vpool *v = calloc(1, sizeof *v); uint64_t nleaf = (o->size + (2u << 20) - 1) >> 21;
-    if (!v || !(v->pt = calloc(nleaf ? nleaf : 1, sizeof *v->pt))) die("sparse pool allocation failed");
-    v->pool = o; v->base = a; v->len = len; v->size = o->size; v->nleaf = nleaf;
-    pthread_mutex_lock(&g_vp_mu);
-    if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (size_t)(g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
-    g_vp[g_nvp++] = v; o->vp = v; o->mem = a;
-    int nvp = g_nvp;
-    pthread_mutex_unlock(&g_vp_mu);
-    if (!dm_nvn_sparse_notr) {   // [ETERNAL route B 3.1] the translator's part (see dm_nvn_sparse_notr)
-    mtl_pool_add(a, len);
-    // CPU_NO_ACCESS is dropped: the range aliases physical pools the CPU reads, so GPU results written here must reach memory
-    pool_flags_add(o, a, len, (int)(o->flags & ~(uint32_t)NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));
-    xbg_zcv_vpool_map(o, a, len, o->size);   // [ETERNAL] DM_GFX_ZC_VIRTUAL: its sparse buffer (nothing when off); Finalize's xbg_zc_pool_unmap drops it
-    }
-    static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16 || len < o->size)
-        LOG("%s virtual pool %p (%#llx bytes, flags %#x): host range %p+%#llx, zero until mapped (%d virtual pools)", len < o->size ? "【红】" : "[nvn]",
-            (void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len, nvp);
-}
-static void vpool_fini(pool_t *o) {
-    pthread_mutex_lock(&g_vp_mu);
-    struct vpool *v = (struct vpool *)o->vp;
-    for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
-    o->vp = NULL;
-    pthread_mutex_unlock(&g_vp_mu);
-    if (!v) return;
-    if (!dm_nvn_sparse_notr) mtl_pool_del(v->base);   // [ETERNAL route B 3.1]
-    // Commands already recorded may still read the range on the render thread: drop the aliases and private pages (fresh zero
-    // pages over it) but keep the address range reserved instead of unmapping it under them
-    if (mmap(v->base, v->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != v->base)
-        LOG("【红】virtual pool %p finalize: cannot reset its host range (errno %d)", (void *)o, errno);
-    uint64_t r = atomic_fetch_add(&g_vp_retired, v->len) + v->len;
-    LOG("[nvn] virtual pool %p finalized: host range %p+%#llx reset and kept reserved (%.1f GB retired)", (void *)o, v->base, (unsigned long long)v->len, (double)r / (1 << 30));
-    pthread_mutex_lock(&g_vp_mu);   // [ETERNAL] bindless-events: its pages stop being users of their physical pages
-    for (uint64_t l = 0; l < v->nleaf; l++) if (v->pt[l]) for (uint64_t k = 0; k < VPT_LEAF; k++) if (v->pt[l][k].phys) rev_clear(v->pt[l][k].phys, ((uint64_t)(uintptr_t)v->base + (l << 21) + (k << 12)) >> 12);
-    pthread_mutex_unlock(&g_vp_mu);
-    for (uint64_t l = 0; l < v->nleaf; l++) free(v->pt[l]);
-    free(v->pt); free(v); o->mem = NULL;
-}
-static int page_zero(const uint8_t *p, uint64_t n) { const uint64_t *q = (const uint64_t *)p; uint64_t acc = 0; for (uint64_t i = 0; i < n / 8; i++) acc |= q[i]; return !acc; }
-static void phys_share(pool_t *o) {
-    uint64_t pg = host_pg();
-    if (pg != 0x1000 || (((uintptr_t)o->mem | o->size) & (pg - 1))) {
-        static int n; if (!n++) LOG("[nvn] physical pool %p+%#llx: not 4 KB aligned or host page %#llx: kept private, virtual pools copy its pages (later cases not logged)", (void *)o->mem, (unsigned long long)o->size, (unsigned long long)pg);
-        return;
-    }
-    // [ETERNAL] DM_GFX_ZC_VIRTUAL: the pool's pages become AHardwareBuffer (dma-buf) chunks the GPU imports, mapped at the pool's address (contents carried
-    // over by the engine); the aliases below then map those dma-bufs, one shared entry per chunk, so a virtual pool's sparse buffer binds the very pages its
-    // host range shows. No chunks (off, or a chunk failed): the memfd below, as before.
-    // [ETERNAL route B 3.4] DM_VK_NATIVE=1 + DM_VK_NATIVE_NONVN bit 1 (host/hle_etr_vkn_nonvn.c): route B's own exportable memory instead of the
-    // translator's chunks (one dma-buf for the whole pool; 0 = refused: the memfd below, never the translator)
-    { int fds[64]; size_t cb = 0; uint64_t fo = 0; const int nc = dm_nvn_phys_map_hook ? dm_nvn_phys_map_hook(o, o->mem, o->size, &fds[0], &fo) : xbg_zcv_phys_map(o, o->mem, o->size, fds, 64, &cb);
-      if (dm_nvn_phys_map_hook && nc > 0) cb = o->size;   // (one slice: the whole pool)
-      if (nc > 0) {
-          { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
-          pthread_mutex_lock(&g_vp_mu);
-          for (int i = 0; i < nc; i++) {
-              const uint64_t at = (uint64_t)i * cb, n = o->size - at < cb ? o->size - at : cb;
-              if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
-              g_ps[g_nps++] = (struct pshare){o, o->mem + at, n, fds[i], calloc((size_t)(n >> 12), sizeof(uint64_t)), 1, fo};
-          }
-          const int nps = g_nps;
-          pthread_mutex_unlock(&g_vp_mu);
-          static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
-              LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on %d %s chunk(s), virtual pools alias them and bind them on the GPU (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, nc,
-                  dm_nvn_phys_map_hook ? "dma-buf (route B's own memory, 3.4)" : "AHardwareBuffer", nps);
-          return;
-      } }
-    int fd = (int)syscall(__NR_memfd_create, "nvn-physical-pool", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, (off_t)o->size)) { LOG("【红】physical pool %p+%#llx: memfd failed (errno %d): kept private, virtual pools copy its pages", (void *)o->mem, (unsigned long long)o->size, errno); if (fd >= 0) close(fd); return; }
-    uint8_t *tmp = mmap(NULL, o->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (tmp == MAP_FAILED) { LOG("【红】physical pool %p+%#llx: memfd mmap failed (errno %d): kept private", (void *)o->mem, (unsigned long long)o->size, errno); close(fd); return; }
-    uint64_t copied = 0;
-    for (uint64_t at = 0; at < o->size; at += 0x1000) if (!page_zero(o->mem + at, 0x1000)) { memcpy(tmp + at, o->mem + at, 0x1000); copied += 0x1000; }   // pages never written stay unbacked
-    void *fx = mmap(o->mem, o->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-    munmap(tmp, o->size);
-    if (fx != (void *)o->mem) die("physical pool %p+%#llx: MAP_FIXED of its memfd failed (errno %d): its storage is gone", (void *)o->mem, (unsigned long long)o->size, errno);
-    { extern void dm_alias_mark_shared(const void *p, size_t n); dm_alias_mark_shared(o->mem, o->size); }   // UnmapPhysicalMemory keeps it shared
-    pthread_mutex_lock(&g_vp_mu);
-    if (g_nps == g_cps && !(g_ps = realloc(g_ps, (size_t)(g_cps = g_cps ? 2 * g_cps : 64) * sizeof *g_ps))) die("physical pool table allocation failed");
-    g_ps[g_nps++] = (struct pshare){o, o->mem, o->size, fd, calloc((size_t)(o->size >> 12), sizeof(uint64_t))};   // [ETERNAL] rev: zero pages, committed only where pages get mapped
-    int nps = g_nps;
-    pthread_mutex_unlock(&g_vp_mu);
-    static _Atomic unsigned told; if (atomic_fetch_add(&told, 1) < 16)
-        LOG("[nvn] physical pool %p (%#llx bytes, flags %#x) at %p: on a memfd (%#llx bytes carried over), virtual pools alias its pages (%d shared)", (void *)o, (unsigned long long)o->size, o->flags, (void *)o->mem, (unsigned long long)copied, nps);
-}
-// [ETERNAL route B 2.13] the dma-buf of a physical pool that lies on ONE AHardwareBuffer chunk (DM_GFX_ZC_VIRTUAL): a dup the caller owns, so our own
-// driver (dm/host/hle_etr_vkn_pool.c, DM_VK_NATIVE=1) imports the very pages its virtual pools' host ranges alias. -1 = none (memfd, several chunks).
-int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size);
-int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) {
-    int fd = -1, n = 0;
-    pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < g_nps; i++) if ((const void *)g_ps[i].pool == pool) { n++; if (g_ps[i].dmabuf && !g_ps[i].fo && g_ps[i].mem == (const uint8_t *)mem && g_ps[i].size == size) fd = g_ps[i].fd; }   // [3.4] (not a slice at an offset of an arena)
-    if (n != 1) fd = -1;
-    const int d = fd >= 0 ? dup(fd) : -1;
-    pthread_mutex_unlock(&g_vp_mu);
-    return d;
-}
-static void phys_unshare(const pool_t *o) {   // the guest keeps the storage (still the shared pages, same bytes); only the fd goes
-    if (dm_nvn_phys_unmap_hook) dm_nvn_phys_unmap_hook(o);   // [ETERNAL route B 3.4] its memory (route B releases what nobody took)
-    pthread_mutex_lock(&g_vp_mu);
-    int found = 0;
-    // [ETERNAL] DM_GFX_ZC_VIRTUAL: a pool on AHardwareBuffer chunks has one entry per chunk (the memfd path: one)
-    for (int i = 0; i < g_nps;) if (g_ps[i].pool == o && g_ps[i].mem >= o->mem && g_ps[i].mem < o->mem + o->size) { close(g_ps[i].fd); free(g_ps[i].rev); g_ps[i] = g_ps[--g_nps]; found = 1; } else i++;
-    pthread_mutex_unlock(&g_vp_mu);
-    // [ETERNAL] the pages are ordinary guest memory again: the next UnmapPhysicalMemory detaches them (fresh private pages)
-    if (found) { extern void dm_alias_unmark_shared(const void *p, size_t n); dm_alias_unmark_shared(o->mem, o->size); }
-}
-// [ETERNAL] Does a live physical pool (memfd-backed, aliased by virtual pools) overlap [p, p+n)? (UnmapPhysicalMemory refuses those
-// pages, as Horizon refuses to unmap memory a device still maps.)
-int dm_nvn_phys_live(const void *p, size_t n) {
-    const uint8_t *a = (const uint8_t *)p; int live = 0;
-    pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < g_nps && !live; i++) live = a < g_ps[i].mem + g_ps[i].size && g_ps[i].mem < a + n;
-    pthread_mutex_unlock(&g_vp_mu);
-    return live;
-}
-// [ETERNAL] DM_ALIAS_TRACK_RESET (hle_svc.c): MapPhysicalMemory has just committed fresh, zeroed, writable pages at [p, p+n) of the alias
-// region. The graphics write trackers may still hold state for those addresses from before the pages were unmapped (a tracked pool
-// that outlived the unmap, a wtrack region that is only released with the renderer): a page recorded read-only is writable now, so
-// the game's new contents are written without a fault and the GPU keeps the old copy (black lobby after a level, 30.10). Reset them:
-//   nvn_dirty: tracked pages -> not protected, written at generation ++now (nvn_dirty_reset_pages);
-//   xbg_wtrack: pages of a region -> writable and dirty, so the next snapshot copies them again and protects them afresh.
-// Called after the remap and the zeroing, never on a page of a live physical pool (those stay their memfd pages and are never
-// remapped: Unmap refuses them). apply = 0 only counts what would be reset (DM_ALIAS_TRACK_RESET=2).
 // weak empty definition, not a weak declaration (see mtl_event_read: Apple linkers want every reference resolved); the Vulkan engine (xbg_game.cpp) gives the strong one
 __attribute__((weak)) size_t xbg_wtrack_remapped(void *addr, size_t len, int apply) { (void)addr; (void)len; (void)apply; return 0; }
-void dm_nvn_alias_remapped(const void *p, size_t n, int apply) {
-    static _Atomic unsigned calls; static _Atomic uint64_t tot_pages, tot_stale, tot_wt;
-    if (!n) return;
-    if (dm_nvn_phys_live(p, n)) {   // rare: split by host page and skip the live pool's pages
-        size_t pg = (size_t)getpagesize(); const uint8_t *q = (const uint8_t *)p;
-        for (size_t at = 0; at < n; at += pg) if (!dm_nvn_phys_live(q + at, pg)) dm_nvn_alias_remapped(q + at, pg, apply);
-        return;
-    }
-    uint64_t stale = 0, pages = nvn_dirty_reset_pages(p, n, apply, &stale);
-    size_t wt = xbg_wtrack_remapped((void *)p, n, apply);
-    atomic_fetch_add(&tot_pages, pages); atomic_fetch_add(&tot_stale, stale); atomic_fetch_add(&tot_wt, wt);
-    if (!pages && !wt) return;   // the common case: nothing tracked there, nothing to say
-    unsigned c = atomic_fetch_add(&calls, 1) + 1;
-    if (c <= 16 || !(c & (c - 1)))
-        LOG("[mem] alias track reset%s: %p+%#zx: %llu dirty-tracked pages (%llu recorded read-only), %zu wtrack pages; total %u calls, %llu pages (%llu read-only), %llu wtrack pages",
-            apply ? "" : " (dry run)", p, n, (unsigned long long)pages, (unsigned long long)stale, wt, c, (unsigned long long)atomic_load(&tot_pages), (unsigned long long)atomic_load(&tot_stale), (unsigned long long)atomic_load(&tot_wt));
+// a virtual pool got its host range (nvn_sparse.c vpool_init): the translator's pool list, the pool flags (CPU_NO_ACCESS is dropped: the range
+// aliases physical pools the CPU reads, so GPU results written here must reach memory), its sparse buffer (nothing when off; Finalize's
+// xbg_zc_pool_unmap drops it)
+void nvn_hle_sparse_vpool_made(const void *owner, void *base, uint64_t len, uint64_t size, uint32_t flags);
+void nvn_hle_sparse_vpool_made(const void *owner, void *base, uint64_t len, uint64_t size, uint32_t flags) {
+    mtl_pool_add(base, len);
+    pool_flags_add(owner, base, len, (int)(flags & ~(uint32_t)NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));
+    xbg_zcv_vpool_map(owner, base, len, size);
 }
-static int ps_run(const uint8_t *a, uint64_t n, int *fd, uint64_t *off, uint64_t *run) {   // [ETERNAL] the shared entry holding a: *run = the part of n inside it. Caller holds g_vp_mu
-    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) < g_ps[i].size) { const uint64_t rel = (uint64_t)(a - g_ps[i].mem); *fd = g_ps[i].fd; *off = g_ps[i].fo + rel; *run = n < g_ps[i].size - rel ? n : g_ps[i].size - rel; return 1; }
-    return 0;
-}
-static int ps_find(const uint8_t *a, uint64_t n, int *fd, uint64_t *off) {   // caller holds g_vp_mu
-    for (int i = 0; i < g_nps; i++) if (a >= g_ps[i].mem && (uint64_t)(a - g_ps[i].mem) <= g_ps[i].size && n <= g_ps[i].size - (uint64_t)(a - g_ps[i].mem)) { *fd = g_ps[i].fd; *off = g_ps[i].fo + (uint64_t)(a - g_ps[i].mem); return 1; }
-    return 0;
-}
-// Page table of a virtual pool (see above). Caller holds g_vp_mu
-static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
-// [ETERNAL] bindless-events: reverse of the page table, per physical page of a memfd-backed physical pool: the (up to two) virtual host
-// pages that map it, as page number + 1 in 29-bit fields (a | b << 29), bit 63 = a third mapping was dropped (unknown users). The
-// translation thread turns "the CPU wrote physical page P" into the textures that sample it (nvn_sparse_phys_users) instead of asking
-// every texture of a virtual pool whether it changed (nvn_sparse_since). Caller holds g_vp_mu.
-#define REV_MASK ((1ull << 29) - 1)
-#define REV_OVF (1ull << 63)
-static uint64_t *rev_slot(const uint8_t *p) {
-    static int last;
-    if (last < g_nps && p >= g_ps[last].mem && (uint64_t)(p - g_ps[last].mem) < g_ps[last].size) return g_ps[last].rev ? g_ps[last].rev + ((uint64_t)(p - g_ps[last].mem) >> 12) : NULL;
-    for (int i = 0; i < g_nps; i++) if (p >= g_ps[i].mem && (uint64_t)(p - g_ps[i].mem) < g_ps[i].size) { last = i; return g_ps[i].rev ? g_ps[i].rev + ((uint64_t)(p - g_ps[i].mem) >> 12) : NULL; }
-    return NULL;
-}
-static int rev_has(uint64_t e, uint64_t vp) { return vp + 1 <= REV_MASK && ((e & REV_MASK) == vp + 1 || ((e >> 29) & REV_MASK) == vp + 1); }
-static void rev_set(const uint8_t *phys, uint64_t vp) {
-    uint64_t *s = rev_slot(phys); if (!s) return;
-    if (vp + 1 > REV_MASK) { *s |= REV_OVF; return; }
-    if (rev_has(*s, vp)) return;
-    if (!(*s & REV_MASK)) *s |= vp + 1; else if (!((*s >> 29) & REV_MASK)) *s |= (vp + 1) << 29; else *s |= REV_OVF;
-}
-static void rev_clear(const uint8_t *phys, uint64_t vp) {
-    uint64_t *s = rev_slot(phys); if (!s || vp + 1 > REV_MASK) return;
-    uint64_t a = *s & REV_MASK, b = (*s >> 29) & REV_MASK;
-    if (a == vp + 1) a = b, b = 0; else if (b == vp + 1) b = 0; else return;
-    *s = (*s & REV_OVF) | a | (b << 29);
-}
-static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys, uint32_t alias) {
-    uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
-    for (uint64_t o = 0; o < size; o += 0x1000) {
-        vpte **l = &v->pt[(voff + o) >> 21];
-        if (!*l && !phys) continue;   // never mapped: stays unmapped
-        if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
-        vpte *e = &(*l)[((voff + o) >> 12) & (VPT_LEAF - 1)]; const uint64_t vp = ((uint64_t)(uintptr_t)v->base + voff + o) >> 12;
-        if (e->phys) rev_clear(e->phys, vp);
-        *e = (vpte){phys ? phys + o : NULL, gen, alias};
-        if (phys) rev_set(phys + o, vp);
-    }
-    // [ETERNAL] bindless-events: textures in this virtual range may read other bytes now (the mapping generation moved)
-    if (size && voff < v->len) nvn_dirty_event_publish(v->base + voff, size < v->len - voff ? size : v->len - voff);
-}
-static int zero_pages(uint8_t *to, uint64_t n) {   // fresh zero pages over [to, to+n) of a host range (drops an alias there)
-    { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)to, n, 4); }
-    if (host_pg() == 0x1000) return mmap(to, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)to;
-    memset(to, 0, n); return 1;   // pages larger than 4 KB: never aliased (phys_share), private already
-}
-// [ETERNAL] DM_GFX_ZC_VIRTUAL: ops[*nops] gets what the host range now shows, for the engine's sparse buffer ({offset, bytes, physical address, kind}: kind 0
-// unmapped, 1 aliased, 2 copied); NULL when off
-static int vpool_map(struct vpool *v, const map_req *r, uint64_t (*ops)[4], int *nops) {   // caller holds g_vp_mu; -> 0 on failure
-    if (r->voff < 0 || (uint64_t)r->voff > v->size || r->size > v->size - (uint64_t)r->voff) { LOG("【红】virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
-    if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("【红】virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
-    const pool_t *ph = (const pool_t *)r->phys;
-    if (ph && (!ph->mem || r->poff < 0 || (uint64_t)r->poff > ph->size || r->size > ph->size - (uint64_t)r->poff)) { LOG("【红】virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
-    const uint8_t *phys = ph ? ph->mem + r->poff : NULL;
-    uint64_t lo = (uint64_t)r->voff, hi = lo + r->size < v->len ? lo + r->size : v->len; uint32_t alias = 0;
-    uint64_t split = 0;   // [ETERNAL] DM_GFX_ZC_VIRTUAL: bytes aliased when only a first part of a request over several AHB chunks could be (the rest copied)
-    if (lo < hi) {
-        uint8_t *to = v->base + lo; uint64_t n = hi - lo; int fd; uint64_t fo, run;
-        if (!phys) {   // unmap: zero pages again
-            if (!zero_pages(to, n)) { LOG("【红】virtual pool %p: unmap %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)lo, (unsigned long long)n, errno); return 0; }
-            atomic_fetch_add(&g_vp_unmapped, n);
-            if (ops) { ops[*nops][0] = lo; ops[*nops][1] = n; ops[*nops][2] = 0; ops[*nops][3] = 0; ++*nops; }
-        } else {
-            if (host_pg() == 0x1000 && ps_find(phys, n, &fd, &fo)) {
-                if (mmap(to, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)fo) == (void *)to) { alias = 1; atomic_fetch_add(&g_vp_aliased, n); }
-                else LOG("【红】virtual pool %p: alias of %p over %#llx+%#llx failed (errno %d): copied", (void *)v->pool, (const void *)phys, (unsigned long long)lo, (unsigned long long)n, errno);
-            } else if (host_pg() == 0x1000 && ps_run(phys, n, &fd, &fo, &run) && run < n) {
-                // [ETERNAL] DM_GFX_ZC_VIRTUAL: a physical pool over 64 MB is several AHB chunks (one shared entry each): aliased chunk by chunk
-                uint64_t at = 0;
-                while (at < n && ps_run(phys + at, n - at, &fd, &fo, &run) && mmap(to + at, run, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)fo) == (void *)(to + at)) at += run;
-                if (at == n) { alias = 1; atomic_fetch_add(&g_vp_aliased, n); }
-                else { if (at) { split = at; atomic_fetch_add(&g_vp_aliased, at); }
-                       LOG("【红】virtual pool %p: alias of %p over %#llx+%#llx stopped at %#llx (errno %d): the rest copied", (void *)v->pool, (const void *)phys, (unsigned long long)lo, (unsigned long long)n, (unsigned long long)at, errno); }
-            }
-            if (!alias) {   // a copy must not write through an older alias into another physical pool: fresh pages first
-                if (!zero_pages(to + split, n - split)) { LOG("【红】virtual pool %p: reset of %#llx+%#llx failed (errno %d)", (void *)v->pool, (unsigned long long)(lo + split), (unsigned long long)(n - split), errno); return 0; }
-                { extern void dm_hostwrite_log(uint64_t a, uint64_t n, uint32_t kind); dm_hostwrite_log((uint64_t)(uintptr_t)(to + split), n - split, 3); }
-                memcpy(to + split, phys + split, n - split); atomic_fetch_add(&g_vp_copied, n - split);
-                static _Atomic unsigned nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("[nvn] virtual pool %p: %#llx+%#llx from %p copied, not aliased (physical pool %p flags %#x not on a memfd): textures re-read it, buffers see the copy",
-                                                                         (void *)v->pool, (unsigned long long)(lo + split), (unsigned long long)(n - split), (const void *)(phys + split), (const void *)ph, ph->flags);
-            }
-            if (ops) {
-                if (alias || split) { ops[*nops][0] = lo; ops[*nops][1] = alias ? n : split; ops[*nops][2] = (uint64_t)(uintptr_t)phys; ops[*nops][3] = 1; ++*nops; }
-                if (!alias) { ops[*nops][0] = lo + split; ops[*nops][1] = n - split; ops[*nops][2] = (uint64_t)(uintptr_t)(phys + split); ops[*nops][3] = 2; ++*nops; }
-            }
-        }
-    }
-    if ((uint64_t)r->voff + r->size > v->len) { static _Atomic unsigned nb; if (!atomic_fetch_add(&nb, 1)) LOG("【红】virtual pool %p: request %#llx+%#llx beyond its host range %#llx: page table only (later cases not logged)", (void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->len); }
-    if (split) { vpt_set(v, lo, split, phys, 1); vpt_set(v, lo + split, r->size - split, phys + split, 0); }
-    else vpt_set(v, (uint64_t)r->voff, r->size, phys, alias);
-    uint64_t end = (uint64_t)r->voff + r->size;
-    if (phys && end >> 27 > v->top >> 27) LOG("[nvn] virtual pool %p: mapped up to %#llx", (void *)v->pool, (unsigned long long)end);
-    if (phys && end > v->top) v->top = end;
-    return 1;
-}
-NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *rq) {
-    pool_t *o = (pool_t *)p; const map_req *r = (const map_req *)rq;
-    uint64_t c = atomic_fetch_add(&g_vp_calls, 1); atomic_fetch_add(&g_vp_reqs, (uint64_t)(n > 0 ? n : 0));
-    if (!o->vp) { static int once; if (!once++) LOG("【红】MemoryPoolMapVirtual pool %p (flags %#x) has no host range: accepted, not backed", (void *)p, o->flags); return 1; }
-    int ok = 1;
-    // [ETERNAL] DM_GFX_ZC_VIRTUAL: what each request did goes to the engine's sparse buffer, under g_vp_mu so concurrent calls arrive in mapping order
-    uint64_t opbuf[32][4]; int nops = 0; const int zcv = !dm_nvn_sparse_notr && xbg_zcv_enabled();   // [ETERNAL route B 3.1] no sparse buffer at notr
-    pthread_mutex_lock(&g_vp_mu);
-    for (int i = 0; i < n && ok; i++) {
-        ok = vpool_map((struct vpool *)o->vp, &r[i], zcv ? opbuf : NULL, &nops);
-        if (nops > 30 || (nops && (i + 1 == n || !ok))) { xbg_zcv_ops(((struct vpool *)o->vp)->base, (const uint64_t (*)[4])opbuf, nops); nops = 0; }   // a request adds at most 2
-    }
-    pthread_mutex_unlock(&g_vp_mu);
-    if (c < 8 || !(c & (c - 1)) || !ok)
-        LOG("%s MemoryPoolMapVirtual pool %p, %d requests (calls %llu, requests %llu): aliased %.1f MB, copied %.1f MB, unmapped %.1f MB in total", ok ? "[nvn]" : "【红】", (void *)p, n,
-            (unsigned long long)c + 1, (unsigned long long)atomic_load(&g_vp_reqs), atomic_load(&g_vp_aliased) / 1048576.0, atomic_load(&g_vp_copied) / 1048576.0, atomic_load(&g_vp_unmapped) / 1048576.0);
-    return (NVNboolean)ok;
-}
-// [ETERNAL route B 3.4] route B's nvnMemoryPoolMapVirtual (host/hle_etr_vkn_nonvn.c) runs this host-memory code through this door: with
-// dm_nvn_sparse_notr set (3.1) it calls nothing of the translator (no sparse buffer ops).
-NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq);
-NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq) { return h_nvnMemoryPoolMapVirtual(p, n, rq); }
-// Engine queries (xbg_game.cpp, by host address): whether an address is in a virtual pool's host range, the mapping generation, whether
-// [a, a+n) may have changed since gen / the dirty stamp (a mapping newer than gen, or a physical page behind it written after stamp),
-// write protection of the physical pages behind it (before reading it), and the copy of the pages that are not aliased.
-static struct vpool *vp_at(uint64_t a) {   // caller holds g_vp_mu
-    for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a >= (uint64_t)(uintptr_t)v->base && a - (uint64_t)(uintptr_t)v->base < v->len) return v; }
-    return NULL;
-}
-int nvn_sparse_at(const void *a) { pthread_mutex_lock(&g_vp_mu); int r = vp_at((uint64_t)(uintptr_t)a) != NULL; pthread_mutex_unlock(&g_vp_mu); return r; }
-// [ETERNAL snap-reasons] diagnostics for the zero-copy miss counters (xbg_game.cpp zc::miss_note, sampled): what holds addr. 1 virtual pool host range, 2 physical (memfd) pool, 0 neither.
-int nvn_pool_kind(const void *a) { uint64_t x = (uint64_t)(uintptr_t)a; int r = 0; pthread_mutex_lock(&g_vp_mu);
-    if (vp_at(x)) r = 1; else for (int i = 0; i < g_nps; i++) if (x >= (uint64_t)(uintptr_t)g_ps[i].mem && x - (uint64_t)(uintptr_t)g_ps[i].mem < g_ps[i].size) { r = 2; break; }
-    pthread_mutex_unlock(&g_vp_mu); return r; }
-uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
-int nvn_sparse_alias(uint64_t lo, uint64_t hi) {   // [lo, hi) overlaps a virtual pool's host range (its bytes change without a write to them)
-    if (hi <= lo) return 0;
-    int r = 0; pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp && !r; k++) { uint64_t b = (uint64_t)(uintptr_t)g_vp[k]->base; r = lo < b + g_vp[k]->len && b < hi; }
-    pthread_mutex_unlock(&g_vp_mu); return r;
-}
-// Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped
-// after gen (gen ~0 = do not look). A run never spans two dirty-tracked ranges (physical pools adjacent in memory)
-static int vpt_walk(const void *ap, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
-    uint64_t a = (uint64_t)(uintptr_t)ap;
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vp_at(a); int r = 0;
-    if (!v) { pthread_mutex_unlock(&g_vp_mu); return 1; }
-    const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
-    for (uint64_t at = o & ~0xFFFull; at < o + n && at < v->size && !r; at += 0x1000) {
-        const vpte *e = vpt_get(v, at);
-        if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
-        if (gen != ~0ull && e->gen > gen) { r = 1; break; }
-        if (!e->phys) continue;
-        if (rs && e->phys == re && nvn_dirty_tracked(rs, (size_t)(re - rs) + 0x1000)) { re += 0x1000; continue; }
-        if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
-        rs = e->phys; re = rs + 0x1000;
-    }
-    if (!r && rs) r = fn(rs, (uint64_t)(re - rs), arg);
-    pthread_mutex_unlock(&g_vp_mu); return r;
-}
-static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since(p, n, stamp); }
-static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
-int nvn_sparse_since(const void *a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(a, n, gen, run_written, stamp); }
-void nvn_sparse_protect(const void *a, uint64_t n) { vpt_walk(a, n, ~0ull, run_protect, 0); }
-// [ETERNAL] bindless-events. The virtual host ranges (out[i][0], out[i][1] = address, bytes) that map physical pages of [p, p+n):
-// the count, or -1 when it is not known (a page with three users, or more than cap ranges): the caller then treats all textures of
-// virtual pools as changed. Pages outside every memfd-backed physical pool have no users.
-int nvn_sparse_phys_users(const void *pp, uint64_t n, uint64_t (*out)[2], int cap) {
-    int cnt = 0, rc = 0; const uint64_t lo = (uint64_t)(uintptr_t)pp & ~0xFFFull, hi = (uint64_t)(uintptr_t)pp + n;
-    pthread_mutex_lock(&g_vp_mu);
-    // only the part inside each physical pool is walked: an event can name a huge virtual range (a whole pool mapped / unmapped), which no pool holds
-    for (int i = 0; i < g_nps && !rc; i++) {
-        const uint64_t b = (uint64_t)(uintptr_t)g_ps[i].mem, e = b + g_ps[i].size;
-        if (!g_ps[i].rev || hi <= b || e <= lo) continue;
-        for (uint64_t a = lo > b ? lo : b; a < hi && a < e && !rc; a += 0x1000) {
-            const uint64_t *s = g_ps[i].rev + ((a - b) >> 12); if (!*s) continue;
-            if (*s & REV_OVF) { rc = -1; break; }
-            for (int k = 0; k < 2; k++) {
-                uint64_t vp = (*s >> (29 * k)) & REV_MASK; if (!vp) continue;
-                uint64_t va = (vp - 1) << 12;
-                if (cnt && out[cnt - 1][0] + out[cnt - 1][1] == va) { out[cnt - 1][1] += 0x1000; continue; }
-                if (cnt >= cap) { rc = -1; break; }
-                out[cnt][0] = va; out[cnt][1] = 0x1000; cnt++;
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_vp_mu); return rc ? rc : cnt;
-}
-// [ETERNAL] bindless-events. Every mapped page behind the texture [a, a+n) of a virtual pool is reachable from its physical page (the
-// reverse map names it) and dirty-tracked without a broken range: a CPU write to it reaches the event ring and the texture is found
-// again from it. Unmapped pages need nothing (a mapping change publishes an event of its own).
-int nvn_sparse_cov(const void *ap, uint64_t n) {
-    uint64_t a = (uint64_t)(uintptr_t)ap; int ok = 1;
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vp_at(a);
-    if (!v) { pthread_mutex_unlock(&g_vp_mu); return 0; }
-    uint64_t o = a - (uint64_t)(uintptr_t)v->base;
-    if (o + n > v->len || o + n > v->size) ok = 0;
-    for (uint64_t at = o & ~0xFFFull; ok && at < o + n; at += 0x1000) {
-        const vpte *e = vpt_get(v, at);
-        if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
-        if (!e->phys) continue;
-        const uint64_t *s = rev_slot(e->phys);
-        ok = s && rev_has(*s, (uint64_t)(uintptr_t)(v->base + at) >> 12) && nvn_dirty_event_safe(e->phys, 0x1000);
-    }
-    pthread_mutex_unlock(&g_vp_mu); return ok;
-}
-uint64_t nvn_sparse_refresh(const void *ap, uint64_t n) {   // copied (not aliased) pages of [a, a+n) re-read from their physical pages -> bytes copied
-    uint64_t a = (uint64_t)(uintptr_t)ap, done = 0;
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vp_at(a);
-    for (uint64_t o = v ? (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull : 0, end = v ? a - (uint64_t)(uintptr_t)v->base + n : 0; v && o < end && o < v->len && o < v->size; o += 0x1000) {
-        const vpte *e = vpt_get(v, o);
-        if (!e) { o |= (2u << 20) - 1; o -= 0xFFF; continue; }
-        if (e->phys && !e->alias) { memcpy(v->base + o, e->phys, 0x1000); done += 0x1000; }
-    }
-    pthread_mutex_unlock(&g_vp_mu); return done;
-}
+void nvn_hle_sparse_vpool_gone(void *base);
+void nvn_hle_sparse_vpool_gone(void *base) { mtl_pool_del(base); }
+int nvn_hle_sparse_phys_chunks(const void *owner, void *p, size_t n, int *fds, int cap, size_t *chunk_bytes);
+int nvn_hle_sparse_phys_chunks(const void *owner, void *p, size_t n, int *fds, int cap, size_t *chunk_bytes) { return xbg_zcv_phys_map(owner, p, n, fds, cap, chunk_bytes); }
+int nvn_hle_sparse_ops_on(void);
+int nvn_hle_sparse_ops_on(void) { return xbg_zcv_enabled(); }
+void nvn_hle_sparse_ops(const void *vbase, const uint64_t (*op)[4], int n);
+void nvn_hle_sparse_ops(const void *vbase, const uint64_t (*op)[4], int n) { xbg_zcv_ops(vbase, op, n); }
+size_t nvn_hle_wtrack_remapped(void *addr, size_t len, int apply);
+size_t nvn_hle_wtrack_remapped(void *addr, size_t len, int apply) { return xbg_wtrack_remapped(addr, len, apply); }
+NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *rq) { return nvn_sparse_mapv(p, n, rq); }   // [7.3б] nvn_sparse.c
 // Storage class: the host has no page kinds (MapVirtual ignores the request's class); 0 as nxnative returns for the builder and the
 // texture. The raw class matches nvnTextureGetRawStorageClass (1).
 NVN(nvnTextureBuilderGetStorageClass, NVNstorageClass, const NVNtextureBuilder *b) { (void)b; return 0; }

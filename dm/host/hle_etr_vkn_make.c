@@ -22,7 +22,7 @@
 //   EventInitialize                  mtl_event_read (the translator's deferred SignalEvent);
 //   TextureWriteTexels               x_drain (wait for the translator's queue) and the texel lock of page watching;
 //   TextureFlushTexels               the HLE has none (its red stub was never called): a no-op, as on the host the CPU writes are coherent.
-// Sparse pools keep the HLE's HOST memory code (gfx/nvn/hle_nvn.c nvn_sparse_pool: a virtual pool's host range reserved in the low 40 bits,
+// Sparse pools keep the HLE's HOST memory code (gfx/nvn/nvn_sparse.c since 7.3б, nvn_sparse_pool: a virtual pool's host range reserved in the low 40 bits,
 // a physical pool's pages moved onto shared memory so MapVirtual can alias them; MapVirtual itself stays the HLE's entry). With the
 // ETR_MK_SPARSE group (default) the translator's part of the virtual pools is left out there too (dm_nvn_sparse_notr: no sparse buffer,
 // no pool list, no MapVirtual ops for it). STILL THE TRANSLATOR at =1 (census line "still old path"): physical pools on its
@@ -48,12 +48,12 @@
 #define RLX memory_order_relaxed
 
 // ---------------------------------------------------------------- the doors into the rest of the host (weak: host tests run without them)
-uint64_t nvn_new_serial(void) __attribute__((weak));                                  // gfx/nvn/hle_nvn.c: the serial every NVN object shares
-int nvn_sparse_pool(void *pool, int op) __attribute__((weak));                        // gfx/nvn/hle_nvn.c (3.1): sparse pools' host memory
-uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n) __attribute__((weak));   // gfx/nvn/hle_nvn.c (3.1): a virtual pool's host range
-int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/hle_nvn.c (2.13)
+uint64_t nvn_new_serial(void) __attribute__((weak));                                  // gfx/nvn/nvn_host.c (7.3б): the serial every NVN object shares
+int nvn_sparse_pool(void *pool, int op) __attribute__((weak));                        // gfx/nvn/nvn_sparse.c (3.1; 7.3б): sparse pools' host memory
+uint8_t *nvn_vpool_host(const void *pool, int64_t off, uint64_t n) __attribute__((weak));   // gfx/nvn/nvn_sparse.c (3.1; 7.3б): a virtual pool's host range
+int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/nvn_sparse.c (2.13; 7.3б)
 void xbg_zc_pool_unmap(const void *owner, void *p, size_t n) __attribute__((weak));   // the translator (only without ETR_MK_SPARSE, see pinit)
-extern int dm_nvn_sparse_notr __attribute__((weak));                                  // gfx/nvn/hle_nvn.c (3.1)
+extern int dm_nvn_sparse_notr __attribute__((weak));                                  // gfx/nvn/nvn_sparse.c (3.1; 7.3б)
 int etr_vkn_nonvn_mask(void) __attribute__((weak));                                    // hle_etr_vkn_nonvn.c (3.4)
 void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));            // host/crash.c: write-protected guest pages, writable first
 static uint64_t new_serial(void) {

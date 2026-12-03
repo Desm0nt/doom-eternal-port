@@ -62,6 +62,21 @@ COMMON="$COMMON dm/host/hle_etr_vkn_tpp.c"   # [5.9 2.12] triangles a pixel + DM
 COMMON="$COMMON dm/host/hle_etr_vkn_vslite.c"   # [5.4b 30.11] DM_VK_NATIVE_VSLITE: light vertex modules (the program build / the draws call it, weak)
 COMMON="$COMMON dm/host/hle_etr_vkn_fsprog.c dm/host/hle_etr_vkn_visbuf.c"   # [5.20 V0 1.12] DM_VK_NATIVE_FSPROG / DM_VK_NATIVE_VISBUF (the state / the draws / the frame call them)
 COMMON="$COMMON dm/host/hle_etr_vkn_vbr.c dm/host/hle_etr_vkn_vbr_spv.c dm/host/hle_etr_vkn_vbr_ad.c"   # [5.20 V1 2.12] DM_VK_NATIVE_VISBUF=1 / 2 (the draws / the vis / parrec call it, weak)
+# [7.3б 3.12] what moved out of gfx/nvn/hle_nvn.c (every build has it; DOOM Eternal's default has no hle_nvn.c): the tests that link the REAL
+# HLE link it as one object with these (hle_obj); the "nohle" ones link these alone, as the game build does
+NVNSVC="dm/gfx/nvn/nvn_present.c dm/gfx/nvn/nvn_sparse.c dm/gfx/nvn/nvn_host.c"
+hle_obj() {   # $1 variant, $2 sanitizer flags -> $B/hle_nvn_$1.o (relocatable: hle_nvn.c + NVNSVC); 0 = built
+    local v=$1 f=$2 parts="" s o
+    : > $B/build_hle_nvn_$v.txt
+    mkdir -p $B/src/dm/gfx/nvn; cp "$WT"/dm/gfx/nvn/*.c "$WT"/dm/gfx/nvn/*.h "$WT"/dm/gfx/nvn/names.txt $B/src/dm/gfx/nvn/; cp "$WT"/dm/gfx/xtrace.h $B/src/dm/gfx/; mkdir -p $B/src/dm/gfx/vulkan/engine; cp "$WT"/dm/gfx/vulkan/engine/xbg_draw_plan.h $B/src/dm/gfx/vulkan/engine/
+    for s in dm/gfx/nvn/hle_nvn.c $NVNSVC; do o=$B/part_$(basename $s .c)_$v.o; gcc $D $f -w -c $s -o $o >> $B/build_hle_nvn_$v.txt 2>&1 || return 1; parts="$parts $o"; done
+    ld -r -o $B/hle_nvn_$v.o $parts >> $B/build_hle_nvn_$v.txt 2>&1
+}
+nvnsvc_obj() {   # $1 variant, $2 sanitizer flags -> $B/nvnsvc_$1.o: NVNSVC alone, as DOOM Eternal's build (-DDM_NO_HLE_NVN, no translator)
+    local v=$1 f=$2 parts="" s o
+    for s in $NVNSVC; do o=$B/nh_$(basename $s .c)_$v.o; gcc $D $f -DDM_NO_HLE_NVN=1 -DDM_NO_TRANSLATOR=1 -w -c $s -o $o >> $B/build_nvnsvc_$v.txt 2>&1 || return 1; parts="$parts $o"; done
+    ld -r -o $B/nvnsvc_$v.o $parts >> $B/build_nvnsvc_$v.txt 2>&1
+}
 rc=0
 for t in ${ETR_ONLY:-etr_vkn_test etr_vkn_pool_test etr_vkn_tex_test etr_vkn_frame_test etr_vkn_parrec_test etr_vkn_state_test etr_vkn_prof_test etr_vkn_draw_test etr_vkn_texfill_test etr_vkn_drawfast_test etr_vkn_lod_test etr_vkn_smerge_test etr_vkn_tpp_test etr_vkn_ib1_test etr_vkn_hh_test}; do   # [5.12 30.11] etr_vkn_ib1_test (plain, ASan, TSan); [hh 3.12] etr_vkn_hh_test (targets change size between frames; plain, ASan, TSan); [P3] etr_vkn_parrec_test (plain, ASan, TSan); ETR_ONLY=<tests>: only these, then stop   # [2.8] etr_vkn_prof_test, [2.3] etr_vkn_draw_test, [2.12] etr_vkn_texfill_test; [3.14] etr_vkn_drawfast_test (plain, ASan, TSan)
 for v in plain asan tsan; do
@@ -304,7 +319,7 @@ cp "$WT"/dm/gfx/nvn/*.c "$WT"/dm/gfx/nvn/*.h "$WT"/dm/gfx/nvn/names.txt $B/src/d
 t=etr_vkn_make_test
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    if ! gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1; then echo "$t [$v]: hle_nvn.c BUILD FAILED"; head -20 $B/build_hle_nvn_$v.txt; rc=2; continue; fi
+    if ! hle_obj $v "$f"; then echo "$t [$v]: hle_nvn.c BUILD FAILED"; head -20 $B/build_hle_nvn_$v.txt; rc=2; continue; fi
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_make.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     for a in "" off mask; do
@@ -330,7 +345,7 @@ t=etr_vkn_nonvn_test
 NV="dm/host/hle_etr_vkn_nonvn.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_pool_st.c"
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    [ -f $B/hle_nvn_$v.o ] || hle_obj $v "$f"   # [7.3б] + what moved out of it
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $NV $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | grep -v vkn_mock_vk.h | head -10
     for a in "" off junk late nocmd; do   # [7.3] nocmd: DM_VK_NATIVE_NVNDIRECT bit 2
@@ -652,7 +667,7 @@ t=etr_vkn_direct_test
 DR="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_direct.c dm/host/hle_etr_vkn_stack.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    [ -f $B/hle_nvn_$v.o ] || hle_obj $v "$f"   # [7.3б] + what moved out of it
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $DR $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | head -10
     for a in "" off count; do
@@ -668,9 +683,10 @@ t=etr_vkn_nvnd_test
 ND="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_direct.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_nvnd.c dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_deswizzle.c"
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
-    [ -f $B/hle_nvn_$v.o ] || gcc $D $f -w -c dm/gfx/nvn/hle_nvn.c -o $B/hle_nvn_$v.o > $B/build_hle_nvn_$v.txt 2>&1
+    [ -f $B/hle_nvn_$v.o ] || hle_obj $v "$f"   # [7.3б] + what moved out of it
     if ! gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $ND $B/hle_nvn_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
-    if ! gcc $D $f -DNOHLE -no-pie -o $B/${t}_nohle_$v dm/host/tests/$t.c $ND -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_nohle_$v.txt 2>&1; then echo "$t nohle [$v]: BUILD FAILED"; head -40 $B/build_${t}_nohle_$v.txt; rc=2; continue; fi
+    nvnsvc_obj $v "$f" || { echo "$t nohle [$v]: NVNSVC BUILD FAILED"; head -20 $B/build_nvnsvc_$v.txt; rc=2; continue; }
+    if ! gcc $D $f -DNOHLE -DDM_NO_HLE_NVN=1 -no-pie -o $B/${t}_nohle_$v dm/host/tests/$t.c $ND $B/nvnsvc_$v.o -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_nohle_$v.txt 2>&1; then echo "$t nohle [$v]: BUILD FAILED"; head -40 $B/build_${t}_nohle_$v.txt; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt $B/build_${t}_nohle_$v.txt | head -10
     for a in "" off cen nohle; do
         x=$B/${t}_$v; [ "$a" = nohle ] && x=$B/${t}_nohle_$v
@@ -678,6 +694,19 @@ for v in plain asan tsan; do
         echo "$t [$v $a]: $(tail -1 $B/out_${t}_$v$a.txt) (exit $r)"
         [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v$a.txt $B/err_${t}_$v$a.txt | head -30; }
     done
+done
+# [7.3б 3.12] etr_vkn_nohle_test.c: what moved out of gfx/nvn/hle_nvn.c (nvn_host.c, nvn_sparse.c, nvn_present.c) linked WITHOUT it (+ hle_etr_vkn_direct.c), as
+# DOOM Eternal's default build: the sparse pools (memfd aliasing, the reverse map, unmap, finalize), the present service (frame counter,
+# on-screen counter, period, the acquire's sleep, the cap), the graphics hold and its gate, the host-stack registry. Plain, ASan, TSan.
+t=etr_vkn_nohle_test
+for v in plain asan tsan; do
+    f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
+    [ -f $B/nvnsvc_$v.o ] || nvnsvc_obj $v "$f" || { echo "$t [$v]: NVNSVC BUILD FAILED"; head -20 $B/build_nvnsvc_$v.txt; rc=2; continue; }
+    if ! gcc $D $f -DDM_NO_HLE_NVN=1 -no-pie -o $B/${t}_$v dm/host/tests/$t.c $B/nvnsvc_$v.o dm/host/hle_etr_vkn_direct.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1; then echo "$t [$v]: BUILD FAILED"; head -40 $B/build_${t}_$v.txt; rc=2; continue; fi
+    grep -i warning $B/build_${t}_$v.txt | head -10
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>$B/err_${t}_$v.txt; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(sparse|present|hold|stack|direct)" $B/out_${t}_plain.txt
+    [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|ThreadSanitizer" $B/out_${t}_$v.txt $B/err_${t}_$v.txt | head -30; }
 done
 # [2.1 27.11] etr_vkn_wrap_test.c: the C twins of the five draw wrappers (hle_etr_vkn_wrap.c) against the game's own code: the fixtures of
 # etr_vkn_wrap_ref.py (unicorn on main.raw; regenerate: python dm/host/tests/etr_vkn_wrap_ref.py <main.raw> dm/host/tests/etr_vkn_wrap_fix.inc 24).

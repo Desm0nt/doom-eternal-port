@@ -55,7 +55,7 @@
 //                         order, same images; prologue entries recorded between the flush and the signal now run after the tail (census
 //                         "behind a closed gate"; the StreamUpload job's own fills already did: they are made when it returns). 0 = the CPU gate
 //                         (the present loops in 0.2 ms sleeps until the signal, the tail is a second vkQueueSubmit at the signal).
-//   DM_VK_NATIVE_HOLD [Р27 3.12] 1 (default): the pause menu / the background / the exit (gfx/nvn/hle_nvn.c dm_gfx_suspend -> etr_vkn_gfx_suspend
+//   DM_VK_NATIVE_HOLD [Р27 3.12] 1 (default): the pause menu / the background / the exit (gfx/nvn/nvn_host.c dm_gfx_suspend -> etr_vkn_gfx_suspend
 //                         below -> vkn_mtf_suspend) stop route B's frame "as the Switch does": presents wait at their start until the release (the
 //                         frame boundary; the HLE's gfx_enter never saw route B's entries), no closed gate goes to the GPU as a GPU wait while
 //                         held, END_FRAME's GPU-waited gate already submitted waits for its signal (the game still runs: the clock freezes after
@@ -90,7 +90,7 @@
 #define RLX memory_order_relaxed
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, SYNC_OURS = 2, FS_MAX = 16 };
 static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
-// the HLE's frame boundary (gfx/nvn/hle_nvn.c: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
+// the frame boundary of the present service (gfx/nvn/nvn_present.c since 7.3б: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
 extern void dm_nvn_frame_mark(void) __attribute__((weak));
 // [2.6] package 2.6 (hle_etr_vkn_vis.c, hle_etr_vkn_vis.h); weak: host tests without it
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) __attribute__((weak));
@@ -514,7 +514,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
 
-// ---- [Р27 3.12] the suspend of route B's frame (gfx/nvn/hle_nvn.c dm_gfx_suspend: hle_hold.c's pause menu and background, hle_lifecycle.c's
+// ---- [Р27 3.12] the suspend of route B's frame (gfx/nvn/nvn_host.c dm_gfx_suspend: hle_hold.c's pause menu and background, hle_lifecycle.c's
 // exit). 1 = done here (the HLE skips the translator's drain), 0 = not route B's (not installed / DM_VK_NATIVE_HOLD=0): the HLE's way.
 int etr_vkn_gfx_suspend(int on);
 int etr_vkn_gfx_suspend(int on) {
