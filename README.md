@@ -39,8 +39,7 @@ the APK from the [Releases page](../../releases/latest) (or build it with `build
   fast culling of "invisible" objects.
 - **Sometimes a fine ripple of little squares shows on some surfaces.** It is a side effect of a combination of the
   optimisations and cannot be fixed without giving them up.
-- **Bugs will be fixed where possible. More performance without worse detail or picture quality is not going to happen.**
-  I am not going to make the game look worse than on the Switch to win a few frames.
+- **Bugs will be fixed where possible. More performance without worse detail or picture quality won't be possible.**
 - **The game will heat your phone.** It runs all CPU cores and the GPU flat out. When the phone overheats, Android lowers the
   clocks and the frame rate drops with them; nothing the port can do about that.
 
@@ -235,8 +234,7 @@ Vulkan-рендер вырос из рендера DOS2, а оболочка, д
   отсечения «невидимых» объектов.
 - **Иногда на некоторых поверхностях проступает мелкая рябь квадратиками.** Это побочный эффект сочетания оптимизаций, и
   без отказа от них его не убрать.
-- **Ошибки буду исправлять, где получится. А большей скорости без ухудшения детализации и качества картинки не будет.**
-  Делать игру хуже, чем на Switch, ради пары кадров я не стану.
+- **Ошибки буду исправлять, где получится. А большей скорости без ухудшения детализации и качества картинки не получится.**
 - **Телефон будет греться.** Игра нагружает все ядра и видеокарту. При перегреве Android снижает частоты, и кадры падают
   вместе с ними; порт тут ничего не сделает.
 
