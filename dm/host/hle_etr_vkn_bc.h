@@ -57,6 +57,7 @@ typedef struct etr_bc_stats {
     uint64_t fills[3], fill_bytes[3];           // subresources filled: GPU ASTC / GPU RGBA8 (fills[ETR_BC_CPU] = sent back to the CPU route)
     uint64_t refused_job, refused_stage, refused_rec, refused_geom;   // ASTC / GPU fills refused: no job (no pipeline / encoder), staging, recording, geometry
     uint64_t pending, done;                     // jobs in flight / freed
+    uint64_t cache_hits, cache_hit_bytes, cache_keyed, cache_put, cache_lost;   // [acache 3.12] ASTC fills from the cache / keyed / sent to it / no read-back
 } etr_bc_stats;
 void etr_vkn_bc_stats(etr_bc_stats *s) __attribute__((weak));
 void etr_vkn_bc_test_reset(void) __attribute__((weak));   // host tests: counters, the cached switches (the jobs must be reaped first)

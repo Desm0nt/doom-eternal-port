@@ -304,6 +304,10 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     setenv("DM_RUNTIME_DIR", g_runtime, 1);   // [from DOOM 2016 port] hle_nvn.c polls <it>/dump for an on-demand thread dump
     log_cpu();                                // [DOOM] after the env files (DM_CPU_NOLSE), before any NVN thunk is handed out
     setenv("DM_ROMFS", romfs, 0); setenv("DM_SAVE", save, 0); setenv("DM_TEMP", temp, 0);
+    // [acache 3.12] the app's cache directory (Context.getCacheDir() = the sibling "cache" of getFilesDir()): the lazy ASTC texture cache of
+    // route B lives in <it>/astc (dm/gfx/vkn/vkn_acache.h) - removed with the app, emptied by the system's "Clear cache", the save untouched
+    { char cd[1100]; snprintf(cd, sizeof cd, "%s", g_files); char *sl = strrchr(cd, '/');
+      if (sl && sl != cd) { snprintf(sl, sizeof cd - (size_t)(sl - cd), "/cache"); setenv("DM_CACHE_DIR", cd, 0); } }
 #if defined(DM_GAME_ETERNAL) && defined(DM_NO_HLE_NVN)
     // [relmods 3.12] route B has no NVN thunks (no HLE NVN in the build), so the module's [pc] line (nvn_lookup) never comes: report the
     // choice here. Our own LSE words in this build: the job slot / job trace / queue trace trampolines (hle_svc.c), the jobs2 prio count

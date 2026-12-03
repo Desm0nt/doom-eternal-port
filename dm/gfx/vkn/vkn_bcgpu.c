@@ -7,6 +7,7 @@
 #define VKN_BCG_DOOR __attribute__((weak))
 #include "vkn_bcgpu.h"
 #include "vkn_drv.h"   // [stage 5.3 V2] DM_GFX_PIPE_SERIAL: the creation lock (PowerVR)
+#include "vkn_acache.h"   // [acache 3.12] vkn_acache_hash64 (the encoder's code version)
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -477,11 +478,13 @@ typedef struct bcg_batch {
     uint32_t *tab; VkBufferImageCopy *c; uint32_t nr, cap_r;   // region table (8 words a region, input offsets from the raw start), copies
     uint8_t *raw; uint64_t raw_bytes, raw_cap, out_bytes; uint32_t blocks;
     uint64_t in_off, in_bytes;                                 // in the staging block (vkn_bcgpu_job_stage)
+    uint64_t rb_off;                                           // [acache 3.12] its ASTC blocks in the read-back block
 } bcg_batch;
 struct vkn_bcg_job {
     uint32_t nvn, route, bb, flags, bpp; VkPipeline dec, enc;   // [bcx 3.12] bpp: the decoder's output bytes a texel; enc: the kind's encoder
     bcg_batch *b; uint32_t nb, cap_b;
     vkn_block blk; int staged; uint64_t ns;
+    int ready, want_rb, rb_live; vkn_block rb; uint64_t rb_bytes;   // [acache 3.12] a ready job (cache hit); the read-back (cache write)
 };
 vkn_bcg_job *vkn_bcgpu_job_new(uint32_t nvn, int route) {
     const int cls = bc_class(nvn);
@@ -563,11 +566,17 @@ int vkn_bcgpu_job_add(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t x
 int vkn_bcgpu_job_stage(vkn_bcg_job *j, uint64_t *bytes) {
     if (!j || !j->nb || j->staged) return -1;
     const uint64_t t0 = vkn_now_ns();
-    uint64_t total = 0;
-    for (uint32_t i = 0; i < j->nb; i++) { bcg_batch *b = &j->b[i]; b->in_off = total; b->in_bytes = (uint64_t)b->nr * 32 + b->raw_bytes; total = al16(total + b->in_bytes); }
+    uint64_t total = 0, rbn = 0;
+    for (uint32_t i = 0; i < j->nb; i++) {
+        bcg_batch *b = &j->b[i]; b->in_off = total; b->in_bytes = (j->ready ? 0 : (uint64_t)b->nr * 32) + b->raw_bytes; total = al16(total + b->in_bytes);
+        b->rb_off = rbn; rbn += (uint64_t)b->blocks * 16;
+    }
     if (vkn_block_alloc(VKN_ARENA_STAGING, total, 16, &j->blk)) return -1;
+    // [acache 3.12] the read-back of a route 2 job (its ASTC blocks for the cache); without staging for it the job runs without
+    if (j->want_rb && !j->ready && j->route == VKN_BCG_ASTC && rbn && !vkn_block_alloc(VKN_ARENA_STAGING, rbn, 16, &j->rb)) { j->rb_live = 1; j->rb_bytes = rbn; cnt(&g_st.rb_jobs, 1); cnt(&g_st.rb_bytes, rbn); }
     for (uint32_t i = 0; i < j->nb; i++) {
         const bcg_batch *b = &j->b[i]; uint8_t *o = (uint8_t *)j->blk.cpu + b->in_off;
+        if (j->ready) { memcpy(o, b->raw, (size_t)b->raw_bytes); continue; }   // [acache 3.12] the ASTC blocks as they are
         uint32_t *w = (uint32_t *)o;
         memcpy(w, b->tab, (size_t)b->nr * 32);
         for (uint32_t k = 0; k < b->nr; k++) w[k * 8 + 4] += b->nr * 8;   // input offsets past the table (XbgBcGpuBatch::write_input)
@@ -576,12 +585,26 @@ int vkn_bcgpu_job_stage(vkn_bcg_job *j, uint64_t *bytes) {
     j->staged = 1;
     if (bytes) *bytes = total;
     j->ns += vkn_now_ns() - t0;
+    if (j->ready) { cnt(&g_st.ready_jobs, 1); cnt(&g_st.ready_bytes, total); cnt(&g_st.build_ns, j->ns); return 0; }
     cnt(&g_st.jobs, 1); cnt(&g_st.batches, j->nb); cnt(&g_st.in_bytes, total); cnt(&g_st.build_ns, j->ns);
     for (uint32_t i = 0; i < j->nb; i++) cnt(&g_st.blocks, j->b[i].blocks);
     return 0;
 }
 void vkn_bcgpu_job_record(VkCommandBuffer cb, vkn_bcg_job *j, VkImage img) {
     if (!j || !j->staged || !cb || !img) return;
+    if (j->ready) {   // [acache 3.12] staging -> image, the scratch untouched (no scratch barrier needed)
+        for (uint32_t i = 0; i < j->nb; i++) {
+            const bcg_batch *b = &j->b[i];
+            VkBufferImageCopy c[8]; uint32_t n = 0;
+            for (uint32_t r = 0; r < b->nr; r++) {
+                c[n] = b->c[r]; c[n].bufferOffset += j->blk.off + b->in_off;
+                if (++n == 8 || r + 1 == b->nr) { vkCmdCopyBufferToImage(cb, j->blk.buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, c); n = 0; }
+            }
+            cnt(&g_st.copies, b->nr);
+        }
+        cnt(&g_st.recorded, 1);
+        return;
+    }
     for (uint32_t i = 0; i < j->nb; i++) {
         const bcg_batch *b = &j->b[i];
         const uint32_t push_d[4] = {b->nr, b->blocks, j->bpp, j->bb / 4};
@@ -601,19 +624,75 @@ void vkn_bcgpu_job_record(VkCommandBuffer cb, vkn_bcg_job *j, VkImage img) {
             vkCmdDispatch(cb, (b->blocks + 63) / 64, 1, 1);
             full_barrier(cb);
             vkCmdCopyBufferToImage(cb, g_astcb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b->nr, b->c);
+            if (j->rb_live) { const VkBufferCopy r = {0, j->rb.off + b->rb_off, (VkDeviceSize)b->blocks * 16}; vkCmdCopyBuffer(cb, g_astcb, j->rb.buf, 1, &r); }   // [acache 3.12]
             cnt(&g_st.enc_dispatch, 1);
         } else vkCmdCopyBufferToImage(cb, g_out, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b->nr, b->c);
         cnt(&g_st.dec_dispatch, 1); cnt(&g_st.copies, b->nr);
     }
+    if (j->rb_live) host_barrier(cb);   // [acache 3.12] the read-back is read by the host after the submission's fence
     cnt(&g_st.recorded, 1);
 }
 void vkn_bcgpu_job_free(vkn_bcg_job *j) {
     if (!j) return;
     if (j->staged) vkn_retire_block(&j->blk);
+    if (j->rb_live) vkn_retire_block(&j->rb);
     for (uint32_t i = 0; i < j->nb; i++) { free(j->b[i].tab); free(j->b[i].c); free(j->b[i].raw); }
     free(j->b); free(j);
 }
 uint32_t vkn_bcgpu_job_batches(const vkn_bcg_job *j) { return j ? j->nb : 0; }
+
+// ---- [acache 3.12] the lazy ASTC cache's pieces (vkn_acache.h) ----
+static uint64_t g_code_base;   // (g_mu) XXH3-64 over the decoder, encoder and tables blobs; 0 = not yet
+uint32_t vkn_bcgpu_code(uint32_t nvn) {
+    const int cls = bc_class(nvn);
+    if (cls < 0) return 0;
+    pthread_mutex_lock(&g_mu);
+    if (!g_code_base && g_ok && vkn_shlib_bc_blob) {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        for (int w = 0; w < 3 && h; w++) { size_t n = 0; const uint32_t *b = vkn_shlib_bc_blob(w, &n); h = b && n ? vkn_acache_hash64(b, n, h) : 0; }
+        g_code_base = h;
+    }
+    const uint64_t base = g_code_base; const uint32_t cands = (uint32_t)g_cands;
+    pthread_mutex_unlock(&g_mu);
+    if (!base) return 0;
+    const int kind = cls == 0 ? 0 : vkn_shlib_bca_kind ? vkn_shlib_bca_kind(nvn) : -1;
+    const int opt = vkn_shlib_bc_dec_opt ? vkn_shlib_bc_dec_opt(nvn, NULL) : 0;
+    const uint32_t mix[6] = {nvn, (uint32_t)kind, (uint32_t)opt, kind == 0 && vkn_shlib_bca_flags ? vkn_shlib_bca_flags(nvn) : 0, cands, VKN_ACACHE_FORMAT};
+    const uint32_t c = (uint32_t)vkn_acache_hash64(mix, sizeof mix, base);
+    return c ? c : 1;
+}
+void vkn_bcgpu_job_readback(vkn_bcg_job *j) { if (j && !j->staged && !j->ready && j->route == VKN_BCG_ASTC) j->want_rb = 1; }
+int vkn_bcgpu_job_take_readback(vkn_bcg_job *j, vkn_block *out, uint64_t *bytes) {
+    if (!j || !j->rb_live || !out) return -1;
+    *out = j->rb; if (bytes) *bytes = j->rb_bytes;
+    j->rb_live = 0; memset(&j->rb, 0, sizeof j->rb);
+    return 0;
+}
+vkn_bcg_job *vkn_bcgpu_job_new_ready(uint32_t nvn) {
+    if (vkn_bcgpu_format(nvn, VKN_BCG_ASTC) == VK_FORMAT_UNDEFINED) return NULL;
+    vkn_bcg_job *j = (vkn_bcg_job *)calloc(1, sizeof *j); if (!j) return NULL;
+    j->nvn = nvn; j->route = VKN_BCG_ASTC; j->bb = 16; j->bpp = 0; j->ready = 1;
+    return j;
+}
+void *vkn_bcgpu_job_ready_buf(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
+    if (!j || !j->ready || j->staged || !w || !h) return NULL;
+    if (j->nb == j->cap_b) {
+        const uint32_t nc = j->cap_b ? 2 * j->cap_b : 2;
+        bcg_batch *nb = (bcg_batch *)realloc(j->b, sizeof *nb * nc); if (!nb) return NULL;
+        j->b = nb; j->cap_b = nc;
+    }
+    bcg_batch *b = &j->b[j->nb]; memset(b, 0, sizeof *b);
+    const uint32_t bx = (w + 3) / 4, by = (h + 3) / 4; const uint64_t n = (uint64_t)bx * by * 16;
+    b->raw = (uint8_t *)malloc((size_t)n); b->c = (VkBufferImageCopy *)calloc(1, sizeof *b->c);
+    if (!b->raw || !b->c) { free(b->raw); free(b->c); return NULL; }
+    j->nb++;
+    b->raw_bytes = b->raw_cap = n; b->nr = b->cap_r = 1; b->blocks = bx * by;
+    VkBufferImageCopy *c = b->c;
+    c->bufferOffset = 0; c->bufferRowLength = bx * 4; c->bufferImageHeight = by * 4;
+    c->imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+    c->imageOffset = (VkOffset3D){0, 0, 0}; c->imageExtent = (VkExtent3D){w, h, 1};
+    return b->raw;
+}
 
 void vkn_bcgpu_get_stats(vkn_bcgpu_stats *s) {
     pthread_mutex_lock(&g_mu);
@@ -623,7 +702,7 @@ void vkn_bcgpu_get_stats(vkn_bcgpu_stats *s) {
 void vkn_bcgpu_reset(void) {
     pthread_mutex_lock(&g_mu);
     destroy_locked();
-    g_tried = g_ok = g_why_dev = 0; g_astc_st = g_astc_off = 0; g_enc_common = 0;
+    g_tried = g_ok = g_why_dev = 0; g_astc_st = g_astc_off = 0; g_enc_common = 0; g_code_base = 0;
     memset(&g_st, 0, sizeof g_st);
     pthread_mutex_unlock(&g_mu);
 }

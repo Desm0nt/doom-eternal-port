@@ -18,6 +18,11 @@
 //   nohdr   the same without the HDR feature: unsigned BC6H -> RGBA16F by the GPU decoder (kind 3 off: "no ASTC HDR");
 //   dec     DM_GFX_BC_ASTC_BC45=2 / _BC6H=2: BC4 / BC5 / BC6H GPU-decoded into R8 / RG8 / RGBA16F (== GLSL decoder; agreement with
 //           nvn_bc_decode printed); off: =0 / =0: the CPU decode as before 3.12 (== nvn_bc_decode, nothing GPU-decoded).
+//   [acache 3.12] the lazy ASTC cache (vkn_acache.h) over a directory of the test (ACACHE_TMP): cache1 = first launch (every ASTC fill
+//           misses, the GPU encodes, the read-backs go to disk; a twin texture of equal content is one entry); cache2 = second launch
+//           (every fill a ready job from disk: no encode dispatch, images equal to the GLSL reference); cands = DM_GFX_BC_ASTC_CANDS=1
+//           (another encoder: no hit); corrupt = a flipped payload byte (that fill encodes again, the rest hit); verify = =2 (the GPU
+//           results compared with the entries: all equal); threads = 4 loader threads at once on a fresh directory, then their twins hit.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -37,6 +42,10 @@
 #include "../hle_etr_vkn_rec.h"
 #include "../../gfx/vkn/vkn_mtf.h"
 #include "../../gfx/vkn/vkn_bcgpu.h"
+#include "../../gfx/vkn/vkn_acache.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 void etr_bc_emu_decode_block(uint32_t fmt, const uint8_t *blk, uint32_t bb, uint8_t out[64]);
 void etr_bc_emu_encode_block(uint32_t nvn, const uint8_t texels[64], const uint8_t *blk, uint32_t bb, uint8_t out[16]);
@@ -418,6 +427,123 @@ static void run_off(void) {   // =0: the CPU decode as before 3.12
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
 }
 
+// ---- [acache 3.12] the lazy ASTC cache ----
+static char g_cdir[600];
+static void cache_env(const char *dir, const char *mode) {
+    snprintf(g_cdir, sizeof g_cdir, "%s/%s", getenv("ACACHE_TMP"), dir);
+    setenv("DM_GFX_BC_ASTC_CACHE_DIR", g_cdir, 1); setenv("DM_GFX_BC_ASTC_CACHE", mode, 1); setenv("DM_GFX_BC_ASTC_CACHE_FREE_MB", "0", 1);
+}
+static void rm_dir(const char *d) {
+    DIR *x = opendir(d); if (!x) return;
+    struct dirent *e; char p[800];
+    while ((e = readdir(x))) { if (e->d_name[0] == '.') continue; snprintf(p, sizeof p, "%s/%s", d, e->d_name); unlink(p); }
+    closedir(x); rmdir(d);
+}
+// BC1 64x64 3 levels, BC7 sRGB 32x32, BC2 cube 16x16 (a BC3 cube stays RGBA8: keep rules), BC4 16x16, and T[4] = T[0]'s twin (same format, size, content): 14 fills, 11 contents
+enum { CACHE_FILLS = 14, CACHE_DISTINCT = 11 };
+static void cache_make(void) {
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x41, 64, 64, 1, 3, 100); tinit(g_obj[0], &T[0]);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4e, 32, 32, 1, 1, 101); tinit(g_obj[1], &T[1]);
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_CUBEMAP, 0x43, 16, 16, 1, 1, 102); tinit(g_obj[2], &T[2]);
+    T[3] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x49, 16, 16, 1, 1, 103); tinit(g_obj[3], &T[3]);
+    T[4] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x41, 64, 64, 1, 3, 104); tinit(g_obj[4], &T[4]);
+    for (int k = 0; k < 5; k++) CHECK(fmt_of(g_obj[k]) == (k == 1 ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK));
+}
+static void cache_upload(int k) {
+    if (k == 0 || k == 4) for (unsigned l = 0; l < 3; l++) upload(g_obj[k], l, 0, 1 + l);   // (equal salts: equal content)
+    if (k == 1) upload(g_obj[1], 0, 0, 5);
+    if (k == 2) for (unsigned f = 0; f < 6; f++) upload(g_obj[2], 0, f, 6 + f);
+    if (k == 3) upload(g_obj[3], 0, 0, 13);
+}
+static void cache_check_images(void) {
+    for (unsigned l = 0; l < 3; l++) { CHECK(gpu_is(&T[0], g_obj[0], l, 0, 1 + l, 1)); CHECK(gpu_is(&T[4], g_obj[4], l, 0, 1 + l, 1)); }
+    CHECK(gpu_is(&T[1], g_obj[1], 0, 0, 5, 1));
+    for (unsigned f = 0; f < 6; f++) CHECK(gpu_is(&T[2], g_obj[2], 0, f, 6 + f, 1));
+    CHECK(gpu_is(&T[3], g_obj[3], 0, 0, 13, 1));
+}
+static void run_cache1(void) {   // first launch: misses, GPU encode, read-backs written
+    cache_env("bc", "1"); setup("mali", "1", NULL);
+    cache_make(); for (int k = 0; k < 5; k++) cache_upload(k);
+    submit_now(); vkn_acache_flush();
+    cache_check_images();
+    etr_bc_stats s; etr_vkn_bc_stats(&s);
+    CHECK(s.fills[ETR_BC_ASTC] == CACHE_FILLS); CHECK(s.cache_keyed == CACHE_FILLS); CHECK(s.cache_hits == 0); CHECK(s.cache_put == CACHE_FILLS); CHECK(s.cache_lost == 0);
+    vkn_acache_stats a; vkn_acache_get_stats(&a);
+    CHECK(a.mode == 1); CHECK(a.written == CACHE_DISTINCT); CHECK(a.dups == CACHE_FILLS - CACHE_DISTINCT); CHECK(a.entries == CACHE_DISTINCT); CHECK(a.rejected == 0);
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g); CHECK(g.rb_jobs == CACHE_FILLS); CHECK(g.ready_jobs == 0); CHECK(g.enc_dispatch >= CACHE_FILLS);
+    etr_vkn_bc_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_cache2(void) {   // second launch: every fill from the disk
+    cache_env("bc", "1"); setup("mali", "1", NULL);
+    cache_make(); for (int k = 0; k < 5; k++) cache_upload(k);
+    submit_now(); vkn_acache_flush();
+    cache_check_images();
+    etr_bc_stats s; etr_vkn_bc_stats(&s);
+    CHECK(s.fills[ETR_BC_ASTC] == CACHE_FILLS); CHECK(s.cache_hits == CACHE_FILLS); CHECK(s.cache_put == 0); CHECK(s.pending == 0);
+    vkn_acache_stats a; vkn_acache_get_stats(&a);
+    CHECK(a.hits == CACHE_FILLS); CHECK(a.bad == 0); CHECK(a.written == 0); CHECK(a.entries == CACHE_DISTINCT); CHECK(a.zero_fixed == 0);
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g); CHECK(g.ready_jobs == CACHE_FILLS); CHECK(g.enc_dispatch == 0); CHECK(g.rb_jobs == 0);
+    printf("cache2: %llu hits, %.1f KB read in %.2f ms; keys %llu (%.1f KB in %.3f ms)\n", (unsigned long long)a.hits, a.hit_bytes / 1024.0, a.read_ns / 1e6,
+           (unsigned long long)a.keys, a.key_bytes / 1024.0, a.key_ns / 1e6);
+    etr_vkn_bc_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_cache_cands(void) {   // another encoder (DM_GFX_BC_ASTC_CANDS=1): no hit, new entries
+    setenv("DM_GFX_BC_ASTC_CANDS", "1", 1);
+    cache_env("bc", "1"); setup("mali", "1", NULL);
+    cache_make(); cache_upload(0); cache_upload(1);
+    submit_now(); vkn_acache_flush();
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.cache_keyed == 4); CHECK(s.cache_hits == 0); CHECK(s.cache_put == 4);
+    vkn_acache_stats a; vkn_acache_get_stats(&a); CHECK(a.written == 4); CHECK(a.entries == CACHE_DISTINCT + 4);
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+static void run_cache_corrupt(void) {   // a flipped byte of the first payload: that fill encodes again, the others hit
+    cache_env("bc", "1");
+    { char p[800]; snprintf(p, sizeof p, "%s/seg-00000001.bin", g_cdir); const int fd = open(p, O_RDWR); uint8_t x = 0;
+      CHECK(fd >= 0 && pread(fd, &x, 1, 5) == 1); x ^= 0x10; CHECK(pwrite(fd, &x, 1, 5) == 1); if (fd >= 0) close(fd); }
+    setup("mali", "1", NULL);
+    cache_make(); for (int k = 0; k < 5; k++) cache_upload(k);
+    submit_now(); vkn_acache_flush();
+    cache_check_images();
+    vkn_acache_stats a; vkn_acache_get_stats(&a);
+    etr_bc_stats s; etr_vkn_bc_stats(&s);
+    printf("cache corrupt: hits %llu, bad %llu, written %llu\n", (unsigned long long)a.hits, (unsigned long long)a.bad, (unsigned long long)a.written);
+    CHECK(a.bad == 1); CHECK(a.written == 1); CHECK(s.cache_hits + s.cache_put == CACHE_FILLS); CHECK(s.cache_put >= 1 && s.cache_put <= 2);   // (the twin may look before or after the drop)
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+static void run_cache_verify(void) {   // =2: GPU encode anyway, compared with the entries
+    cache_env("bc", "2"); setup("mali", "1", NULL);
+    cache_make(); for (int k = 0; k < 5; k++) cache_upload(k);
+    submit_now(); vkn_acache_flush();
+    cache_check_images();
+    vkn_acache_stats a; vkn_acache_get_stats(&a);
+    CHECK(a.mode == 2); CHECK(a.verify_equal == CACHE_FILLS); CHECK(a.verify_differ == 0);
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g); CHECK(g.ready_jobs == 0); CHECK(g.enc_dispatch >= CACHE_FILLS);
+    etr_vkn_bc_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+static void *cache_loader(void *arg) { cache_upload((int)(intptr_t)arg); return NULL; }
+static void run_cache_threads(void) {   // 4 loader threads at once on a fresh directory; then the textures again: every fill a hit
+    cache_env("bc-threads", "1"); rm_dir(g_cdir);
+    setup("mali", "1", NULL);
+    cache_make();
+    pthread_t th[4];
+    for (intptr_t k = 0; k < 4; k++) pthread_create(&th[k], NULL, cache_loader, (void *)(k == 3 ? 4 : k));   // T0 / T1 / T2 / T4 (twins in parallel)
+    for (int k = 0; k < 4; k++) pthread_join(th[k], NULL);
+    submit_now(); vkn_acache_flush();
+    vkn_acache_stats a; vkn_acache_get_stats(&a); CHECK(a.written == 10); CHECK(a.dups == 3);
+    for (intptr_t k = 0; k < 4; k++) pthread_create(&th[k], NULL, cache_loader, (void *)(k == 3 ? 4 : k));
+    for (int k = 0; k < 4; k++) pthread_join(th[k], NULL);
+    cache_upload(3);
+    submit_now(); vkn_acache_flush();
+    cache_check_images();
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.cache_hits == 13); CHECK(s.cache_put == 14);   // (BC4 missed once in the second round)
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -453,6 +579,21 @@ int main(void) {
     HAS("route 2 off for BC6H -> ASTC 4x4 HDR (no ASTC HDR"); HAS("route 2 no ASTC HDR");
     CHECK(run(run_dec, "run_dec", out, sizeof out) == 0);
     CHECK(run(run_off, "run_off", out, sizeof out) == 0);
+    unsetenv("DM_GFX_BC_ASTC_BC45"); unsetenv("DM_GFX_BC_ASTC_BC6H");   // [acache 3.12]
+    { if (!getenv("ACACHE_TMP")) { static char cwd[512]; char *c = getcwd(cwd, sizeof cwd - 32); if (c) strcat(cwd, "/acache-tmp"); setenv("ACACHE_TMP", cwd, 1); }
+      mkdir(getenv("ACACHE_TMP"), 0770); char d[700]; snprintf(d, sizeof d, "%s/bc", getenv("ACACHE_TMP")); rm_dir(d); }
+    CHECK(run(run_cache1, "run_cache1", out, sizeof out) == 0);
+    HAS("bc astc cache: on (DM_GFX_BC_ASTC_CACHE=1)"); HAS("bc astc cache (acache): on, 11 entries"); HAS("VAL 0 MK 0");
+    CHECK(run(run_cache2, "run_cache2", out, sizeof out) == 0);
+    HAS("11 entries"); HAS("lookups 14: hits 14"); HAS("VAL 0 MK 0");
+    { const char *c = strstr(out, "cache2:"); if (c) printf("%.*s\n", (int)strcspn(c, "\n"), c); }
+    CHECK(run(run_cache_cands, "run_cache_cands", out, sizeof out) == 0);
+    unsetenv("DM_GFX_BC_ASTC_CANDS");
+    CHECK(run(run_cache_corrupt, "run_cache_corrupt", out, sizeof out) == 0);
+    HAS("failed its checksum");
+    CHECK(run(run_cache_verify, "run_cache_verify", out, sizeof out) == 0);
+    HAS("bc astc cache verify: equal 14, different 0");
+    CHECK(run(run_cache_threads, "run_cache_threads", out, sizeof out) == 0);
     if (g_fails) { printf("etr_vkn_bc_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_bc_test: %d checks passed\n", g_checks);
     return 0;
