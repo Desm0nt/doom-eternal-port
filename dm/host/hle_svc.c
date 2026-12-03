@@ -109,7 +109,13 @@ static void mem_init(void) {
 #else
 #define APP_POOL_ADD_MB 512
 #endif
-static uint64_t app_pool(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_APP_POOL_ADD_MB"); long add = e ? atol(e) : APP_POOL_ADD_MB; v = APP_POOL + ((uint64_t)add << 20); if (e) LOG("DM_APP_POOL_ADD_MB：应用内存池报 %llu MB（Switch 的 3285 MB %+ld）", (unsigned long long)(v >> 20), add); } return v; }
+#ifdef DM_GAME_ETERNAL
+int dm_etr_wide_pool_add(void);   // [wide 3.12] hle_etr_wide.c: headroom for the wider screen targets (0 at 16:9)
+#define APP_POOL_ADD_WIDE() dm_etr_wide_pool_add()
+#else
+#define APP_POOL_ADD_WIDE() 0
+#endif
+static uint64_t app_pool(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_APP_POOL_ADD_MB"); long add = e ? atol(e) : APP_POOL_ADD_MB + APP_POOL_ADD_WIDE(); v = APP_POOL + ((uint64_t)add << 20); if (e) LOG("DM_APP_POOL_ADD_MB：应用内存池报 %llu MB（Switch 的 3285 MB %+ld）", (unsigned long long)(v >> 20), add); } return v; }
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) n += g_mod[i].size; return (n + 0x1fffff) & ~(size_t)0x1fffff; }
 
 // 游戏主堆读数：主堆 = main+0x32137a0 那个 nn::mem::StandardAllocator（启动时把整块堆交给它）。申请失败返回空，原版多处不判空直接写
@@ -1630,6 +1636,7 @@ static void eternal_render_handoff_patch(module_t *m) {
 void eternal_runtime_patches(void) {
     module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base) return;
+    { void dm_etr_wide_patch(uint8_t *base, size_t size); dm_etr_wide_patch(m->base, m->size); }   // [wide 3.12] Hor+ output W x 720 (hle_etr_wide.c, DM_ETERNAL_ASPECT)
     { void dm_etr_jobs_patch(module_t *m); dm_etr_jobs_patch(m); }   // [6.7] job worker layout DM_JOB_THREADS (default 0 = Switch) + DM_JOB_CENSUS (hle_etr_jobs.c)
     { void dm_eternal_gprintf_patch(void); dm_eternal_gprintf_patch(); }   // [replay 27.11] console Printf anchors (hle_eternal_ui.c; only with DM_TOUCH_REPLAY / _RECORD / DM_ANCHORS / DM_GAME_LOG)
     eternal_render_handoff_patch(m);

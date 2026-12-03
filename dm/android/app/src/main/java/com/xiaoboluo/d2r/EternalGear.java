@@ -18,6 +18,8 @@ import java.util.List;
 // built before the move (same prefs in "doom_graphics" / "doom_controls", same environment), plus the shared rows every port has now:
 //   dynamic resolution  pref drs (DM_DOOM_DRS at the start) + live nativeGetDrs / nativeSetDrs (hle_eternal_ui.c), and its target fps
 //                       (pref drs_fps, default 45, DM_DOOM_DRS_FPS, live nativeSetDrsFps), shown while ticked
+//   aspect ratio        [wide 3.12] pref aspect: auto (default; the screen's aspect, Hor+ W x 720) / 16:9 (1280 x 720, bars) / 4:3 (960 x 720) ->
+//                       DM_ETERNAL_ASPECT (host/hle_etr_wide.c), next launch (GearPages.aspectRatio)
 //   aim assist          pref aa (DM_AA_STRENGTH, hle_hid.c; 0 = the game's weak MP-method assist), default 1
 //   Turnip options      no row: TU_DM_OPT=occ,ccu,lrz (our Turnip's patch 0001, verified on the device) unless dm/env / the shell set it
 // Generic rows (GearPages): 3D resolution (DM_DOOM_RES), sharpening, Vulkan driver + the driver manager (the default is our turnip27-occ3:
@@ -48,6 +50,7 @@ final class EternalGear {
         l.add(new Drs(a));
         l.add(GearPages.fpsLimit(FPS_LIMITS, FPS_LIMIT_DEFAULT));   // [fps-limit 3.12]
         l.add(GearPages.renderScale(RES_FRACTIONS, RES_LABELS, "DM_DOOM_RES", null));
+        l.add(GearPages.aspectRatio("DM_ETERNAL_ASPECT"));   // [wide 3.12] auto (Hor+ to the screen) / 16:9 / 4:3, next launch (host/hle_etr_wide.c)
         l.add(GearPages.sharpen());
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));
         l.add(turnipOptions());

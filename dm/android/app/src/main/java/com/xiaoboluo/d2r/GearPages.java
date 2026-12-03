@@ -24,6 +24,7 @@ import java.util.ArrayList;
 //   rumble         vibration (DM_RUMBLE, haptics_android.c; off by default)                                                       next launch
 //   localPlay      [mp] local co-op controllers (pref "mp_pads", DM_MP_PADS) and local wireless over the LAN (pref "mp_lan", DM_LDN)  next launch
 //   opmode         Switch mode docked / handheld (pref "front_opmode", DM_OPMODE=0; live through FrontMenu.Host.setDocked)         both
+//   aspectRatio    auto / 16:9 / 4:3 (pref "aspect"; the port's env: DOOM Eternal DM_ETERNAL_ASPECT)                                       next launch
 //   pictureShape   16:9 with bars / stretched / the game's widescreen (pref "aspect"; GearDisplay.fitSurface + the port's env)      both
 //   look           look sensitivity (pad "look")                                                                                   immediately
 //   deadzone       move stick dead-zone compensation (pad "move_dz")                                                               immediately
@@ -278,6 +279,25 @@ final class GearPages {
         if (!h.libraryLoaded()) return true;
         try { nativeSetOpmode.accept(docked ? 1 : 0); } catch (UnsatisfiedLinkError e) { android.util.Log.e("dm", "nativeSetOpmode missing: " + e.getMessage()); return false; }
         return true;
+    }
+
+    // ---- aspect ratio (DOOM 2016's DoomGear.Aspect made generic; DOOM Eternal hle_etr_wide.c): pref "aspect" 0 auto (the screen's: wider -> Hor+
+    // W x 720, narrower -> down to 4:3) / 1 16:9 (the original 1280 x 720, bars on a wider screen) / 2 4:3 -> envName = auto | 16:9 | 4:3. Next launch.
+    static final String[] ASPECT_ENV = {"auto", "16:9", "4:3"};
+    static int aspectPick(SharedPreferences p) { return Math.min(Math.max(0, p.getInt("aspect", 0)), ASPECT_ENV.length - 1); }
+    static GearSettings.Section aspectRatio(String envName) {
+        return new GearSettings.Section() {
+            RadioGroup g; int was;
+            public void build(GearSettings s, LinearLayout box) {
+                s.heading(box, s.whenKey("gear_aspect", false));
+                was = aspectPick(s.gamePrefs());
+                g = s.radios(box, new String[] {s.s("gear_aspect_auto"), "16:9", "4:3"}, was, true);
+                s.text(box, s.s("gear_aspect_note"));
+            }
+            public void save(GearSettings s, SharedPreferences.Editor game, SharedPreferences.Editor pad) { game.putInt("aspect", GearSettings.picked(g)); }
+            public void after(GearSettings s) { if (GearSettings.picked(g) != was && s.host.started()) s.toast(s.s("toast_wide_next"), false); }
+            public void env(GearSettings s) throws ErrnoException { Os.setenv(envName, ASPECT_ENV[aspectPick(s.gamePrefs())], true); }
+        };
     }
 
     // ---- picture shape (XC2 / D3 / TL2): pref "aspect" = an index into labels; bars (the 16:9 one) and stretched apply at once (the port's
