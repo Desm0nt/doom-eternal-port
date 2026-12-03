@@ -161,7 +161,7 @@ int etr_vkn_tpp_scan(const etr_vkn_tpp_in *in, etr_vkn_tpp_res *r, char out[4][2
     const float fov = F32(fovp, 0x28), fov2 = F32(fovp, 0x2c), cam[3] = {F32(vp, 0xb0), F32(vp, 0xb4), F32(vp, 0xb8)};
     const float tn = tanf(fov * 0.5f * 0.017453292f);
     const float k = in->mode_width > 0 && tn > 0 ? in->lod_scale * ((float)in->mode_width * 0.5f / tn) : 0.0f;
-    const float k_sw = tn > 0 ? 1.0f * (1920.0f * 0.5f / tn) : 0.0f;
+    const float k_sw = tn > 0 ? 1.0f * (1920.0f * (in->w > 0 ? (float)in->w / 1280.0f : 1.0f) * 0.5f / tn) : 0.0f;   // [wide 3.12] the Switch's k at the same vertical FOV (fov = the wider fovX of a Hor+ output W: r_lodModeWidth 1920 x W / 1280, hle_etr_wide.c)
     const double W = in->w > 0 ? in->w : 1280, H = in->h > 0 ? in->h : 720, screen = W * H, f = tn > 0 ? W * 0.5 / (double)tn : 0.0;
     const double pxt = in->pxt > 0 ? in->pxt : 4.0;
     r->fov = fov; r->k = k; r->k_sw = k_sw;
