@@ -325,6 +325,7 @@ int etr_vkn_tpp_install(uint8_t *base, uint64_t size) {
     return g_bias;
 }
 
+unsigned dm_etr_wide_w(void) __attribute__((weak));   // [wide 3.12] hle_etr_wide.c: the output width (1280 = the Switch's)
 void etr_vkn_tpp_census(void) {
     if (!g_mode) return;
     const uint64_t p = etr_vkn_lod_param(0), runs = etr_vkn_lod_runs(0);
@@ -332,7 +333,7 @@ void etr_vkn_tpp_census(void) {
     if (runs == g_runs) { LOG("[vkn] tpp [5.9]: the LOD job did not run since the last walk (menu / load): no walk"); return; }
     g_runs = runs;
     etr_vkn_tpp_in in; memset(&in, 0, sizeof in);
-    in.param = p; in.bias = g_bias; in.w = 1280; in.h = 720; in.pxt = g_pxt; in.detail = g_mode;
+    in.param = p; in.bias = g_bias; in.w = dm_etr_wide_w ? (int)dm_etr_wide_w() : 1280; in.h = 720; in.pxt = g_pxt; in.detail = g_mode;   // [wide 3.12] the output width
     if (g_base) {
         const uint64_t mw = U64((uint64_t)(uintptr_t)g_base, CV_MODEW), sc = U64((uint64_t)(uintptr_t)g_base, CV_SCALE), fv = U64((uint64_t)(uintptr_t)g_base, CV_FOV);
         if (mw) in.mode_width = (int)U32(mw, 8);
