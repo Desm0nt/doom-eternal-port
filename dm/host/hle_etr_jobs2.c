@@ -32,7 +32,7 @@
 const uint32_t etr_j2_park_words[4]  = {0xb4000637u, 0x8b1502e8u, 0xeb08001fu, 0x5400060au};   // cbz x23, +0xc4; add x8, x23, x21; cmp x0, x8; b.ge +0xc0
 const uint32_t etr_j2_sleep_words[4] = {0x8b090108u, 0xf9000148u, 0xf90002dfu, 0x17ffffbau};   // add x8, x8, x9; str x8, [x10]; str xzr, [x22]; b -0x118
 const uint32_t etr_j2_prio_words[4]  = {0xa9bc7bfdu, 0xf9000bf7u, 0x910003fdu, 0xa90257f6u};   // stp x29, x30, [sp, #-0x40]!; str x23, [sp, #0x10]; mov x29, sp; stp x22, x21, [sp, #0x20]
-static const uint32_t k_wrap_words[4] = {0xa9bd7bfdu, 0xf9000bf5u, 0x910003fdu, 0xa9024ff4u};   // stp x29, x30, [sp, #-0x30]!; str x21, [sp, #0x10]; mov x29, sp; stp x20, x19, [sp, #0x20]
+const uint32_t etr_j2_wrap_words[4] = {0xa9bd7bfdu, 0xf9000bf5u, 0x910003fdu, 0xa9024ff4u};   // stp x29, x30, [sp, #-0x30]!; str x21, [sp, #0x10]; mov x29, sp; stp x20, x19, [sp, #0x20]
 
 // ---- encoders ----
 static uint32_t e_ldrlit(int rt, int from, int to) { return 0x58000000u | ((uint32_t)(to - from) & 0x7ffffu) << 5 | (uint32_t)rt; }   // ldr xT, literal
@@ -50,31 +50,33 @@ int64_t etr_j2_us_ticks(int64_t us) { return us * 192 / 10; }
 // The park trampoline (36 words). Entry from 0x2d1c060 with x0 = now (ticks), x23 = the spin start (0 = none), x21 = the game's limit.
 int etr_j2_park_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t cell, uint64_t help_fn) {
     (void)help_fn;   // (read from the cell at +16: parrec installs it later)
-    enum { L_SPIN = 3, L_BACK = 10, L_START = 12, L_SLEEP = 14, L_HELP = 16, A_CELL = 26, A_BACK = 28, A_START = 30, A_SLEEP = 32, N = 34 };
+    enum { L_SPIN = 3, L_BACK = 11, L_START = 13, L_SLEEP = 15, L_HELP = 17, A_CELL = 28, A_BACK = 30, A_START = 32, A_SLEEP = 34, N = 36 };
     if (cap < N) return 0;
     t[0] = e_ldrlit(16, 0, A_CELL);          // ldr x16, cell
     t[1] = 0xb9400a11u;                      // ldr w17, [x16, #8]      the help flag
     t[2] = e_cbz(0, 1, 17, 2, L_HELP);       // cbnz w17, help
     t[3] = e_cbz(1, 0, 23, 3, L_START);      // spin: cbz x23, start     (the original's first word)
-    t[4] = 0xf9400211u;                      // ldr x17, [x16]          the limit in ticks
-    t[5] = e_tbz63(17, 5, 7);                // tbz x17, #63, +2
-    t[6] = 0xaa1503f1u;                      // mov x17, x21            (< 0: the game's own)
-    t[7] = 0x8b1102e8u;                      // add x8, x23, x17
-    t[8] = 0xeb08001fu;                      // cmp x0, x8
-    t[9] = e_bcond(C_GE, 9, L_SLEEP);        // b.ge sleep
-    t[10] = e_ldrlit(16, 10, A_BACK); t[11] = BR16;     // back: 0x2d1c070 (the loop's re-check)
-    t[12] = e_ldrlit(16, 12, A_START); t[13] = BR16;    // start: 0x2d1c124 (mov x23, x0; b 0x2d1c070)
-    t[14] = e_ldrlit(16, 14, A_SLEEP); t[15] = BR16;    // sleep: 0x2d1c12c
-    t[16] = 0xf94017f1u;                     // help: ldr x17, [sp, #0x28]   the guest TLS block
-    t[17] = 0x39411231u;                     // ldrb w17, [x17, #0x44]       the worker's group
-    t[18] = e_cbz(0, 1, 17, 18, L_SPIN);     // cbnz w17, spin               (not group 0: a 128 KB stack in the Switch layout)
-    t[19] = 0xa9bf7bfdu;                     // stp x29, x30, [sp, #-16]!
-    t[20] = 0xf9400a10u;                     // ldr x16, [x16, #16]          the help function
-    t[21] = 0xd63f0200u;                     // blr x16                      (C ABI: x19-x28 kept; x0-x18 are dead at 0x2d1c070)
-    t[22] = 0xa8c17bfdu;                     // ldp x29, x30, [sp], #16
-    t[23] = e_cbz(0, 0, 0, 23, L_BACK);      // cbz w0, back                 (nothing done: the spin window goes on)
-    t[24] = 0xaa1f03f7u;                     // mov x23, xzr                 (it worked: a new spin window)
-    t[25] = e_b(25, L_BACK);
+    t[4] = e_ldrlit(16, 4, A_CELL);          // ldr x16, cell           (again: the help call took it)
+    t[5] = 0xf9400211u;                      // ldr x17, [x16]          the limit in ticks
+    t[6] = e_tbz63(17, 6, 8);                // tbz x17, #63, +2
+    t[7] = 0xaa1503f1u;                      // mov x17, x21            (< 0: the game's own)
+    t[8] = 0x8b1102e8u;                      // add x8, x23, x17
+    t[9] = 0xeb08001fu;                      // cmp x0, x8
+    t[10] = e_bcond(C_GE, 10, L_SLEEP);      // b.ge sleep
+    t[11] = e_ldrlit(16, 11, A_BACK); t[12] = BR16;     // back: 0x2d1c070 (the loop's re-check)
+    t[13] = e_ldrlit(16, 13, A_START); t[14] = BR16;    // start: 0x2d1c124 (mov x23, x0; b 0x2d1c070)
+    t[15] = e_ldrlit(16, 15, A_SLEEP); t[16] = BR16;    // sleep: 0x2d1c12c
+    t[17] = 0xf94017f1u;                     // help: ldr x17, [sp, #0x28]   the guest TLS block
+    t[18] = 0x39411231u;                     // ldrb w17, [x17, #0x44]       the worker's group
+    t[19] = e_cbz(0, 1, 17, 19, L_SPIN);     // cbnz w17, spin               (not group 0: a 128 KB stack in the Switch layout)
+    t[20] = 0xa9bf7be0u;                     // stp x0, x30, [sp, #-16]!     (the tick and lr kept)
+    t[21] = 0xf9400a10u;                     // ldr x16, [x16, #16]          the help function
+    t[22] = 0xd63f0200u;                     // blr x16                      (C ABI: x19-x29 kept; x1-x18 are dead at 0x2d1c070 and in the spin)
+    t[23] = 0xaa0003f1u;                     // mov x17, x0
+    t[24] = 0xa8c17be0u;                     // ldp x0, x30, [sp], #16
+    t[25] = e_cbz(0, 0, 17, 25, L_SPIN);     // cbz w17, spin                (nothing done: the window goes on and ends as before)
+    t[26] = 0xaa1f03f7u;                     // mov x23, xzr                 (it worked: a new spin window)
+    t[27] = e_b(27, L_BACK);
     lit64(t, A_CELL, cell); lit64(t, A_BACK, mb + ETR_J2_PARK_BACK); lit64(t, A_START, mb + ETR_J2_PARK_START); lit64(t, A_SLEEP, mb + ETR_J2_PARK_SLEEP);
     return N;
 }
@@ -118,7 +120,7 @@ int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t tab) {
     return N;
 }
 // The wrapper's entry (28 words): one ring entry {sem = decl.fn, tp, lr, arg = decl, tick, fn 14} (the ring of hle_svc.c, its ldadd), the prologue, back.
-static int inner_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t ring) {
+int etr_j2_inner_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t ring) {
     enum { A_RING = 24, A_BACK = 26, N = 28 };
     if (cap < N) return 0;
     static const uint32_t body[17] = {0xd2800031u, 0xf8310211u, 0x92404631u, 0x91010210u, 0x8b111a10u,   // movz x17, #1; ldadd; and #0x3ffff; add #64; add lsl #6
@@ -128,7 +130,7 @@ static int inner_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t ring) {
                                       0xf9001a1fu, 0xf9001e1fu};                                          // +48, +56 = 0
     t[0] = e_ldrlit(16, 0, A_RING);
     memcpy(t + 1, body, sizeof body);
-    for (int k = 0; k < 4; k++) t[18 + k] = k_wrap_words[k];
+    for (int k = 0; k < 4; k++) t[18 + k] = etr_j2_wrap_words[k];
     t[22] = e_ldrlit(16, 22, A_BACK); t[23] = BR16;
     lit64(t, A_RING, ring); lit64(t, A_BACK, mb + ETR_J2_WRAP + 16);
     return N;
@@ -410,9 +412,9 @@ void dm_etr_jobs2_patch(module_t *m) {
     if (env_i("DM_ETR_JOBPROF", 0) > 0) {
         uint64_t ne = 0;
         if (!dm_jobtrace_ring || !dm_jobtrace_mode || dm_jobtrace_mode() != 1 || !dm_jobtrace_ring(&ne) || !ne || (ne & (ne - 1))) LOG("[jobs2] chain census: needs the full job trace (DM_JOBTRACE=1): off");
-        else if (memcmp(m->base + ETR_J2_WRAP, k_wrap_words, 16)) LOG("[jobs2] prof: the wrapper main+%#x is not the expected build: off", ETR_J2_WRAP);
+        else if (memcmp(m->base + ETR_J2_WRAP, etr_j2_wrap_words, 16)) LOG("[jobs2] prof: the wrapper main+%#x is not the expected build: off", ETR_J2_WRAP);
         else if (etr_j2_prof_init(&g_prof, mb)) LOG("[jobs2] prof: no memory: off");
-        else prof = inner_tramp(t + 96, 32, mb, (uint64_t)(uintptr_t)dm_jobtrace_ring(&ne));
+        else prof = etr_j2_inner_tramp(t + 96, 32, mb, (uint64_t)(uintptr_t)dm_jobtrace_ring(&ne));
     }
     if (!park && !prio && !prof) { munmap(t, 4096); return; }
     if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG("[jobs2] trampoline mprotect errno %d: off", errno); return; }
@@ -435,7 +437,7 @@ void dm_etr_jobs2_patch(module_t *m) {
         }
     } else g_prio_n = 0;
     if (prof) {
-        if (patch4(m->base + ETR_J2_WRAP, k_wrap_words, (uint64_t)(uintptr_t)(t + 96))) LOG("[jobs2] prof: wrapper patch failed: off");
+        if (patch4(m->base + ETR_J2_WRAP, etr_j2_wrap_words, (uint64_t)(uintptr_t)(t + 96))) LOG("[jobs2] prof: wrapper patch failed: off");
         else { g_prof_on = 1; LOG("[jobs2] chain census (with DM_ETR_JOBPROF): the trace ring every 2 ms, a line every 10 s; the wrapper main+%#x names the job function (event 14 Inner)", ETR_J2_WRAP); }
     }
     if (g_park_on || g_prio_n || g_prof_on) { pthread_t th; if (pthread_create(&th, NULL, j2_thread, NULL) == 0) pthread_detach(th); }

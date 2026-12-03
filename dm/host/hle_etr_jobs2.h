@@ -18,7 +18,7 @@ enum {
     ETR_J2_PREPASS_JOB = 0x326c610, // the pre-pass recording job (RB_Draw_3313f20's parallel loop): the end of the chain the census follows
     ETR_J2_PRIO_MAX = 8, ETR_J2_TRAMP_WORDS = 40,
 };
-extern const uint32_t etr_j2_park_words[4], etr_j2_sleep_words[4], etr_j2_prio_words[4];
+extern const uint32_t etr_j2_park_words[4], etr_j2_sleep_words[4], etr_j2_prio_words[4], etr_j2_wrap_words[4];
 // the cell the park trampoline reads every spin step (host memory; 64-byte line): limit in ticks (< 0 = the game's own, x21), help flag
 typedef struct { int64_t limit; uint32_t help, pad0; uint64_t help_fn, pad[5]; } etr_j2_cell;   // help_fn at +16 (the trampoline reads it there)
 typedef struct { uint32_t n, pad; uint64_t fn[ETR_J2_PRIO_MAX]; uint64_t prio[ETR_J2_PRIO_MAX]; uint64_t hits; } etr_j2_prio_tab;
@@ -26,6 +26,7 @@ typedef struct { uint32_t n, pad; uint64_t fn[ETR_J2_PRIO_MAX]; uint64_t prio[ET
 int etr_j2_park_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t cell, uint64_t help_fn);
 int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t counters);   // counters: 8 lines of 64 bytes, [worker index & 7]
 int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t tab);
+int etr_j2_inner_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t ring);   // the wrapper's entry: event 14 Inner {sem = decl.fn} into the ring (ring = its index word)
 void etr_j2_absjump(uint32_t *w, uint64_t target);   // the 4 words at a site: ldr x16, #8; br x16; .quad target
 int64_t etr_j2_us_ticks(int64_t us);                  // 19.2 MHz (the guest's system tick)
 // "0x2d1a000[:p],main+0x123,..." -> main offsets and priorities (default 0); entries written
