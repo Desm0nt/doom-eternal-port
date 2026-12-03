@@ -20,6 +20,7 @@
 #undef main
 #include <stdatomic.h>
 #include "../hle_etr_vkn_gbuf.h"
+#include "../hle_etr_vkn_ctx.h"
 #include "../hle_etr_vkn_fsout.h"
 #include "../../gfx/vkn/vkn_policy.h"
 
@@ -63,8 +64,8 @@ static void *t_note(void *arg) {
     while (!atomic_load(&g_go)) {}
     for (int k = 0; k < 2500; k++) {
         etr_vkn_gbuf_note(7, k & 1 ? &g : &small, 0x1f, 1, 0);               // OPAQUE, a vector writer, indirect
-        etr_vkn_gbuf_note(13 + 4 + t, &g, 0x1d, 0, 300);                       // a chunk of the shading split: no vectors, 300 indices
-        etr_vkn_gbuf_note(13 + t, &g, 0x1f, 0, 100);                           // a chunk of the pre-pass: not OPAQUE
+        etr_vkn_gbuf_note(ETR_CTX_CHUNK0 + ETR_PR_KMAX + t, &g, 0x1d, 0, 300);                       // a chunk of the shading split: no vectors, 300 indices
+        etr_vkn_gbuf_note(ETR_CTX_CHUNK0 + t, &g, 0x1f, 0, 100);                           // a chunk of the pre-pass: not OPAQUE
         etr_vkn_gbuf_note(9, &g, 0x3, 0, 3);                                   // the light's context: not counted
         etr_vkn_gbuf_note(7, &g, 0, 0, 30);                                    // OPAQUE without a fragment stage
         etr_vkn_gbuf_note(7, &g, 0x3, 0, 60);                                  // OPAQUE, another mask with location 1 (direct)
@@ -145,6 +146,7 @@ static void c_stack(void) {
 }
 
 int main(void) {
+    setenv("DM_VK_NATIVE_GBUF", "1", 0);   // [Р20 3.12] the census is off by default now: the test turns it on (c_off sets 0)
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
     static char out[1 << 21];

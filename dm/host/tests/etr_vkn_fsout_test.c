@@ -127,6 +127,7 @@ static void c_off(void) {
     fprintf(stderr, "FSOUT off ok\n");
 }
 int main(void) {
+    setenv("DM_VK_NATIVE_FSOUT", "1", 0);   // [Р20 3.12] the census is off by default now: the test turns it on (c_off sets 0)
     setvbuf(stdout, NULL, _IONBF, 0);
     mk_dyn_check = 1;
     (void)g_key_a;

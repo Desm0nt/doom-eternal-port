@@ -240,6 +240,13 @@ static void scan_n(const VkCommandBuffer *cbs, int n, VkShaderModule stub, pass_
     }
 }
 static int g_pt_draws[2];
+// [jobs2 3.12] PARREC_STEAL (default 1) adds STEAL_N (2) pieces a pass, bounded by ETR_PR_KMAX - 1 recorders: the recordings of a split list
+static int pt_k_want(void) {
+    const char *e = getenv("DM_VK_NATIVE_PARREC_STEAL"); if (e && atoi(e) == 0) return PT_K;
+    const char *n = getenv("DM_VK_NATIVE_PARREC_STEAL_N"); int s = n ? atoi(n) : 2; if (s < 1) s = 1;
+    if (PT_K + s > ETR_PR_KMAX - 1) s = ETR_PR_KMAX - 1 - PT_K;
+    return PT_K + s;
+}
 static void pt_frame(int f, uint32_t mask, uint64_t cov0[2][3], int split) {
     const int slot = f & 1;
     for (int c = 0; c < CTX_N; c++) { swait(&g_slot_sync[c][slot], UINT64_MAX); begin(cbuf(c, slot)); }
@@ -269,7 +276,7 @@ static void pt_frame(int f, uint32_t mask, uint64_t cov0[2][3], int split) {
                 mask, f, w ? "opaque" : "pre", n, pt_nchunk[w], p.draws, ch.draws, p.ind, p.zero, p.sc1, p.sc_other, p.binds, p.cull_both, p.stub, p.fs_binds,
                 (unsigned long long)cd, (unsigned long long)cchunk, (unsigned long long)cc);
         if (split) {   // (the list was split: K chunk recordings + the tail)
-            CHECK_EQ(pt_nchunk[w], PT_K); CHECK(tail[w] != part_a[w]); CHECK_EQ(ch.draws, PT_NS);
+            CHECK_EQ(pt_nchunk[w], pt_k_want()); CHECK(tail[w] != part_a[w]); CHECK_EQ(ch.draws, PT_NS);
             if (mask) CHECK_EQ(cchunk, (uint64_t)ch.draws);
         } else { CHECK_EQ(pt_nchunk[w], 0); CHECK(tail[w] == part_a[w]); CHECK_EQ(cchunk, 0); }   // (the serial frame: one recording)
         CHECK_EQ(p.draws, PT_NS + 6);                                         // (part A 4, the list, the tail 2)

@@ -4566,7 +4566,7 @@ void etr_vkn_draw_install(const void *main_base, uint64_t main_size) {
     etr_vkn_visbuf_install(); // [5.20 V0 1.12] DM_VK_NATIVE_VISBUF (3 = the id target's price; 0 default)
     if (etr_vkn_vbr_install) etr_vkn_vbr_install();   // [5.20 V1 2.12] (1 / 2)
     etr_vkn_gbuf_install();  // [5.3b 30.11] DM_VK_NATIVE_GBUF (1 = count)
-    { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "efbce3f544bfe505,075e875d58d544ba";   // [fast32] (the ghost's two programs; 0 = off)
+    { const char *e = getenv("DM_VK_NATIVE_DRAWDUMP"); const char *lst = e && *e ? e : "0";   // [fast32] the ghost's programs were efbce3f544bfe505,075e875d58d544ba; [Р20 release 3.12] default off (empty list), a key list turns it on
       g_dd_n = 0;
       if (strcmp(lst, "0")) for (const char *q = lst; *q && g_dd_n < DD_KEYS;) { char *end; const unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_dd_key[g_dd_n++] = v; q = *end ? end + 1 : end; }
       if (etr_vkn_ghost_install) etr_vkn_ghost_install(g_dd_n > 0);   // [fast33] DM_VK_NATIVE_GHOSTWATCH (default: on while DRAWDUMP lists keys)

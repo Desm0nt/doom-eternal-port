@@ -64,7 +64,7 @@ void etr_vkn_fsout_install(void) {
     if (g_inst) return;
     g_inst = 1;
     const char *e = getenv("DM_VK_NATIVE_FSOUT");
-    g_on = !(e && *e == '0');
+    g_on = e && *e && atoi(e) != 0;   // [Р20 release 3.12] diagnostic census off by default (owner: off before the release); =1 on
     LOG("[vkn] fsout [5.3]: DM_VK_NATIVE_FSOUT=%d (%s)", g_on, g_on ? "draws whose fragment stage writes colour targets the pass lacks are counted; the line comes only when there are some"
                                                                     : "off");
 }

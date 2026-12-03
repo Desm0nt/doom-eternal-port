@@ -11,7 +11,7 @@
 //     nothing upstream of it.
 // What we do: a 4-instruction entry patch of both jobs jumps to a trampoline that stores x1 (P) into a slot, runs the displaced prologue
 // and jumps back (no call, no state). Every 10 s the census reads the last P of each job: the visible list, their LOD bytes, their masks.
-// DM_VK_NATIVE_LODCENSUS: 1 (default) the line; 2 + the first multi-level entities (mask, level, thresholds); 0 = no patch, no line.
+// DM_VK_NATIVE_LODCENSUS: 0 (default since 3.12, Р20; on by itself when DM_VK_NATIVE_TPP >= 1), 1 the line; 2 + the first multi-level entities (mask, level, thresholds); 0 = no patch, no line.
 #include "hle.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -92,7 +92,8 @@ void etr_vkn_lod_census(void) {
 // ---- install: the entry patches ----
 int etr_vkn_lod_install(uint8_t *base, uint64_t size) {
     const char *e = getenv("DM_VK_NATIVE_LODCENSUS");
-    g_mode = e && *e ? atoi(e) : 1;
+    const char *tp = getenv("DM_VK_NATIVE_TPP");
+    g_mode = e && *e ? atoi(e) : (tp && *tp && atoi(tp) > 0 ? 1 : 0);   // [Р20 release 3.12] default 0 (3.12 crash: the 10 s census read a freed job block after a checkpoint load), on with TPP >= 1
     if (g_mode < 0 || g_mode > 2) g_mode = 1;
     if (!g_mode) { LOG("[vkn] lod [29.11]: DM_VK_NATIVE_LODCENSUS=0: no LOD census"); return 0; }
 #if defined(__aarch64__) && !defined(DM_HOST_TEST)

@@ -29,7 +29,7 @@ void etr_vkn_gbuf_install(void) {
     if (g_inst) return;
     g_inst = 1;
     const char *e = getenv("DM_VK_NATIVE_GBUF");
-    const int v = e && *e ? atoi(e) : 1;
+    const int v = e && *e ? atoi(e) : 0;   // [Р20 release 3.12] diagnostic census off by default (owner: off before the release); =1 on
     g_on = v != 0;
     LOG("[vkn] gbuf [5.3b]: DM_VK_NATIVE_GBUF=%d (%s)", v,
         g_on ? "the OPAQUE G-buffer census: colour bits a pixel against the tile budget of this GPU, the motion vector writers (location 1); "
