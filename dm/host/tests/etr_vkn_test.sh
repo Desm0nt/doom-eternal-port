@@ -814,5 +814,9 @@ else echo "etr_vkn_gext_test: FAILED"; grep -E "FAIL|differs|INVALID|BUILD" $B/o
 # [6.8 3.12] etr_gfast_test.sh: DM_GAME_FAST (hle_etr_gfast.c: stub words, modes, live A/B) + DM_GAME_PCPROF (hle_etr_gprof.c: codes, frame walk); plain, ASan, TSan
 if B=$B/gfast WT="$WT" bash <(tr -d '' < "$WT/dm/host/tests/etr_gfast_test.sh") > $B/out_etr_gfast.txt 2>&1; then grep -E "^etr_gfast_test|^game_hot" $B/out_etr_gfast.txt
 else echo "etr_gfast_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_gfast.txt | head -20; rc=1; fi
+# [dup 3.12] etr_dup_test.sh: DM_ETR_DUP_TCREC (mode, trampoline words), the census by state, DM_ETR_JOBPROF (job stacks, ring pump); plain, ASan,
+# TSan. The trampolines against the game's own block in unicorn: Windows python dm/host/tests/etr_dup_tc_ref.py work/exefs-update/main.raw <B>/dup/tc_page.bin
+if B=$B/dup WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_dup_test.sh") > $B/out_etr_dup.txt 2>&1; then grep -E "^etr_dup_test" $B/out_etr_dup.txt
+else echo "etr_dup_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_dup.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc
