@@ -840,6 +840,15 @@ static void view_of(const trec *r, const tex_t *t, const view_t *v, vkn_view_des
         o->swz.b = q[2] < 6 ? sw[q[2]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.a = q[3] < 6 ? sw[q[3]] : VK_COMPONENT_SWIZZLE_IDENTITY;
         etr_vkn_view_note_heap(0, 1);
     }
+    // [bcx 3.12] BC4 / BC5 stored as ASTC 4x4 L / LA (hle_etr_vkn_bc.c, vkn_bcgpu.c kinds 1 / 2) decode (L, L, L, 1) / (L, L, L, A): the
+    // format's own mapping (R, 0, 0, 1) / (R, A, 0, 1) = what BC4 / BC5 read, the NVN swizzle composed over it (xbg_bc_astc.h xbg_bc_astc_kind_swizzle)
+    if (r->sub == SUB_BC && r->vf == VK_FORMAT_ASTC_4x4_UNORM_BLOCK && (r->d.format == 0x49 || r->d.format == 0x4b)) {
+        const uint8_t base[4] = {2, (uint8_t)(r->d.format == 0x4b ? 5 : 0), 0, 1};   // source R, G, B, A -> the image's channel / constant
+        uint8_t q[4];
+        for (int k = 0; k < 4; k++) q[k] = s[k] >= 2 && s[k] <= 5 ? base[s[k] - 2] : s[k];
+        o->swz.r = q[0] < 6 ? sw[q[0]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.g = q[1] < 6 ? sw[q[1]] : VK_COMPONENT_SWIZZLE_IDENTITY;
+        o->swz.b = q[2] < 6 ? sw[q[2]] : VK_COMPONENT_SWIZZLE_IDENTITY; o->swz.a = q[3] < 6 ? sw[q[3]] : VK_COMPONENT_SWIZZLE_IDENTITY;
+    }
 }
 // the guest's 16-byte NVNtextureView (hle_nvn.c view16_t, DM_GAME_ETERNAL) -> view_t
 typedef struct { uint8_t flags, base_level, nlevels, target; uint16_t min_layer, nlayers, format; uint8_t swz[4], pad[2]; } etr_view16;

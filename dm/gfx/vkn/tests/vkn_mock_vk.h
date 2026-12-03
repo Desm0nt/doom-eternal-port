@@ -100,7 +100,7 @@ typedef struct mk_obj {
     uint32_t nset; VkDescriptorSetLayout set0, setl[4];           // pipeline layout ([ETERNAL 2.3] setl: sets 0..3)
     mk_rp rp;
     VkRenderPass fb_pass; uint32_t fb_n, fb_w, fb_h, fb_layers; VkImageView fb_view[12];
-    int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout; uint32_t cs_spec0;   // [ETERNAL 4.3] cs_spec0: the first specialization word
+    int compute; mk_gp gp; VkShaderModule cs_module; VkPipelineLayout cs_layout; uint32_t cs_spec0, cs_spec1;   // [ETERNAL 4.3] cs_spec0: the first specialization word; [bcx 3.12] cs_spec1 the second
     int cb_state; uint32_t pool_family;                           // command buffer: 0 initial, 1 recording, 2 executable
     int signaled;                                                 // fence
     // stage 3
@@ -259,6 +259,7 @@ static MK_U uint32_t mk_views_of(VkImage img, VkImageView *out, uint32_t n) {
 static int mk_dev_on = 1;               // dm_vk_handles reports a device
 static int mk_bc = 1;                   // BC formats sampled (optimal tiling)
 static int mk_astc = 7;                 // stage 4: ASTC 4x4 / 5x5 / 6x6 (bits 0 / 1 / 2) sampled with linear filtering (other ASTC: never)
+static int mk_astc_hdr MK_U;            // [bcx 3.12] ASTC 4x4 SFLOAT (HDR) sampled with linear filtering
 static int mk_rgb3 = 0;                 // 3-component 8 / 16 / 32-bit formats sampled
 static int mk_d24 = 1;                  // X8_D24 / D24S8 usable as depth attachments
 static int mk_vtx3 = 1;                 // 3-component 8 / 16-bit vertex formats
@@ -378,6 +379,7 @@ void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkForma
         if (!mk_d24 && (f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D24_UNORM_S8_UINT)) v = 0;
     } else if (mk_fmt_bc(f)) v = mk_bc ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | xfer : 0;
     else if (mk_fmt_astc(f)) { const int b = mk_astc_bit(f); v = b >= 0 && (mk_astc >> b & 1) ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | xfer : 0; }
+    else if (f == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK) v = mk_astc_hdr ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | xfer : 0;   // [bcx 3.12]
     else if (mk_fmt_rgb3(f)) v = mk_rgb3 ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | xfer : 0;
     else {
         v = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | xfer;
@@ -671,7 +673,8 @@ VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t n,
     if (n != 1 || ci->stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) mk_err("vkCreateComputePipelines: bad arguments");
     if (ci->stage.module == MK_BAD_MODULE) { *out = VK_NULL_HANDLE; return VK_ERROR_INITIALIZATION_FAILED; }
     pthread_mutex_lock(&mk_mu); mk_obj *o; const uint64_t h = mk_new(MK_PIPE, &o); o->compute = 1; o->cs_module = ci->stage.module; o->cs_layout = ci->layout;
-    { const VkSpecializationInfo *si = ci->stage.pSpecializationInfo; o->cs_spec0 = si && si->dataSize >= 4 && si->pData ? *(const uint32_t *)si->pData : 0; }   // [ETERNAL 4.3]
+    { const VkSpecializationInfo *si = ci->stage.pSpecializationInfo; o->cs_spec0 = si && si->dataSize >= 4 && si->pData ? *(const uint32_t *)si->pData : 0;   // [ETERNAL 4.3]
+      o->cs_spec1 = si && si->dataSize >= 8 && si->pData ? ((const uint32_t *)si->pData)[1] : 0; }
     pthread_mutex_unlock(&mk_mu);
     *out = (VkPipeline)(uintptr_t)h; return VK_SUCCESS;
 }
@@ -1378,7 +1381,8 @@ static MK_U int mk_fmt_blk(VkFormat f, uint32_t *bw, uint32_t *bh) {
         case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R32G32_SFLOAT: return 8;
         case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: return 16;
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC4_UNORM_BLOCK: *bw = *bh = 4; return 8;
-        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: *bw = *bh = 4; return 16;
+        case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK: case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK: *bw = *bh = 4; return 16;   // [bcx 3.12] (SFLOAT)
         default: break;
     }
     if (mk_fmt_astc(f)) {   // [ETERNAL 2.12b] every ASTC block size, UNORM and sRGB (the order of VkFormat = NVN's 0x79..)
@@ -1429,7 +1433,7 @@ static void mk_img_copy(const mk_ev *e, int to_image) {   // under mk_mu, at the
 }
 // [ETERNAL 2.12] a compute dispatch the TEST runs on the CPU: the shader module's FNV-1a hash, the bound set, the first 64 push bytes, the grid
 int mk_cs_user(uint64_t code_hash, const mk_obj *set, const uint32_t pc[16], const uint32_t grid[3]) __attribute__((weak));
-static uint32_t mk_cs_spec0 MK_U;   // [ETERNAL 4.3] the dispatching pipeline's first specialization word, while mk_cs_user runs
+static uint32_t mk_cs_spec0 MK_U, mk_cs_spec1 MK_U;   // [ETERNAL 4.3] the dispatching pipeline's first (second: [bcx 3.12]) specialization word, while mk_cs_user runs
 static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_mu, at the submit
     uint64_t cpipe = 0, cset = 0; uint32_t pc[4] = {0, 0, 0, 0}, pcx[16] = {0};   // [2.11] the compute state of the replay; [2.12] pcx
     for (uint64_t q = cbo->ev_first; q < mk_seq; q++) {
@@ -1441,7 +1445,7 @@ static void mk_xfer_exec(const mk_obj *cbo, VkCommandBuffer cb) {   // under mk_
             mk_cs_exec(cpipe, cset, pc, e->u);
             if (mk_cs_user) {   // [2.12]
                 const mk_obj *p = mk_find(cpipe, MK_PIPE), *m = p && p->compute ? mk_any(MK_H(p->cs_module)) : NULL, *ds = mk_find(cset, MK_DSET);   // (the module may be destroyed after the pipeline: legal)
-                if (m && ds) { mk_cs_spec0 = p->cs_spec0; mk_cs_user(m->code_hash, ds, pcx, e->u); }
+                if (m && ds) { mk_cs_spec0 = p->cs_spec0; mk_cs_spec1 = p->cs_spec1; mk_cs_user(m->code_hash, ds, pcx, e->u); }
             }
         }
         if (mk_img_on && e->op == MK_E_COPY_BUF_IMG) mk_img_copy(e, 1);   // [2.12]

@@ -8,6 +8,15 @@
 //      self-test, DM_GFX_BC_DECODE=cpu, a build without the translator doors).
 // (BC4 / BC5 / BC6H stay on the CPU: the decoder's output formats for them follow the translator's globals xbg_bc_8bit_channels /
 // xbg_bc6_e5, the CPU decoder vkn_tex uses writes R8 / RG8 / RGBA16F - one texture must not get two formats by route.)
+// [bcx 3.12, ETR route B] Not any more: BC4 / BC5 UNORM, BC6H (both) are GPU-decoded with fixed options (BC4 / BC5: 8-bit channels =
+// R8 / RG8, BC6H: RGBA16F: exactly the CPU route's formats, so route 3 gives the same image format as route 4) and the encoder has
+// kinds for them (port-common bc-astc-gpu, xbg_bc_astc.h xbg_bc_astc_kind): route 2 stores BC4 as ASTC 4x4 L, BC5 as ASTC 4x4 LA (the
+// view swizzle gives back R / RG: xbg_bc_astc_kind_swizzle) and unsigned BC6H as ASTC 4x4 HDR (VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK; only
+// with VK_EXT_texture_compression_astc_hdr enabled - android/vulkan_present.cpp dm_vk_astc_hdr - and its format features). Each kind runs
+// its own encoder pipeline (specialization constant 1) after its own self-test (FN-61; a failure turns that kind off for the process,
+// the class goes to route 3). Switches: DM_GFX_BC_ASTC_BC45 / DM_GFX_BC_ASTC_BC6H = 1 (default: route 2 where it can, else route 3),
+// 2 (route 3 only: GPU decode, uncompressed), 0 (route 4 as before 3.12: the CPU decode). DM_GFX_BC_ASTC=0 turns every kind off. BC4 /
+// BC5 SNORM stay on the CPU (no 8-bit GPU output); signed BC6H gets route 3 (ASTC HDR has no negative values).
 //
 // The device decides once (vkn_bcgpu_route, at the first BC texture that needs it, on the creating thread):
 //   - decoder: one compute pipeline per NVN format (specialization fmt, options 0); each new pipeline first decodes the 2048 known-answer
@@ -46,17 +55,23 @@ enum { VKN_BCG_NONE = 0, VKN_BCG_ASTC = 1, VKN_BCG_RGBA8 = 2 };
 // Why a BC texture got no GPU route (VKN_BCG_NONE -> CPU decode): _OFF DM_GFX_BC_DECODE=cpu, _DOOR no translator doors in this build,
 // _FMT BC4 / BC5 / BC6H (not GPU-decoded by this backend), _SHAPE 3D / 1D / multisampled, _DEV scratch buffers / layouts / module failed,
 // _PIPE the format's decode pipeline failed or failed its self-test
-enum { VKN_BCGW_OFF, VKN_BCGW_DOOR, VKN_BCGW_FMT, VKN_BCGW_SHAPE, VKN_BCGW_DEV, VKN_BCGW_PIPE, VKN_BCGW_N };
+// [bcx 3.12] _SWITCH: DM_GFX_BC_ASTC_BC45=0 / _BC6H=0 (the class stays on the CPU, as before)
+enum { VKN_BCGW_OFF, VKN_BCGW_DOOR, VKN_BCGW_FMT, VKN_BCGW_SHAPE, VKN_BCGW_DEV, VKN_BCGW_PIPE, VKN_BCGW_SWITCH, VKN_BCGW_N };
 // Why a texture of an encoded family stayed RGBA8 (route 3 instead of 2): _OFF DM_GFX_BC_ASTC=0, _QCOM auto on Qualcomm, _FEAT ASTC 4x4
 // features, _ENC encoder pipeline / self-test failed, _FAMILY a decode pipeline of the family failed, _SHAPE the module's shape rules,
 // _PROPS image format properties of the shape
-enum { VKN_BCAK_OFF, VKN_BCAK_QCOM, VKN_BCAK_FEAT, VKN_BCAK_ENC, VKN_BCAK_FAMILY, VKN_BCAK_SHAPE, VKN_BCAK_PROPS, VKN_BCAK_N };
+// [bcx 3.12] _KIND no ASTC form (signed BC6H), _SWITCH DM_GFX_BC_ASTC_BC45=2 / _BC6H=2, _HDR no ASTC HDR (feature / format features)
+enum { VKN_BCAK_OFF, VKN_BCAK_QCOM, VKN_BCAK_FEAT, VKN_BCAK_ENC, VKN_BCAK_FAMILY, VKN_BCAK_SHAPE, VKN_BCAK_PROPS, VKN_BCAK_KIND, VKN_BCAK_SWITCH,
+       VKN_BCAK_HDR, VKN_BCAK_N };
+// [bcx 3.12] classes of the census (the encoder kinds): 0 BC1 / BC2 / BC3 / BC7, 1 BC4, 2 BC5, 3 BC6H
+enum { VKN_BCC_RGBA, VKN_BCC_BC4, VKN_BCC_BC5, VKN_BCC_BC6H, VKN_BCC_N };
 
 // The GPU route of a BC texture (NVN format, NVN target, size, levels, array layers (cube: x 6), samples, storage use) that the setup
 // pack did not take. May run the self-tests (first call per device / format: a one-shot submission and a wait on this thread). *why: a
 // VKN_BCGW_* when VKN_BCG_NONE is returned.
 int vkn_bcgpu_route(uint32_t nvn, uint32_t target, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, uint32_t samples, int storage, int *why);
-// The VkFormat route 2 stores (ASTC 4x4 UNORM / sRGB by the NVN format) and route 3 stores (RGBA8 UNORM / sRGB).
+// The VkFormat route 2 stores (ASTC 4x4 UNORM / sRGB by the NVN format; [bcx] BC4 / BC5 ASTC 4x4 UNORM, BC6H ASTC 4x4 SFLOAT) and route 3
+// stores (RGBA8 UNORM / sRGB; [bcx] BC4 R8, BC5 RG8, BC6H RGBA16F).
 VkFormat vkn_bcgpu_format(uint32_t nvn, int route);
 
 // ---- jobs ----
@@ -78,6 +93,10 @@ typedef struct vkn_bcgpu_stats {
     int astc;                                    // route 2: 0 not decided, 1 on, -1 off (astc_off: VKN_BCAK_* of the decision)
     int astc_off;
     char line[200];                              // the encoder self-test verdict line (empty until it ran)
+    int kst[VKN_BCC_N], koff[VKN_BCC_N];         // [bcx 3.12] per kind: 0 not decided, 1 on, -1 off (koff: VKN_BCAK_*); [0] = astc / astc_off
+    char kline[VKN_BCC_N][200];                  // per kind: its self-test verdict line ([0] = line)
+    uint64_t cls_astc[VKN_BCC_N], cls_rgba[VKN_BCC_N];       // textures routed by class: ASTC (route 2) / GPU-decoded uncompressed (route 3)
+    uint64_t cls_astc_bytes[VKN_BCC_N], cls_unc_bytes[VKN_BCC_N];   // route 2 images: their ASTC bytes / what route 3 would have taken
     uint32_t kat_ok, kat_bad;                    // decoder self-test: NVN formats (bit fmt - 0x41) passed / failed
     uint64_t routed[3], why[VKN_BCGW_N], kept[VKN_BCAK_N];   // route decisions by VKN_BCG_*; reasons
     uint64_t jobs, batches, dec_dispatch, enc_dispatch, blocks, in_bytes, copies, recorded;   // built / recorded GPU work
@@ -107,6 +126,13 @@ int vkn_shlib_bca_kat_input(void *in, size_t in_cap, size_t *in_bytes, void *rgb
 // Its verdict over blocks x 16 bytes: 1 = pass; *zero = some block read all zero; line: the log text.
 int vkn_shlib_bca_kat_check(const void *enc, uint32_t cands, int *zero, char *line, size_t cap) VKN_BCG_DOOR;
 uint32_t vkn_shlib_bca_flags(uint32_t nvn) VKN_BCG_DOOR;   // the encoder's push flags of an NVN format, 0 = not an encoded family
+// [bcx 3.12] decoder options of a format on the GPU route (*bpp: output bytes a texel), -1 = not GPU-decoded here
+int vkn_shlib_bc_dec_opt(uint32_t fmt, uint32_t *bpp) VKN_BCG_DOOR;
+int vkn_shlib_bca_kind(uint32_t nvn) VKN_BCG_DOOR;         // the encoder kind (0..3), -1 = no ASTC form
+// Encoder self-test of kind 1..3: batch input (one region) into in, the decoder-layout texels into tex, one dispatch (push). 0 = ok.
+int vkn_shlib_bca_kat_input_k(int kind, void *in, size_t in_cap, size_t *in_bytes, void *tex, size_t tex_cap, size_t *tex_bytes, uint32_t push[4],
+                              uint32_t *blocks) VKN_BCG_DOOR;
+int vkn_shlib_bca_kat_check_k(int kind, const void *enc, int *zero, char *line, size_t cap) VKN_BCG_DOOR;   // 1 = pass
 const char *vkn_shlib_bca_shape(uint32_t nvn, int target, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, int samples, int storage,
                               int vt) VKN_BCG_DOOR;   // why such a texture stays RGBA8, NULL = may be ASTC
 
