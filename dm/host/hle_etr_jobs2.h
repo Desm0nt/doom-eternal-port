@@ -25,7 +25,7 @@ typedef struct { uint32_t n, pad; uint64_t fn[ETR_J2_PRIO_MAX]; uint64_t prio[ET
 // the trampolines (absolute addresses; t = where they will run): words written, 0 = no room
 int etr_j2_park_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t cell, uint64_t help_fn);
 int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t counters, uint64_t cell);   // counters: 8 lines of 64 bytes, [worker index & 7]
-int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t tab);
+int etr_j2_prio_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t tab, int lse);   // [relmods 3.12] lse 0: the hit count without stadd (ARMv8.0 cores, APP-04)
 int etr_j2_inner_tramp(uint32_t *t, int cap, uint64_t main_base, uint64_t ring);   // the wrapper's entry: event 14 Inner {sem = decl.fn} into the ring (ring = its index word)
 void etr_j2_absjump(uint32_t *w, uint64_t target);   // the 4 words at a site: ldr x16, #8; br x16; .quad target
 int64_t etr_j2_us_ticks(int64_t us);                  // 19.2 MHz (the guest's system tick)
