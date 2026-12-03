@@ -10,6 +10,7 @@
 #include "hle_ram.h"   // [7.1 3.12] the RAM class (DM_ALIAS_KEEP_MB default)
 #include "hle_svc_census.h"   // [6.1 3.12]
 #include "hle_ntime.h"
+#include "dm_cpu.h"   // [relmods 3.12] port-common lse-select (APP-04): the trampolines below count with LSE ldadd only where the CPU has it
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -969,6 +970,17 @@ typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
 const void *dm_jobtrace_ring(uint64_t *entries);   // [dup 3.12] read-only for the job profiler (hle_etr_jobprof.c, DM_ETR_JOBPROF)
 const void *dm_jobtrace_ring(uint64_t *entries) { if (entries) *entries = JT_N; return &g_jt; }
+// [relmods 3.12, port-common lse-select / APP-04] The trampolines' ring-index take (x16 = &g_jt.idx; out: x17 = the index before the
+// increment; x16 / x17 only). LSE: movz x17, #1; ldadd x17, x17, [x16] (2 words, as before). ARMv8.0 cores (Cortex-A53 / A57 / A72 /
+// A73: ldadd raises SIGILL): ldr / add / str / sub (4 words). Not atomic there - an LL/SC loop needs a third register these sites do not
+// have: two threads can take the same entry (one of the two is lost or mixed) and a late store can set the index back a little; the
+// entries stay inside the ring (the readers mask the index), the ring is a diagnostic (hang reports, the job watch's manager search,
+// DM_ETR_JOBPROF), and the job watch's queue kicks read the queue words, not the ring. Returns the words written.
+static int dm_ring_take(uint32_t *c, int lse) {
+    if (lse) { c[0] = 0xD2800031u; c[1] = 0xF8310211u; return 2; }   // movz x17, #1; ldadd x17, x17, [x16]
+    c[0] = 0xF9400211u; c[1] = 0x91000631u; c[2] = 0xF9000211u; c[3] = 0xD1000631u;   // ldr x17, [x16]; add x17, x17, #1; str x17, [x16]; sub x17, x17, #1
+    return 4;
+}
 static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "Hold", "Inner", "?", "?"};   // [jobs2] 14 Inner (hle_etr_jobs2.c)
 static uint64_t g_jt_main_base;
 // [jobs2 3.12] the trace mode in force (0 = DM_JOBTRACE=0 nothing traced, 1 = everything, 2 = the semaphores only: the hang reports keep who
@@ -1047,6 +1059,8 @@ static void eternal_queuetrace_patch(module_t *m) {
     for (int i = 0; i < NH; i++) if (*(uint32_t *)(b + h[i].site) != h[i].word) { LOG("[patch] queue trace: main+%#llx = %08x, not the expected build", (unsigned long long)h[i].site, *(uint32_t *)(b + h[i].site)); return; }
     for (uint64_t k = 0; k < NH * tsz / 4; k++) if (((uint32_t *)(b + tramp0))[k]) { LOG("[patch] queue trace: main+%#llx not free", (unsigned long long)tramp0); return; }
     if (tramp0 + NH * tsz > 0x356f000) return;
+    const int lse = dm_cpu_lse();   // [relmods 3.12, APP-04] a hook is 16 words + the take (2 / 4) + its +56 field (1 / 2): at most 22 before the literal
+    for (int i = 0; i < NH; i++) if (16 + (lse ? 2 : 4) + (h[i].ldfn ? 2 : 1) > 22) { LOG("[patch] queue trace: hook %d does not fit its trampoline: not patched", i); return; }
     uintptr_t pg = (uintptr_t)getpagesize(); const uint64_t ring = (uint64_t)(uintptr_t)&g_jt;
     for (int i = 0; i < NH; i++) mprotect((void *)((uintptr_t)(b + h[i].site) & ~(pg - 1)), pg, PROT_READ | PROT_WRITE);
     for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + NH * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
@@ -1055,8 +1069,7 @@ static void eternal_queuetrace_patch(module_t *m) {
         const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t); int k = 0;
         if (h[i].pre) c[k++] = h[i].word;        // [jobs2] the displaced instruction first (its result is stored below)
         c[k] = 0x58000000u | ((uint32_t)(22 - k) << 5) | 16; k++;   // ldr x16, ring    (c[22])
-        c[k++] = 0xD2800031u;                    // movz x17, #1
-        c[k++] = 0xF8310211u;                    // ldadd x17, x17, [x16]
+        k += dm_ring_take(c + k, lse);           // x17 = the old index: ldadd, or ldr / add / str / sub (APP-04; at most 22 words then)
         c[k++] = 0x92404631u;                    // and x17, x17, #0x3ffff
         c[k++] = 0x91010210u;                    // add x16, x16, #64
         c[k++] = 0x8B111A10u;                    // add x16, x16, x17, lsl #6
@@ -1098,33 +1111,33 @@ static void eternal_jobtrace_patch(module_t *m) {
     static const uint32_t fcode[5] = {0, 1, 2, 3, 8};
     uint32_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (code == MAP_FAILED) { LOG("[patch] job trace: mmap errno %d", errno); return; }
+    const int lse = dm_cpu_lse();   // [relmods 3.12, APP-04]
     const uint64_t ring = (uint64_t)(uintptr_t)&g_jt; uintptr_t pg = (uintptr_t)getpagesize(); int done = 0;
     for (int f = 0; f < 5; f++) {
         const uint32_t *st = (const uint32_t *)(b + stubs[f]);
         if ((st[0] & 0x9F00001Fu) != 0x90000010u || (st[1] & 0xFFC003FFu) != 0xF9400211u) { LOG("[patch] job trace: main+%#llx is not adrp x16 / ldr x17 (%08x %08x)", (unsigned long long)stubs[f], st[0], st[1]); continue; }
         int64_t imm = ((int64_t)((st[0] >> 5) & 0x7FFFF) << 2 | ((st[0] >> 29) & 3)) << 12; imm = (imm << 31) >> 31;   // 33-bit signed
         uint64_t *slot = (uint64_t *)((((uintptr_t)st) & ~(uintptr_t)0xFFF) + imm + ((st[1] >> 10) & 0xFFF) * 8);
-        uint32_t *c = code + f * 32;
-        c[0]  = 0x58000000u | (24u << 5) | 16;   // ldr x16, ring      (c[24])
-        c[1]  = 0xD2800031u;                     // movz x17, #1
-        c[2]  = 0xF8310211u;                     // ldadd x17, x17, [x16]
-        c[3]  = 0x92404631u;                     // and x17, x17, #0x3ffff   (JT_N - 1)
-        c[4]  = 0x91010210u;                     // add x16, x16, #64        first entry
-        c[5]  = 0x8B111A10u;                     // add x16, x16, x17, lsl #6
-        c[6]  = 0xF9000200u;                     // str x0, [x16]
-        c[7]  = 0xD53BD051u;                     // mrs x17, tpidr_el0
-        c[8]  = 0xF9000611u;                     // str x17, [x16, #8]
-        c[9]  = 0xF9000A1Eu;                     // str x30, [x16, #16]
-        c[10] = 0xF9000E01u;                     // str x1, [x16, #24]
-        c[11] = 0xD53BE051u;                     // mrs x17, cntvct_el0
-        c[12] = 0xF9001211u;                     // str x17, [x16, #32]
-        c[13] = 0xD2800011u | (fcode[f] << 5);   // movz x17, #fn
-        c[14] = 0xF9001611u;                     // str x17, [x16, #40]
-        c[15] = 0xF9001A13u;                     // str x19, [x16, #48]  the caller's x19 / x24 (job wait main+0x2d16134:
-        c[16] = 0xF9001E18u;                     // str x24, [x16, #56]  the job manager / the job record + 0x80)
-        c[17] = 0x58000000u | (9u << 5) | 16;    // ldr x16, orig      (c[26])
-        c[18] = 0xD61F0200u;                     // br x16
-        for (int k = 19; k < 24; k++) c[k] = 0xD503201Fu;
+        uint32_t *c = code + f * 32; int k = 0;
+        c[k] = 0x58000000u | ((uint32_t)(24 - k) << 5) | 16; k++;   // ldr x16, ring      (c[24])
+        k += dm_ring_take(c + k, lse);           // x17 = the old index (+1 in the ring word): ldadd, or ldr / add / str / sub (APP-04)
+        c[k++] = 0x92404631u;                    // and x17, x17, #0x3ffff   (JT_N - 1)
+        c[k++] = 0x91010210u;                    // add x16, x16, #64        first entry
+        c[k++] = 0x8B111A10u;                    // add x16, x16, x17, lsl #6
+        c[k++] = 0xF9000200u;                    // str x0, [x16]
+        c[k++] = 0xD53BD051u;                    // mrs x17, tpidr_el0
+        c[k++] = 0xF9000611u;                    // str x17, [x16, #8]
+        c[k++] = 0xF9000A1Eu;                    // str x30, [x16, #16]
+        c[k++] = 0xF9000E01u;                    // str x1, [x16, #24]
+        c[k++] = 0xD53BE051u;                    // mrs x17, cntvct_el0
+        c[k++] = 0xF9001211u;                    // str x17, [x16, #32]
+        c[k++] = 0xD2800011u | (fcode[f] << 5);  // movz x17, #fn
+        c[k++] = 0xF9001611u;                    // str x17, [x16, #40]
+        c[k++] = 0xF9001A13u;                    // str x19, [x16, #48]  the caller's x19 / x24 (job wait main+0x2d16134:
+        c[k++] = 0xF9001E18u;                    // str x24, [x16, #56]  the job manager / the job record + 0x80)
+        c[k] = 0x58000000u | ((uint32_t)(26 - k) << 5) | 16; k++;   // ldr x16, orig      (c[26])
+        c[k++] = 0xD61F0200u;                    // br x16
+        for (; k < 24; k++) c[k] = 0xD503201Fu;  // (LSE: 19 words, ARMv8.0: 21)
         c[24] = (uint32_t)ring; c[25] = (uint32_t)(ring >> 32);
         const uint64_t orig = *slot; c[26] = (uint32_t)orig; c[27] = (uint32_t)(orig >> 32);
         const uintptr_t sp = (uintptr_t)slot & ~(pg - 1);
@@ -1138,7 +1151,8 @@ static void eternal_jobtrace_patch(module_t *m) {
     sys_icache_invalidate(code, 4096);
     for (int f = 0; f < 5; f++) { uint32_t *c = code + f * 32; uint64_t *slot = (uint64_t *)(uintptr_t)((uint64_t)c[28] | (uint64_t)c[29] << 32);
         if (slot) __atomic_store_n(slot, (uint64_t)(uintptr_t)c, __ATOMIC_RELEASE); }
-    LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)%s", done, JT_N, g_jt_mode == 2 ? "; DM_JOBTRACE=2: the semaphores only, no per-job hooks" : "");
+    LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)%s%s", done, JT_N, g_jt_mode == 2 ? "; DM_JOBTRACE=2: the semaphores only, no per-job hooks" : "",
+        lse ? "" : "; ARMv8.0 (no LSE): the ring index taken with ldr / add / str");
 }
 uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
 // [ETERNAL] Job-queue watchdog (DM_JOB_WATCH: 2 = report and wake (default), 1 = report only, 0 = off). The job manager (found from
@@ -1661,11 +1675,39 @@ void eternal_runtime_patches(void) {
         0xD503201Fu,   //    nop                         (aligns the literal)
         (uint32_t)skips_addr, (uint32_t)(skips_addr >> 32),   // skips: .quad &skips_cell
     };
+    // [relmods 3.12, APP-04] ARMv8.0 cores without LSE (Cortex-A53 / A57 / A72 / A73): ldadd raises SIGILL. The same trampoline with
+    // the sleep count as ldr / add / str (x9 / x10 are free here; a diagnostic count, a rare lost increment is fine): one word longer,
+    // so every branch / literal offset after it moves by one (24 words: ends at main+0x356eb40, the queue trace starts at +0x356eb60)
+    const uint32_t code80[] = {
+        0xB5000228u,   //    cbnz x8, call (17)
+        0x52A00209u,   // 1: movz w9, #0x10, lsl #16
+        0xA9460268u,   // 2: ldp x8, x0, [x19, #0x60]
+        0xB50001C8u,   //    cbnz x8, call (17)
+        0xD503203Fu,   //    yield
+        0x71000529u,   //    subs w9, w9, #1
+        0x54FFFF81u,   //    b.ne 2b
+        0x580001E9u,   //    ldr x9, skips (22)
+        0xF940012Au,   //    ldr x10, [x9]
+        0x9100054Au,   //    add x10, x10, #1
+        0xF900012Au,   //    str x10, [x9]
+        0xA9BF7BFDu,   //    stp x29, x30, [sp, #-16]!
+        0xD2884800u,   //    movz x0, #0x4240
+        0xF2A001E0u,   //    movk x0, #0xf, lsl #16      1 ms
+        0x94000000u | (uint32_t)(((sleep_thread - (tramp + 14 * 4)) >> 2) & 0x3FFFFFF),   // bl nn::os::SleepThread
+        0xA8C17BFDu,   //    ldp x29, x30, [sp], #16
+        0x14000000u | (uint32_t)((uint32_t)(1 - 16) & 0x3FFFFFF),   //    b 1b
+        0xA9067E7Fu,   // call: stp xzr, xzr, [x19, #0x60]
+        0xD61F0100u,   //    br x8
+        0xD503201Fu, 0xD503201Fu, 0xD503201Fu,   //    nop x3 (aligns the literal)
+        (uint32_t)skips_addr, (uint32_t)(skips_addr >> 32),   // skips: .quad &skips_cell
+    };
+    const int lse = dm_cpu_lse();
+    const uint32_t *cw = lse ? code : code80;
     // [ETERNAL] 30.10: the worker cleared the slot AFTER the job (main+0x32b6c90 stp xzr, xzr, [x20]). A job posted while the previous
     // one ran was wiped by that clear: the original then called address 0 (the crash), the skip above lost the job and
     // idLoadScreen::LevelLoadCompleted() waited for it forever (nn::os::WaitEvent; "TELEPORTING" hang, 2 boots in 3 on 30.10).
     // The clear moves into the trampoline before the call and the one after it becomes a nop.
-    const unsigned nc = sizeof code / sizeof *code;
+    const unsigned nc = lse ? sizeof code / sizeof *code : sizeof code80 / sizeof *code80;
     int clean = 1; for (unsigned i = 0; i < nc; i++) clean &= t[i] == 0;
     if (w[0] != 0xD63F0100u || w[-1] != 0xA9460268u || w[1] != 0xA9007E9Fu || !clean) {   // ldp x8, x0, [x19, #0x60]; blr x8; stp xzr, xzr, [x20]; zero padding
         LOG("[patch] job slot: main+%#llx = %08x %08x %08x, tail %08x %08x %08x: not the expected build, not patched", (unsigned long long)call, w[-1], w[0], w[1], t[0], t[1], t[2]);
@@ -1673,12 +1715,12 @@ void eternal_runtime_patches(void) {
     }
     uintptr_t pg = (uintptr_t)getpagesize(), p0 = (uintptr_t)w & ~(pg - 1), p1 = (uintptr_t)t & ~(pg - 1);
     if (mprotect((void *)p0, pg, PROT_READ | PROT_WRITE) || (p1 != p0 && mprotect((void *)p1, pg, PROT_READ | PROT_WRITE))) { LOG("[patch] job slot: mprotect errno %d", errno); return; }
-    for (unsigned i = 0; i < nc; i++) t[i] = code[i];
+    for (unsigned i = 0; i < nc; i++) t[i] = cw[i];
     w[0] = 0x94000000u | (uint32_t)(((tramp - call) >> 2) & 0x3FFFFFF);   // bl tramp
     w[1] = 0xD503201Fu;                                                    // nop (was the clear after the job)
     mprotect((void *)p0, pg, PROT_READ | PROT_EXEC); if (p1 != p0) mprotect((void *)p1, pg, PROT_READ | PROT_EXEC);
     sys_icache_invalidate(w, 8); sys_icache_invalidate(t, nc * 4);
-    LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
+    LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)%s", (unsigned long long)call, (unsigned long long)tramp, lse ? "" : "; ARMv8.0 trampoline (no LSE)");
     eternal_render_acquire_patch(m);
     eternal_jobtrace_patch(m);
     if (g_jt_mode == 1) eternal_queuetrace_patch(m);   // [jobs2 3.12] (DM_JOBTRACE=2: not)
