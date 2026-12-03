@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- [relmods 3.12, port-common start-files-check] DOOM Eternal's start screens: the texts of DOOM 2016 (doom_start_missing_*) and Diablo III
+     (d3_start_damaged_archives) with its folder Download/DOOM Eternal Mobile; DmActivity picks them for ETERNAL (start codes -2 / -3 / -4 / -11). -->
+<resources>
+    <string name="etr_start_missing_data">Fichiers du jeu introuvables dans Download/DOOM Eternal Mobile/romfs. Sur un PC, lancez setup avec vos propres fichiers du jeu, puis copiez le dossier « DOOM Eternal Mobile » qu\'il crée dans le dossier Download du téléphone.</string>
+    <string name="etr_start_missing_modules">Les modules patchés du jeu sont absents (Download/DOOM Eternal Mobile/dm/out). Relancez setup sur le PC et recopiez tout le dossier « DOOM Eternal Mobile » dans le dossier Download du téléphone.</string>
+    <string name="etr_start_missing_shaders">Les shaders sont absents (Download/DOOM Eternal Mobile/dm/shaders). Relancez setup sur le PC et recopiez tout le dossier « DOOM Eternal Mobile » dans le dossier Download du téléphone.</string>
+    <string name="etr_start_damaged_files" formatted="true">Certains fichiers du jeu sont absents ou incomplets (la copie vers le téléphone a été interrompue) :\n\n%1$s\n\nCopiez à nouveau ces fichiers depuis le PC au même endroit dans Download/DOOM Eternal Mobile (en les remplaçant), puis lancez le jeu.</string>
+</resources>

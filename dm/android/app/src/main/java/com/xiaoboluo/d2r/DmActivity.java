@@ -56,6 +56,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     static final String DATA_DIR = ETERNAL ? "DOOM Eternal Mobile" : "DOOM Mobile";   // [DOOM] Download/<DATA_DIR>/{romfs,dm,drivers}
     private DoomPadView doomPad;
     static native int nativeStart(String filesDir, String extDir, String romfsSrc, String lang);
+    static native String nativeStartDetail();   // [relmods 3.12, port-common start-files-check] start code -11: the RomFS files to copy again, one per line (jni_android.c)
     // [ETERNAL 7.4 3.12] route B's GPU safe-mode ladder (host/hle_etr_safe.c through jni_android.c; frontend-common SafeMode / DmGuard / GearPages.safeMode):
     // this start's decision and the next in-process note. Not in the other games' libraries (the overrides below catch that).
     static native String nativeSafeModeStatus();
@@ -413,10 +414,15 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         String src = DOOM ? new File(downloads, DATA_DIR).getAbsolutePath() : data.getAbsolutePath();   // [DOOM] Download/DOOM Mobile/{romfs,dm}
         int result = nativeStart(getFilesDir().getAbsolutePath(), ext.getAbsolutePath(), src, Locale.getDefault().toLanguageTag());
         if (result < 0) {
+            if (ETERNAL && result == -11) {   // [relmods 3.12 start-files-check] RomFS files missing or cut short by the copy: name them
+                String files = ""; try { files = nativeStartDetail(); } catch (Throwable t) { /* older native */ }
+                showStartError(getString(R.string.etr_start_damaged_files, files)); return;
+            }
             int resource = switch (result) {
-                case -2 -> R.string.dmAndroidMissingData;
-                case -3 -> R.string.dmAndroidMissingModules;
-                case -4 -> R.string.dmAndroidMissingShaders;
+                // [relmods 3.12] Eternal's own texts (Download/DOOM Eternal Mobile, setup): the shared ones name d2r's folder and d2rm_android.py
+                case -2 -> ETERNAL ? R.string.etr_start_missing_data : R.string.dmAndroidMissingData;
+                case -3 -> ETERNAL ? R.string.etr_start_missing_modules : R.string.dmAndroidMissingModules;
+                case -4 -> ETERNAL ? R.string.etr_start_missing_shaders : R.string.dmAndroidMissingShaders;
                 case -5 -> R.string.dmAndroidMissingConfig;
                 case -9 -> R.string.dmAndroidMissingOverlay;
                 case -10 -> R.string.dmAndroidInvalidOverlay;

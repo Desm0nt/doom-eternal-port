@@ -161,6 +161,40 @@ static int link_romfs(const char *romfs) {
 }
 #endif
 
+#ifdef DM_GAME_ETERNAL
+// [relmods 3.12, port-common start-files-check / KB APP-12 + HLE-36] The start checks the files setup made and the player copied
+// (etr_start_check.h): a misplaced RomFS / shader folder is used where it is, a missing one stops on its screen (-2 / -4), RomFS files
+// missing or cut short stop on a screen naming them (-11). g_shaders = the shader folder the Vulkan start and route B use;
+// nativeStartDetail = the start screen's file names. DM_SHADER_CHECK=0: no shaders -> log only and start (draws nothing);
+// DM_PAK_CHECK=0: damaged RomFS files -> log only and start (the game may crash or hang where it reads them). Defaults 1.
+#include "etr_start_check.h"
+static char g_shaders[1200];
+static char g_start_detail[2048];
+JNIEXPORT jstring JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStartDetail(JNIEnv *env, jclass cls) { (void)cls; return (*env)->NewStringUTF(env, g_start_detail); }
+static void etr_rf_log(const char *path, int optional, int64_t have, uint64_t want, void *u) {
+    (void)u; char w[32], a[32]; etr_size_text(want, w, sizeof w); if (have >= 0) etr_size_text((uint64_t)have, a, sizeof a);
+    if (optional) LOG("boot: files: romfs%s %s (%s expected; not read by the port: ignored)", path, have == -1 ? "is missing" : have == -2 ? "cannot be read" : "has another size", w);
+    else if (have == -2) LOG("boot: files: romfs%s cannot be read (errno %d; not judged)", path, errno);
+    else if (have < 0) LOG("【红】boot: files: romfs%s is missing (%s, %llu bytes)", path, w, (unsigned long long)want);
+    else LOG("【红】boot: files: romfs%s is damaged: %lld bytes (%s), not %llu (%s): the copy was cut off, or another version", path, (long long)have, a, (unsigned long long)want, w);
+}
+// The RomFS: romfs = the folder nativeStart picked (misplaced copies already looked for). Returns 0 or -11.
+static int etr_check_files(const char *romfs) {
+    const char *pm = getenv("DM_PAK_CHECK"); const int stop = !(pm && *pm == '0');
+    const size_t sl = strlen(g_src);
+    char shown[1200]; snprintf(shown, sizeof shown, "%s", !strncmp(romfs, g_src, sl) && romfs[sl] == '/' ? romfs + sl + 1 : romfs);
+    g_start_detail[0] = 0; sc_list bad = {g_start_detail, sizeof g_start_detail, 0, 0};
+    etr_rf_stats st; const uint64_t t0 = now_ns();
+    etr_romfs_check(romfs, shown, etr_romfs_files, ETR_ROMFS_N, &bad, 14, &st, etr_rf_log, NULL);
+    LOG("boot: files: %d RomFS files checked in %.0f ms (sizes against update v983040's list, %.2f GB in place): %d missing, %d of another size, "
+        "%d not readable, %d not needed by the port off the list", st.checked, (now_ns() - t0) / 1e6, (double)st.bytes / 1e9, st.missing, st.wrong, st.unreadable, st.optional_bad);
+    if (!st.missing && !st.wrong) { g_start_detail[0] = 0; return 0; }
+    if (!stop) { LOG("【红】boot: files: starting anyway (DM_PAK_CHECK=0): the game may crash or hang where it reads a missing / cut-off file"); g_start_detail[0] = 0; return 0; }
+    LOG("【红】boot: files: stopping with the damaged-files screen (%d file(s) to copy again; DM_PAK_CHECK=0 starts anyway)", st.missing + st.wrong);
+    return -11;
+}
+#endif
+
 static void *host_thread(void *arg) {
     (void)arg;
     char out[1200]; snprintf(out, sizeof out, "%s/out", g_runtime);
@@ -169,6 +203,7 @@ static void *host_thread(void *arg) {
     char shaders[1200], error[512] = {0};
     snprintf(shaders, sizeof shaders, "%s/shaders", g_runtime);
 #ifdef DM_GAME_ETERNAL
+    if (g_shaders[0]) snprintf(shaders, sizeof shaders, "%s", g_shaders);   // [relmods 3.12 start-files-check] a misplaced copy found at start
     // [ETERNAL route B 3.4б 27.11] DM_VK_NATIVE and its switches before the device: the presenter's init below runs dm_vk_initialize
     // (xbg_game_initialize unless route B's boot set DM_VK_NATIVE_NONVN bit 4) BEFORE dm_main -> host_preload -> etr_vkn_boot, so at =1 the
     // translator was still initialised on the phone (С11) and the 2.7 switches came after it. etr_vkn_boot runs once (host_preload's call is then a no-op).
@@ -255,6 +290,12 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
     if (access(p, R_OK)) { snprintf(g_runtime, sizeof g_runtime, "%s/dm", g_src); LOG("boot: runtime %s", g_runtime); load_env_file(g_runtime); }
     setenv("DM_RUNTIME_DIR", g_runtime, 1);   // [ETERNAL] for host-side reports written next to env (hle_svc.c job-wait report)
     int n = 1;
+#ifdef DM_GAME_ETERNAL
+    // [relmods 3.12 start-files-check] romfs/ without base/: the usual misplaced copies (unless the env file names the RomFS itself)
+    if (!getenv("DM_ROMFS")) { char pick[1100];
+        if (etr_romfs_pick(romfs, g_src, pick, sizeof pick)) { if (strcmp(pick, romfs)) { LOG("boot: files: using the RomFS found in %s (a misplaced copy: %s/base is missing)", pick, romfs); snprintf(romfs, sizeof romfs, "%s", pick); } }
+        else LOG("【红】boot: files: no RomFS (base/) in %s or a misplaced copy", romfs); }
+#endif
     if (access(romfs, R_OK | X_OK)) { LOG("【红】RomFS directory not accessible %s: errno %d", romfs, errno); n = -1; }
 #else
     int n = link_romfs(romfs);
@@ -407,8 +448,19 @@ JNIEXPORT jint JNICALL Java_com_xiaoboluo_d2r_DmActivity_nativeStart(JNIEnv *env
         size_t len = strlen(entry->d_name);
         if (len > 4 && !strcmp(entry->d_name + len - 4, ".xgs")) { have_shader = 1; break; }
     } closedir(shaders); }
-#ifdef DM_GAME_ETERNAL   // [ETERNAL] shader translation not done yet: boot anyway for CPU / HLE bring-up
-    if (!have_shader) LOG("boot: no shader bundles in %s (Eternal bring-up: continuing)", required);
+#ifdef DM_GAME_ETERNAL   // [relmods 3.12 start-files-check] route B draws nothing without its bundles: the misplaced copies, else the missing-shaders screen
+    (void)have_shader;
+    { const char *m = getenv("DM_SHADER_CHECK"); const int shader_check = !(m && *m == '0');
+      const int nb = etr_shaders_pick(required, g_runtime, g_src, g_ext, g_files, g_shaders, sizeof g_shaders);
+      if (nb > 0 && strcmp(g_shaders, required)) LOG("boot: shaders: using the %d bundles found in %s (a misplaced copy: %s has none)", nb, g_shaders, required);
+      else if (nb > 0) LOG("boot: shaders: %d bundles in %s", nb, g_shaders);
+      else {
+          g_shaders[0] = 0;
+          LOG("【红】boot: shaders: no shader bundles (*.xgs) in %s (folder %s) or a misplaced copy: the game would draw nothing", required, access(required, F_OK) ? "missing" : "present");
+          if (shader_check) { LOG("【红】boot: shaders: stopping with the missing-shaders screen (DM_SHADER_CHECK=0 starts anyway)"); return -4; }
+          LOG("【红】boot: shaders: starting anyway (DM_SHADER_CHECK=0)");
+      } }
+    { const char *rf = getenv("DM_ROMFS"); const int rc = etr_check_files(rf && *rf ? rf : romfs); if (rc) return rc; }
 #else
     if (!have_shader) { LOG("boot: no shader bundles in %s", required); return -4; }
 #endif
