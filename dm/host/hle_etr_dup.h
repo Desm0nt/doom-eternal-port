@@ -57,11 +57,12 @@ void etr_dup_test_image(uint8_t *base, uint64_t size);   // the image the Umbra 
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } etr_jp_ev;
 enum { ETR_JP_THR = 64, ETR_JP_DEPTH = 8, ETR_JP_FN = 2048, ETR_JP_TOP = 24 };
 typedef struct { uint64_t tp; int depth, waiting; uint64_t fn[ETR_JP_DEPTH]; uint8_t par[ETR_JP_DEPTH]; uint64_t s_job, s_wait, s_idle; } etr_jp_thr;
-typedef struct { uint64_t fn, samples, wait, runs; double phase_sum; uint64_t phase_n; } etr_jp_fn;
+typedef struct { uint64_t fn, samples, wait, runs, early; double phase_sum; uint64_t phase_n; } etr_jp_fn;   // early: running samples before early_ms of the frame
 typedef struct {
     etr_jp_thr thr[ETR_JP_THR]; int nthr;
     etr_jp_fn fns[2][ETR_JP_FN];   // by A/B state
     uint64_t samples[2], events, bad, lost, overflow, unknown_fn;
+    double early_ms;   // the frame's head: MAIN's begin -> the pre-pass loops (s72-B0: 6.7 ms; DM_ETR_JOBPROF_EARLY_MS)
 } etr_jp_state;
 // pure: feed one event (rd reads a u64 of guest memory: the job record's function at +0x10; returns 0 on a bad address)
 void etr_jp_feed(etr_jp_state *s, const etr_jp_ev *e, uint64_t (*rd)(uint64_t addr));

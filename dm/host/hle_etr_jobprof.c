@@ -100,7 +100,7 @@ void etr_jp_sample(etr_jp_state *s, int ab, double phase_ms) {
         const uint64_t f = t->fn[t->depth - 1] ? t->fn[t->depth - 1] : 1;   // 1 = a job whose function was not readable
         etr_jp_fn *x = fn_of(tab, f);
         if (!x) { s->overflow++; continue; }
-        if (t->waiting) { x->wait++; t->s_wait++; } else { x->samples++; t->s_job++; }
+        if (t->waiting) { x->wait++; t->s_wait++; } else { x->samples++; t->s_job++; if (phase_ms >= 0 && phase_ms < s->early_ms) x->early++; }
         if (phase_ms >= 0 && phase_ms < 200) { x->phase_sum += phase_ms; x->phase_n++; }
     }
 }
@@ -131,6 +131,22 @@ int etr_jp_report(const etr_jp_state *s, int ab, double period_ms, double frames
         o += snprintf(out + o, cap - (size_t)o, "%s main+%#llx%s%s %.2f ms (runs %.1f, phase %.1f)", r ? ";" : "", (unsigned long long)off,
                       nm ? " " : "", nm ? nm : "", (double)x->samples * per, (double)x->runs / f, x->phase_n ? x->phase_sum / (double)x->phase_n : -1.0);
         if (x->wait && o > 0 && (size_t)o < cap) o += snprintf(out + o, cap - (size_t)o, " +wait %.2f", (double)x->wait * per);
+    }
+    if (s->early_ms > 0 && o > 0 && (size_t)o < cap) {   // the frame's head: which jobs run before the recording starts
+        int e[8], ne = 0; double etot = 0;
+        for (int i = 0; i < ETR_JP_FN; i++) {
+            if (!tab[i].fn || !tab[i].early) continue;
+            etot += (double)tab[i].early;
+            int k = ne < 8 ? ne++ : 8;
+            if (k == 8) { if (tab[e[7]].early >= tab[i].early) continue; k = 7; }
+            while (k > 0 && tab[e[k - 1]].early < tab[i].early) { e[k] = e[k - 1]; k--; }
+            e[k] = i;
+        }
+        o += snprintf(out + o, cap - (size_t)o, " | in the first %.1f ms of the frame %.2f ms of jobs:", s->early_ms, etot * per);
+        for (int r = 0; r < ne && o > 0 && (size_t)o < cap; r++) {
+            const etr_jp_fn *x = &tab[e[r]]; const uint64_t off = x->fn > base ? x->fn - base : x->fn;
+            o += snprintf(out + o, cap - (size_t)o, "%s main+%#llx %.2f", r ? "," : "", (unsigned long long)off, (double)x->early * per);
+        }
     }
     return o;
 }
@@ -210,7 +226,7 @@ static void *jp_thread(void *arg) {
             LOG("[dup] jobprof/10s threads (in a job / waiting in one / outside jobs):%s; ring events %llu, bad %llu, lost %llu, unreadable job %llu, table full %llu",
                 line, (unsigned long long)g_s->events, (unsigned long long)g_s->bad, (unsigned long long)g_s->lost, (unsigned long long)g_s->unknown_fn, (unsigned long long)g_s->overflow);
         }
-        memset(g_s->fns, 0, sizeof g_s->fns); g_s->samples[0] = g_s->samples[1] = 0; ep_ab[0] = ep_ab[1] = 0;
+        memset(g_s->fns, 0, sizeof g_s->fns); g_s->samples[0] = g_s->samples[1] = 0; ep_ab[0] = ep_ab[1] = 0;   // (early_ms stays)
         g_s->events = g_s->bad = g_s->lost = g_s->unknown_fn = g_s->overflow = 0;
         for (int i = 0; i < g_s->nthr; i++) g_s->thr[i].s_job = g_s->thr[i].s_wait = g_s->thr[i].s_idle = 0;
         t_line = now;
@@ -229,6 +245,7 @@ int etr_jobprof_start(uint64_t base) {
     const char *pe = getenv("DM_ETR_JOBPROF_US"); int us = pe && *pe ? atoi(pe) : 1000; if (us < 200 || us > 20000) us = 1000;
     g_base = base; g_s = calloc(1, sizeof *g_s);
     if (!g_s) return -1;
+    { const char *ee = getenv("DM_ETR_JOBPROF_EARLY_MS"); g_s->early_ms = ee && *ee ? atof(ee) : 6.5; }
     pthread_t t;
     if (pthread_create(&t, NULL, jp_thread, (void *)(intptr_t)us)) { LOG("[dup] jobprof: no thread"); return -1; }
     pthread_detach(t);

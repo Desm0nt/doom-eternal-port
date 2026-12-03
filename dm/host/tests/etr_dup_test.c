@@ -90,7 +90,7 @@ static etr_jp_ev ev(uint64_t tp, int code, int rec) { etr_jp_ev e; memset(&e, 0,
 static const etr_jp_fn *find(const etr_jp_state *s, int ab, uint64_t fn) { for (int i = 0; i < ETR_JP_FN; i++) if (s->fns[ab][i].fn == fn) return &s->fns[ab][i]; return NULL; }
 
 static void t_jp(void) {
-    static etr_jp_state s; memset(&s, 0, sizeof s);
+    static etr_jp_state s; memset(&s, 0, sizeof s); s.early_ms = 4.0;
     const uint64_t A = 0x1111000, B = 0x2222000, FX = BASE + 0x326c610, FY = BASE + 0x331d500, FZ = BASE + 0x33223f0;
     g_recfn[1] = FX; g_recfn[2] = FY; g_recfn[3] = FZ; g_recfn[4] = 0;
     etr_jp_ev e;
@@ -142,6 +142,9 @@ static void t_jp(void) {
     CHECK(strstr(out, "(function unreadable)") != NULL, "unreadable named");
     CHECK(strstr(out, "in jobs ") == out, "starts with the total");
     CHECK(etr_jp_name(0x33223f0) && !etr_jp_name(0x1234), "names");
+    // the frame's head (< 4 ms): X at 3.0 (1 sample), Z at 2.0, the unreadable at 0.5; Y at 5 (no), its wait at 6 (no)
+    CHECK(strstr(out, "| in the first 4.0 ms of the frame 1.50 ms of jobs:") != NULL, "head total: %s", strstr(out, "| in") ? strstr(out, "| in") : out);
+    CHECK(strstr(out, "main+0x326c610 0.50") && strstr(out, "main+0x33223f0 0.50") && !strstr(strstr(out, "| in"), "main+0x331d500"), "head jobs");
 }
 
 static void t_pump(void) {
