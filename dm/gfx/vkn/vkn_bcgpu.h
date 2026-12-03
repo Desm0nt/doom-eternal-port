@@ -87,6 +87,20 @@ int vkn_bcgpu_job_stage(vkn_bcg_job *j, uint64_t *bytes);
 void vkn_bcgpu_job_record(VkCommandBuffer cb, vkn_bcg_job *j, VkImage img);
 void vkn_bcgpu_job_free(vkn_bcg_job *j);   // the staging block retired (vkn_retire_block), the job freed; NULL ok
 uint32_t vkn_bcgpu_job_batches(const vkn_bcg_job *j);
+// [acache 3.12] the lazy ASTC cache (vkn_acache.h, KB TEX-27):
+// The encoder's code version for keys (vkn_acache_key.code) of an NVN format on route 2: the decoder / encoder SPIR-V and tables,
+// DM_GFX_BC_ASTC_CANDS, the format's kind, decoder option and push flags. 0 = no route 2 code (doors missing / not decided yet).
+uint32_t vkn_bcgpu_code(uint32_t nvn);
+// A route 2 job also copies its ASTC blocks (every batch, in order: the tight rows of what was added) into a host-visible read-back
+// block (called before vkn_bcgpu_job_stage). After the GPU finished the job's submission, take_readback moves that block out of the
+// job (*bytes: the ASTC bytes; the caller frees it with vkn_block_free). -1 = no read-back.
+void vkn_bcgpu_job_readback(vkn_bcg_job *j);
+int vkn_bcgpu_job_take_readback(vkn_bcg_job *j, vkn_block *out, uint64_t *bytes);
+// A "ready" job: ASTC blocks known already (a cache hit) - no decode, no encode, no scratch; one copy staging -> image a region.
+// ready_buf gives the caller the (cacheable, malloc) buffer for the w x h subresource's tight ASTC 4x4 rows (ceil(w/4) x ceil(h/4) x 16
+// bytes) to fill before vkn_bcgpu_job_stage; NULL = no memory. Recorded / freed like any job.
+vkn_bcg_job *vkn_bcgpu_job_new_ready(uint32_t nvn);
+void *vkn_bcgpu_job_ready_buf(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t w, uint32_t h);
 
 typedef struct vkn_bcgpu_stats {
     int ready;                                   // 0 not tried, 1 GPU decode available, -1 not available (why[]: the reason)
@@ -102,6 +116,7 @@ typedef struct vkn_bcgpu_stats {
     uint64_t jobs, batches, dec_dispatch, enc_dispatch, blocks, in_bytes, copies, recorded;   // built / recorded GPU work
     uint64_t build_ns, prep_ns;                  // job building (copying the blocks into staging) / device preparation incl. self-tests
     uint64_t scratch_bytes;                      // device-local scratch (input + RGBA8 + ASTC)
+    uint64_t ready_jobs, ready_bytes, rb_jobs, rb_bytes;   // [acache 3.12] ready jobs (cache hits) / read-backs of route 2 jobs (cache writes)
 } vkn_bcgpu_stats;
 void vkn_bcgpu_get_stats(vkn_bcgpu_stats *s);
 // Tests only: destroys the device objects (no job may be pending) and forgets every decision and switch (read again at the next route).

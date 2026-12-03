@@ -15,6 +15,7 @@ cp -r "$WT/dm/host" $B/src/dm/; cp -r "$WT/dm/gfx/vkn" $B/src/dm/gfx/; cp -r "$W
 mkdir -p $B/src/dm/gfx/nvn $B/src/dm/gfx/vulkan/engine; cp -r "$WT/dm/gfx/nvn/include" "$WT"/dm/gfx/nvn/nvn_obj.h "$WT"/dm/gfx/nvn/nvn_tex.h "$WT"/dm/gfx/nvn/nvn_tex.c "$WT"/dm/gfx/nvn/nvn_pace.h $B/src/dm/gfx/nvn/   # [1.5] [pace 26.11] nvn_pace.h
 cp "$WT"/dm/gfx/vulkan/engine/xbg_shader_key.c "$WT"/dm/gfx/vulkan/engine/xbg_pipecheck.h $B/src/dm/gfx/vulkan/engine/   # [2.2] xbg_pipecheck.h
 mkdir -p $B/src/dm/gfx/tex $B/src/dm/third_party; cp "$WT"/dm/gfx/tex/nvn_deswizzle.[ch] "$WT"/dm/gfx/tex/nvn_bcdec.[ch] $B/src/dm/gfx/tex/; cp -r "$WT/dm/third_party/bcdec" $B/src/dm/third_party/   # [2.12]
+cp -r "$WT/dm/third_party/xxhash" $B/src/dm/third_party/   # [acache 3.12] vkn_acache.c (XXH3)
 cp "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_spv.h "$WT"/dm/gfx/vulkan/engine/xbg_deswizzle_math.h $B/src/dm/gfx/vulkan/engine/   # [2.12] the GPU de-swizzle shader
 cd $B/src
 COMMON="dm/host/hle_etr_vkn.c dm/host/hle_etr_vkn_stack.c dm/host/hle_etr_vkn_cmd.c dm/host/hle_etr_vkn_pool.c dm/host/hle_etr_vkn_tex.c dm/host/hle_etr_vkn_create.c dm/host/hle_etr_vkn_frame.c dm/host/hle_etr_vkn_pass.c dm/gfx/vkn/vkn_core.c dm/gfx/vkn/vkn_mt.c dm/gfx/vkn/vkn_mtf.c dm/gfx/vkn/vkn_rpass.c dm/gfx/vkn/vkn_pool.c dm/gfx/vkn/vkn_heap.c dm/gfx/nvn/nvn_tex.c dm/gfx/vulkan/engine/xbg_shader_key.c dm/host/hle_etr_vkn_state.c dm/gfx/vkn/vkn_pso.c dm/gfx/vkn/vkn_smod.c"   # [2.2] _state.c, vkn_pso.c; [1.3 27.11] vkn_smod.c
@@ -645,20 +646,22 @@ done
 cp "$WT"/dm/gfx/vulkan/engine/xbg_bc_*.h "$WT"/dm/gfx/vulkan/engine/xbg_bc_*.glsl "$WT"/dm/gfx/vulkan/engine/xbg_astc_ref_decode.h "$WT"/dm/gfx/vulkan/engine/xbg_texture.[ch] $B/src/dm/gfx/vulkan/engine/
 mkdir -p $B/src/dm/gfx/vulkan/engine/tests; cp "$WT"/dm/gfx/vulkan/engine/tests/glsl_shim.h $B/src/dm/gfx/vulkan/engine/tests/
 X="-std=gnu++20 -fsigned-char -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -DDM_VKN_CORE=1 -g -O1 -Wall -Wno-unused-parameter -Wno-unused-function -I$B/inc"
-for t in etr_vkn_drv_test etr_vkn_bc_test; do
+for t in etr_vkn_drv_test etr_vkn_bc_test vkn_acache_test; do   # [acache 3.12] vkn_acache_test: the lazy ASTC cache's files / index / writer alone
 for v in plain asan tsan; do
     f=""; [ $v = asan ] && f="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; [ $v = tsan ] && f="-fsanitize=thread"
     if [ $t = etr_vkn_drv_test ]; then
         ok=0; gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c dm/host/hle_etr_vkn_drv.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_core.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1 && ok=1
+    elif [ $t = vkn_acache_test ]; then
+        ok=0; gcc $D $f -no-pie -o $B/${t}_$v dm/gfx/vkn/tests/$t.c dm/gfx/vkn/vkn_acache.c dm/gfx/vkn/vkn_astc.c dm/gfx/vkn/vkn_core.c -Wl,--unresolved-symbols=ignore-all -lpthread -lm > $B/build_${t}_$v.txt 2>&1 && ok=1
     else
         ok=0; g++ $X $f -c -o $B/bcemu_$v.o dm/host/tests/etr_vkn_bc_emu.cpp > $B/build_${t}_$v.txt 2>&1 && g++ $X $f -c -o $B/shlibbc_$v.o dm/gfx/vkn/vkn_shlib_bc.cpp >> $B/build_${t}_$v.txt 2>&1 &&
         gcc $D $f -fsigned-char -Idm -c -o $B/xbgtex_$v.o dm/gfx/vulkan/engine/xbg_texture.c >> $B/build_${t}_$v.txt 2>&1 &&
-        gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON dm/host/hle_etr_vkn_bc.c dm/host/hle_etr_vkn_drv.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_bcgpu.c $B/bcemu_$v.o $B/shlibbc_$v.o $B/xbgtex_$v.o -Wl,--unresolved-symbols=ignore-all -lstdc++ -lpthread -lm >> $B/build_${t}_$v.txt 2>&1 && ok=1
+        gcc $D $f -no-pie -o $B/${t}_$v dm/host/tests/$t.c $COMMON dm/host/hle_etr_vkn_bc.c dm/host/hle_etr_vkn_drv.c dm/host/hle_etr_vkn_policy.c dm/gfx/vkn/vkn_bcgpu.c dm/gfx/vkn/vkn_acache.c $B/bcemu_$v.o $B/shlibbc_$v.o $B/xbgtex_$v.o -Wl,--unresolved-symbols=ignore-all -lstdc++ -lpthread -lm >> $B/build_${t}_$v.txt 2>&1 && ok=1
     fi
     if [ $ok = 0 ]; then echo "$t [$v]: BUILD FAILED"; grep -E "error" $B/build_${t}_$v.txt | head -30; rc=2; continue; fi
     grep -i warning $B/build_${t}_$v.txt | grep -v mk_live | head -10
-    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
-    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(encoder self-test|GPU decoder vs)" $B/out_${t}_$v.txt
+    ASAN_OPTIONS=detect_leaks=0 TSAN_OPTIONS="halt_on_error=1 die_after_fork=0" ACACHE_TMP=$B/acache-tmp-$v $B/${t}_$v > $B/out_${t}_$v.txt 2>&1; r=$?
+    echo "$t [$v]: $(tail -1 $B/out_${t}_$v.txt) (exit $r)"; [ $v = plain ] && grep -E "^(encoder self-test|GPU decoder vs|speed|evict|cache)" $B/out_${t}_$v.txt
     [ $r -ne 0 ] && { rc=1; grep -E "FAIL|runtime error|ERROR|mock error|ThreadSanitizer|missing" $B/out_${t}_$v.txt | head -30; }
 done
 done

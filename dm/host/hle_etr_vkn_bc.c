@@ -9,6 +9,7 @@
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/vkn/vkn.h"
 #include "../gfx/vkn/vkn_bcgpu.h"
+#include "../gfx/vkn/vkn_acache.h"   // [acache 3.12] the lazy ASTC cache (KB TEX-27)
 #include "../gfx/vkn/vkn_heap.h"
 #include "../gfx/vkn/vkn_mtf.h"
 #include "../gfx/vkn/vkn_rpass.h"
@@ -52,17 +53,39 @@ VkFormat etr_vkn_bc_pick(const nvn_texdesc *d, uint32_t layers, int storage, VkF
 }
 
 // ---------------------------------------------------------------- jobs in flight (freed when the GPU finished their submission)
-typedef struct { uint64_t serial; vkn_bcg_job *j; } bc_pend;
+// [acache 3.12] a keyed job (an ASTC fill the cache missed, or every keyed fill at DM_GFX_BC_ASTC_CACHE=2) carries its key, the ASTC bytes
+// it writes and, at =2, the entry's bytes to compare with (vref)
+typedef struct { uint64_t serial; vkn_bcg_job *j; vkn_acache_key key; uint64_t n; uint8_t *vref; int keyed; } bc_pend;
 static bc_pend *g_pend; static uint32_t g_ph, g_pt, g_pcap; static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
-static void pend_push(uint64_t serial, vkn_bcg_job *j) {
+static _Atomic uint64_t c_hit, c_hit_bytes, c_keyed, c_cache_put, c_cache_lost;
+static void rb_done(void *ctx) { vkn_block *b = ctx; vkn_block_free(b); free(b); }   // (the writer wrote the read-back; the GPU finished long ago)
+static void cache_done(bc_pend *p) {   // the GPU finished p's submission: its read-back goes to the cache (or is compared, =2)
+    vkn_block *b = malloc(sizeof *b); uint64_t n = 0;
+    if (!b || vkn_bcgpu_job_take_readback(p->j, b, &n)) { free(b); atomic_fetch_add_explicit(&c_cache_lost, 1, RLX); return; }   // (no read-back staging)
+    if (n != p->n) { vkn_block_free(b); free(b); atomic_fetch_add_explicit(&c_cache_lost, 1, RLX); return; }
+    if (p->vref) {
+        const int eq = !memcmp(b->cpu, p->vref, (size_t)n);
+        vkn_acache_verified(eq);
+        static atomic_int told;
+        if (!eq && atomic_fetch_add(&told, 1) < 8) {
+            uint64_t i = 0; while (i < n && ((const uint8_t *)b->cpu)[i] == p->vref[i]) i++;
+            LOG(RED "[vkn] bc astc cache verify: entry %016llx (format %#x %ux%u) differs from the GPU result at byte %llu of %llu",
+                (unsigned long long)p->key.h0, p->key.nvn, p->key.w, p->key.h, (unsigned long long)i, (unsigned long long)n);
+        }
+        vkn_block_free(b); free(b);
+        return;
+    }
+    if (vkn_acache_put(&p->key, b->cpu, n, rb_done, b)) atomic_fetch_add_explicit(&c_cache_put, 1, RLX);
+}
+static void pend_push(const bc_pend *pe) {
     pthread_mutex_lock(&g_pmu);
     if (g_pt - g_ph == g_pcap) {
         const uint32_t nc = g_pcap ? g_pcap * 2 : 64; bc_pend *n = malloc(sizeof *n * nc);
-        if (!n) { pthread_mutex_unlock(&g_pmu); vkn_mtf_wait(serial, 100000000ull); vkn_bcgpu_job_free(j); atomic_fetch_add_explicit(&c_done, 1, RLX); return; }
+        if (!n) { pthread_mutex_unlock(&g_pmu); vkn_mtf_wait(pe->serial, 100000000ull); vkn_bcgpu_job_free(pe->j); free(pe->vref); atomic_fetch_add_explicit(&c_done, 1, RLX); return; }
         for (uint32_t i = 0; i < g_pt - g_ph; i++) n[i] = g_pend[(g_ph + i) % g_pcap];
         g_pt -= g_ph; g_ph = 0; free(g_pend); g_pend = n; g_pcap = nc;
     }
-    g_pend[g_pt++ % g_pcap] = (bc_pend){serial, j};
+    g_pend[g_pt++ % g_pcap] = *pe;
     atomic_fetch_add_explicit(&c_pending, 1, RLX);
     pthread_mutex_unlock(&g_pmu);
 }
@@ -70,9 +93,11 @@ void etr_vkn_bc_reap(void) {
     for (;;) {
         pthread_mutex_lock(&g_pmu);
         if (g_ph == g_pt || !vkn_mtf_done(g_pend[g_ph % g_pcap].serial)) { pthread_mutex_unlock(&g_pmu); return; }
-        const bc_pend p = g_pend[g_ph++ % g_pcap];
+        bc_pend p = g_pend[g_ph++ % g_pcap];
         pthread_mutex_unlock(&g_pmu);
+        if (p.keyed) cache_done(&p);   // [acache 3.12]
         vkn_bcgpu_job_free(p.j);   // (its staging block retired: vkn_retire_block)
+        free(p.vref);
         atomic_fetch_sub_explicit(&c_pending, 1, RLX); atomic_fetch_add_explicit(&c_done, 1, RLX);
     }
 }
@@ -139,13 +164,38 @@ int etr_vkn_bc_fill(const etr_tf_tex *t, unsigned level, unsigned layer, uint64_
         }
     }
     if (bad) { free(raw); vkn_bcgpu_job_free(j); return refuse(&c_rgeom, t, level, layer, "geometry / memory", astc); }
-    const int added = vkn_bcgpu_job_add(j, level, im->d.type == VK_IMAGE_TYPE_3D ? 0 : layer, 0, 0, w, h, raw, row);
+    // [acache 3.12] the lazy ASTC cache (vkn_acache.h): the key is the BC blocks the encoder would read; a hit uploads the stored ASTC
+    // blocks (a ready job: no decode, no encode); a miss marks the job for a read-back that goes to the cache after the GPU finished
+    bc_pend pe; memset(&pe, 0, sizeof pe);
+    int hit = 0, added = 0;
+    const uint64_t an = (uint64_t)bx * by * 16;
+    const int cm = astc ? vkn_acache_mode() : 0;
+    const uint32_t code = cm ? vkn_bcgpu_code(nvn) : 0;
+    if (code) {
+        vkn_acache_key_of(&pe.key, raw, (uint64_t)row * by, nvn, w, h, code); pe.keyed = 1; pe.n = an;
+        atomic_fetch_add_explicit(&c_keyed, 1, RLX);
+        if (vkn_acache_has(&pe.key)) {
+            if (cm == 2) { pe.vref = malloc((size_t)an); if (pe.vref && vkn_acache_get(&pe.key, pe.vref, an) != 1) { free(pe.vref); pe.vref = NULL; } }
+            else {
+                vkn_bcg_job *rj = vkn_bcgpu_job_new_ready(nvn);
+                void *dst = rj ? vkn_bcgpu_job_ready_buf(rj, level, layer, w, h) : NULL;   // (malloc: cacheable, PERF-X15)
+                if (dst && vkn_acache_get(&pe.key, dst, an) == 1) { vkn_bcgpu_job_free(j); j = rj; pe.keyed = 0; hit = 1; }
+                else vkn_bcgpu_job_free(rj);
+            }
+        }
+    }
+    if (!hit) {
+        added = vkn_bcgpu_job_add(j, level, im->d.type == VK_IMAGE_TYPE_3D ? 0 : layer, 0, 0, w, h, raw, row);
+        if (pe.keyed) vkn_bcgpu_job_readback(j);
+    }
     free(raw);
     uint64_t sbytes = 0;
-    if (added || vkn_bcgpu_job_stage(j, &sbytes)) { vkn_bcgpu_job_free(j); return refuse(&c_rstage, t, level, layer, "no staging memory / batch", astc); }
+    if (added || vkn_bcgpu_job_stage(j, &sbytes)) { vkn_bcgpu_job_free(j); free(pe.vref); return refuse(&c_rstage, t, level, layer, "no staging memory / batch", astc); }
     bc_rec a = {im->img, im->d.levels, im->d.layers, vkn_rp_rest(im), j};
-    if (vkn_mtf_prologue(rec_fn, &a)) { vkn_bcgpu_job_free(j); return refuse(&c_rrec, t, level, layer, "frame prologue refused", astc); }
-    pend_push(vkn_mtf_queued() + 1, j);   // (the serial AFTER recording: the submission that carries the prologue)
+    if (vkn_mtf_prologue(rec_fn, &a)) { vkn_bcgpu_job_free(j); free(pe.vref); return refuse(&c_rrec, t, level, layer, "frame prologue refused", astc); }
+    if (hit) { atomic_fetch_add_explicit(&c_hit, 1, RLX); atomic_fetch_add_explicit(&c_hit_bytes, an, RLX); }
+    pe.serial = vkn_mtf_queued() + 1; pe.j = j;   // (the serial AFTER recording: the submission that carries the prologue)
+    pend_push(&pe);
     const uint64_t n = astc ? (uint64_t)bx * by * 16 : (uint64_t)w * h * (nvn == 0x49 ? 1 : nvn == 0x4b ? 2 : nvn == 0x4f || nvn == 0x50 ? 8 : 4);
     const int r = astc ? ETR_BC_ASTC : ETR_BC_RGBA8;
     atomic_fetch_add_explicit(&c_fill[r], 1, RLX); atomic_fetch_add_explicit(&c_fbytes[r], n, RLX);
@@ -161,9 +211,12 @@ void etr_vkn_bc_stats(etr_bc_stats *s) {
     for (int i = 0; i < 3; i++) { s->picked[i] = atomic_load(&c_pick[i]); s->fills[i] = atomic_load(&c_fill[i]); s->fill_bytes[i] = atomic_load(&c_fbytes[i]); }
     s->refused_job = atomic_load(&c_rjob); s->refused_stage = atomic_load(&c_rstage); s->refused_rec = atomic_load(&c_rrec); s->refused_geom = atomic_load(&c_rgeom);
     s->pending = atomic_load(&c_pending); s->done = atomic_load(&c_done);
+    s->cache_hits = atomic_load(&c_hit); s->cache_hit_bytes = atomic_load(&c_hit_bytes); s->cache_keyed = atomic_load(&c_keyed);   // [acache 3.12]
+    s->cache_put = atomic_load(&c_cache_put); s->cache_lost = atomic_load(&c_cache_lost);
 }
 void etr_vkn_bc_census(void) {
     etr_vkn_bc_reap();
+    vkn_acache_census();   // [acache 3.12] its own line when it moved
     etr_bc_stats s; etr_vkn_bc_stats(&s);
     static uint64_t last;
     const uint64_t sum = s.asked + s.fills[0] + s.fills[1] + s.fills[2] + s.refused_job + s.refused_stage + s.refused_rec + s.refused_geom + s.done;
@@ -201,6 +254,7 @@ void etr_vkn_bc_test_reset(void) {
     atomic_store(&c_asked, 0); atomic_store(&c_hidden, 0);
     for (int i = 0; i < 3; i++) { atomic_store(&c_pick[i], 0); atomic_store(&c_fill[i], 0); atomic_store(&c_fbytes[i], 0); }
     atomic_store(&c_rjob, 0); atomic_store(&c_rstage, 0); atomic_store(&c_rrec, 0); atomic_store(&c_rgeom, 0); atomic_store(&c_done, 0);
+    atomic_store(&c_hit, 0); atomic_store(&c_hit_bytes, 0); atomic_store(&c_keyed, 0); atomic_store(&c_cache_put, 0); atomic_store(&c_cache_lost, 0);
     atomic_store(&g_red, 0); atomic_store(&g_sim_nobc, -1);
 }
 #endif
