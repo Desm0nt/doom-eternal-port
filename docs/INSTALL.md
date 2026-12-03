@@ -165,8 +165,8 @@ an issue on this repository with the phone model, GPU, Android version and what 
 folder is usually visible, or `adb pull /sdcard/Android/data/org.doometernal.port/files/dm/boot.log`). For setup problems
 attach the text setup printed.
 
-**Can I make it run faster by lowering the resolution?** — barely: the game is limited by the CPU in fights (it issues
-9 000–13 000 draw calls per frame). A frame rate limit (30 / 45) gives a steadier picture and a cooler phone.
+**Can I make it run faster by lowering the resolution?** — barely: the game is limited by the amount of geometry, not by the pixels
+(it issues 9 000–13 000 draw calls per frame). A frame rate limit (30 / 45) gives a steadier picture and a cooler phone.
 
 **Black bars at the sides** — the picture is 16:9 by default (fewer pixels, more FPS). For the full width: gear ⚙ →
 *Aspect ratio* → *Auto*, then restart the game (wider view, more to draw, lower FPS).

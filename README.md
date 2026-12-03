@@ -27,8 +27,8 @@ the APK from the [Releases page](../../releases/latest) (or build it with `build
 ## What to expect
 
 - **DOOM Eternal is a much heavier game than DOOM 2016.** An average DOOM 2016 scene issues about 2 400–3 000 draw calls
-  per frame; an average DOOM Eternal scene **9 000–13 000**, even with a limited draw distance. Every one of them costs CPU
-  time on the phone, so in big fights the game is limited by the CPU, not by the GPU.
+  per frame; an average DOOM Eternal scene **9 000–13 000**, even with a limited draw distance. So the game is about four
+  times heavier.
 - **What was done to make it run at all:** the whole renderer rewritten as native Vulkan instead of translating the Switch's
   graphics API, every render pass that could be merged merged, culling of objects that are not visible before they are
   drawn, cheaper shadows, caching, simpler vertex work for the shading passes, and the work spread across the CPU cores.
@@ -226,8 +226,8 @@ Vulkan-рендер вырос из рендера DOS2, а оболочка, д
 ### Чего ожидать
 
 - **DOOM Eternal намного тяжелее DOOM 2016.** В средней сцене DOOM 2016 около 2 400–3 000 вызовов отрисовки на кадр, в
-  средней сцене DOOM Eternal — **9 000–13 000**, и это при ограниченной дальности прорисовки. Каждый стоит процессорного
-  времени, поэтому в больших боях игра упирается в процессор, а не в видеокарту.
+  средней сцене DOOM Eternal — **9 000–13 000**, и это при ограниченной дальности прорисовки. То есть игра примерно в четыре
+  раза тяжелее.
 - **Что сделано, чтобы оно вообще шло:** весь рендер переписан на родной Vulkan вместо перевода графического API Switch,
   слиты все проходы отрисовки, какие можно, невидимые объекты отсекаются до отрисовки, тени удешевлены, многое кэшируется,
   вершинная работа проходов освещения упрощена, работа разнесена по ядрам процессора. Оттуда и вся оставшаяся скорость.
