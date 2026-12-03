@@ -26,7 +26,7 @@ extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
 extern int vkn_safe_fake_submit(void) __attribute__((weak));
 extern void vkn_safe_note_lost(const char *where) __attribute__((weak));
 
-enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64, STAMPS = 32 };
+enum { SUBS = 64, LIST = 96, PRO_RING = 8, PRES_RING = 4, LAST_MAX = 64, STAMPS = 32, SQ = 3 };   // [gidle 3.12] SQ: queries a stamp pair
 enum { FENCE_CAP_NS = 5000000000ull };
 enum { B_IDLE, B_REC, B_ENDED, B_LISTED, B_SUBMITTED, B_CHAINED };   // [П3] B_CHAINED: ended, listed after its parent's buffer (vkn_mtf_split)
 
@@ -287,12 +287,14 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg) {
 }
 
 // [ovl 27.11] the stamp ring (under mu, a device): a query pool and 2 x STAMPS buffers recorded once (reset the pair + a BOTTOM_OF_PIPE
-// timestamp / a BOTTOM_OF_PIPE timestamp); without timestamps on the queue (timestampPeriod 0) the timeline stays CPU only
+// timestamp / a BOTTOM_OF_PIPE timestamp); without timestamps on the queue (timestampPeriod 0) the timeline stays CPU only.
+// [gidle 3.12] SQ queries a pair: [0] TOP_OF_PIPE first (the command processor reached the submit), [1] BOTTOM_OF_PIPE (everything before
+// finished), [2] the bottom buffer's BOTTOM_OF_PIPE (this submit finished)
 static void stamps_init_locked(void) {
     g.st_tried = 1;
     const vkn_dev *d = vkn_device();
     if (!d || d->props.limits.timestampPeriod <= 0.0f) { vkn_logf("mtf: no GPU timestamps on this device: the frame timeline is CPU only"); return; }
-    const VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * STAMPS};
+    const VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SQ * STAMPS};
     if (vkCreateQueryPool(g.dev, &qi, NULL, &g.sq) != VK_SUCCESS) { g.sq = VK_NULL_HANDLE; vkn_logf(RED "mtf: timeline query pool not created: CPU only"); return; }
     VkCommandBuffer cb[2 * STAMPS];
     const VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 * STAMPS};
@@ -301,11 +303,12 @@ static void stamps_init_locked(void) {
     for (uint32_t i = 0; i < STAMPS && r == VK_SUCCESS; i++) {
         g.stamp[i].top = cb[2 * i]; g.stamp[i].bot = cb[2 * i + 1];
         if ((r = vkBeginCommandBuffer(g.stamp[i].top, &bi)) != VK_SUCCESS) break;
-        vkCmdResetQueryPool(g.stamp[i].top, g.sq, 2 * i, 2);
-        vkCmdWriteTimestamp(g.stamp[i].top, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, 2 * i);
+        vkCmdResetQueryPool(g.stamp[i].top, g.sq, SQ * i, SQ);
+        vkCmdWriteTimestamp(g.stamp[i].top, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.sq, SQ * i);   // [gidle 3.12]
+        vkCmdWriteTimestamp(g.stamp[i].top, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, SQ * i + 1);
         if ((r = vkEndCommandBuffer(g.stamp[i].top)) != VK_SUCCESS) break;
         if ((r = vkBeginCommandBuffer(g.stamp[i].bot, &bi)) != VK_SUCCESS) break;
-        vkCmdWriteTimestamp(g.stamp[i].bot, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, 2 * i + 1);
+        vkCmdWriteTimestamp(g.stamp[i].bot, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.sq, SQ * i + 2);
         r = vkEndCommandBuffer(g.stamp[i].bot);
     }
     if (r != VK_SUCCESS) { vkDestroyQueryPool(g.dev, g.sq, NULL); g.sq = VK_NULL_HANDLE; vkn_logf(RED "mtf: timeline stamp buffers not recorded (VkResult %d): CPU only", (int)r); return; }
@@ -371,11 +374,12 @@ int vkn_mtf_stamps_take(vkn_mtf_stamp *out, int cap) {
         for (uint32_t j = 0; j < STAMPS && n < cap; j++) {   // oldest first
             const uint32_t i = (g.st_cur + j) % STAMPS; mtf_stamp *p = &g.stamp[i];
             if (!p->used || p->read || p->last > d) continue;
-            uint64_t t[2] = {0, 0};
-            const VkResult r = vkGetQueryPoolResults(g.dev, g.sq, 2 * i, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT);
+            uint64_t t[SQ] = {0, 0, 0};   // [gidle 3.12] the CP, the begin, the end
+            const VkResult r = vkGetQueryPoolResults(g.dev, g.sq, SQ * i, SQ, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT);
             p->read = 1;
-            if (r != VK_SUCCESS || t[1] < t[0]) { ST(stamps_lost, 1); continue; }
-            out[n++] = (vkn_mtf_stamp){p->last, p->cpu_ns, (uint64_t)((double)t[0] * g.tick_ns), (uint64_t)((double)t[1] * g.tick_ns), p->nbuf, p->cause};
+            if (r != VK_SUCCESS || t[2] < t[1]) { ST(stamps_lost, 1); continue; }
+            out[n++] = (vkn_mtf_stamp){p->last, p->cpu_ns, (uint64_t)((double)t[1] * g.tick_ns), (uint64_t)((double)t[2] * g.tick_ns), p->nbuf, p->cause,
+                                       t[0] && t[0] <= t[1] ? (uint64_t)((double)t[0] * g.tick_ns) : 0};
         }
     }
     pthread_mutex_unlock(&g.mu);

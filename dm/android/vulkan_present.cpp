@@ -134,6 +134,36 @@ bool in_flight[2];unsigned flight=0;
 // Diagnostic (marker gfx-present-timing; overlap mode): GPU time of each present's clear and blit, from two timestamps per
 // in-flight frame, read once that frame's fence has signalled; averaged over 300 presents.
 bool present_timing=false;VkQueryPool present_queries=VK_NULL_HANDLE;bool present_stamped[2];double present_tick_ns=1,present_gpu_ns=0;unsigned present_timed=0;
+// [ETERNAL route B gidle 3.12] DM_VK_NATIVE_GPUIDLE=1 (a diagnostic, default 0; host/hle_etr_vkn_tline.c switches it on through dm_vk_present_gidle):
+// three GPU stamps of every present's command buffer, on the queue clock of route B's own submit stamps (dm/gfx/vkn/vkn_mtf.c, same queue):
+// [0] TOP_OF_PIPE first - the command processor reached the present (after the kernel let it run: the acquire semaphore's fence, the queue
+// before it), [1] BOTTOM_OF_PIPE - everything before it finished, [2] BOTTOM_OF_PIPE at its end (RCAS + blit / copy done) - and the CPU time
+// of its vkQueueSubmit. Read when the flight's fence was waited (as present_timing's), handed over by dm_vk_present_gidle_take: where the GPU
+// sits between two frames of the game (the timeline's "gpu idle [gidle]" line). Off: one relaxed load a present.
+namespace gis{
+std::atomic<int> on{0};VkQueryPool qp=VK_NULL_HANDLE;VkDevice qdev=VK_NULL_HANDLE;double tick_ns=1;bool armed[2];uint64_t cpu[2];
+std::mutex mu;constexpr unsigned R=32;uint64_t ring[R][5];uint64_t pushed=0,taken=0,count=0;int calib=0;PFN_vkGetCalibratedTimestampsKHR calib_fn=nullptr;
+uint64_t now(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);}   // = vkn_now_ns
+void top(VkCommandBuffer cmd,unsigned f){
+    armed[f]=false;if(!on.load(std::memory_order_relaxed)||f>1)return;
+    if(qp && qdev!=device){qp=VK_NULL_HANDLE;}   // (a new device: the old pool went with it)
+    if(!qp){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=6;if(vkCreateQueryPool(device,&q,nullptr,&qp)){qp=VK_NULL_HANDLE;return;}
+        qdev=device;VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);tick_ns=pp.limits.timestampPeriod>0?pp.limits.timestampPeriod:1;}
+    vkCmdResetQueryPool(cmd,qp,f*3,3);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,qp,f*3);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,f*3+1);armed[f]=true;}
+void bottom(VkCommandBuffer cmd,unsigned f){if(f<2&&armed[f])vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,f*3+2);}
+void sent(unsigned f,uint64_t t){if(f<2)cpu[f]=t;}
+// the CPU phases of a present that got through (ns): [0] floor + locks, [1] window / swapchain checks + the flight's fence, [2] acquire, [3] RCAS + record +
+// vkQueueSubmit, [4] ADPF / pacing before the present, [5] vkQueuePresentKHR, [6] after it; sums since the last take
+uint64_t ph[7],phn;
+void phases(uint64_t in,const uint64_t t[6],uint64_t out){if(!t[0]||!t[1]||!t[2]||!t[3]||!t[4]||!t[5])return;std::lock_guard<std::mutex> l(mu);
+    const uint64_t e[8]={in,t[0],t[1],t[2],t[3],t[4],t[5],out};for(int i=0;i<7;i++)ph[i]+=e[i+1]>e[i]?e[i+1]-e[i]:0;phn++;}
+void failed(unsigned f){if(f<2)armed[f]=false;}
+void harvest(unsigned f){   // the flight's fence was waited: its stamps are final
+    if(f>1||!armed[f])return;armed[f]=false;uint64_t t[3]{};
+    if(vkGetQueryPoolResults(device,qp,f*3,3,sizeof t,t,8,VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS||t[2]<t[1]||t[1]<t[0])return;
+    std::lock_guard<std::mutex> l(mu);uint64_t *e=ring[pushed%R];e[0]=++count;e[1]=cpu[f];e[2]=uint64_t(double(t[0])*tick_ns);e[3]=uint64_t(double(t[1])*tick_ns);e[4]=uint64_t(double(t[2])*tick_ns);
+    if(++pushed-taken>R)taken=pushed-R;}
+}
 // [ETERNAL route B 1.5 27.11] DM_VK_NATIVE_PRESENT_DIRECT (1 default; route B's presents only, dm_vk_present_image / _rest): the plan of
 // dm/gfx/vkn/vkn_present_plan.h - the buffer's bars cleared only when that swapchain image does not hold them yet (the image is taken from
 // PRESENT_SRC_KHR, its contents kept), vkCmdCopyImage at 1:1 with the same format instead of the NEAREST blit. Same picture; 0 = as before.
@@ -600,9 +630,11 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // present; =1: route B's dm_vk_present_image). [ETERNAL] before render_mutex, not at vkQueuePresentKHR as in the other ports: the queue hint
     // (Qualcomm's driver) takes the queue lock itself through dm_present_queue_lock = render_mutex, which this function holds from here on
     // (5.5f.2: but for its waits - queue_idle, fence_wait, the acquire, the window).
+    const uint64_t gis_in=gis::on.load(std::memory_order_relaxed)?gis::now():0;uint64_t gis_t[6]{};   // [gidle 3.12] the present's CPU phases (DM_VK_NATIVE_GPUIDLE=1)
     if(device)dm_gpu_floor_present(physical,device,queue);
     std::lock_guard<std::mutex> present_lock(present_mutex);
     std::unique_lock<std::mutex> render_lock(render_mutex);
+    if(gis_in)gis_t[0]=gis::now();
     struct qscope{explicit qscope(std::unique_lock<std::mutex> *l){present_qlock=l;}~qscope(){present_qlock=nullptr;}} qs(&render_lock);
     pin_update();
     VkFormatProperties sp;vkGetPhysicalDeviceFormatProperties(physical,source_format,&sp);if(!(sp.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -641,16 +673,19 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // 有限获取超时让渲染线程重新检查Surface代数，UI从不等待驱动。
     // A bounded acquire lets rendering observe lifecycle changes; UI never waits on the driver.
     unsigned f=overlap?flight:0;VkCommandPool pool=f?overlap_pool:command_pool;VkCommandBuffer cmd=f?overlap_command:command;VkSemaphore acq=f?overlap_acquired:acquired;VkFence done=f?overlap_fence:fence;
-    if(in_flight[f]){XTRACE_BEGIN("dm-present-fence");r=fence_wait(done,10000000000ull);XTRACE_END();if(r)return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[f]=false;
+    if(in_flight[f]){XTRACE_BEGIN("dm-present-fence");r=fence_wait(done,10000000000ull);XTRACE_END();if(r)return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[f]=false;gis::harvest(f);   // [gidle 3.12]
         if(present_stamped[f]){uint64_t t[2]{};if(vkGetQueryPoolResults(device,present_queries,f*2,2,sizeof t,t,8,VK_QUERY_RESULT_64_BIT)==VK_SUCCESS && t[1]>=t[0]){present_gpu_ns+=double(t[1]-t[0])*present_tick_ns;
             if(++present_timed==300){__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN PERF present_gpu_us=%.0f extent=%ux%u (marker gfx-present-timing)",present_gpu_ns/present_timed/1e3,extent.width,extent.height);present_gpu_ns=0;present_timed=0;}}present_stamped[f]=false;}}
     if(window_changed()){++lifecycle_skips;continue;}   // [ETERNAL] destroyed / replaced since the checks above: no acquire on the old swapchain
+    if(gis_in)gis_t[1]=gis::now();
     uint32_t index=0;XTRACE_BEGIN("dm-acquire");r=qunlocked([&]{return vkAcquireNextImageKHR(device,swapchain,50000000ull,acq,VK_NULL_HANDLE,&index);});XTRACE_END();   // [5.5f.2] (no queue call)
     if(r==VK_TIMEOUT||r==VK_NOT_READY)continue;
     if(r==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
     if(r==VK_ERROR_SURFACE_LOST_KHR){if((r=queue_idle()))return r;uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
+    if(gis_in)gis_t[2]=gis::now();
     bool rebuild=r==VK_SUBOPTIMAL_KHR;if(r!=VK_SUCCESS&&!rebuild)return r;
     r=vkResetCommandPool(device,pool,0);if(r)return r;VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;if((r=vkBeginCommandBuffer(cmd,&bi)))return r;
+    gis::top(cmd,f);   // [gidle 3.12] (first: the command processor's arrival)
     bool stamp=present_timing && overlap;if(stamp && !present_queries){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=4;if(vkCreateQueryPool(device,&q,nullptr,&present_queries))stamp=false;
         VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);present_tick_ns=pp.limits.timestampPeriod;}
     if(stamp){vkCmdResetQueryPool(cmd,present_queries,f*2,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,present_queries,f*2);}
@@ -692,8 +727,10 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
         sb.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};sb.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;sb.newLayout=src_rest;sb.srcAccessMask=0;sb.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&sb);}
     if(stamp){vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,present_queries,f*2+1);present_stamped[f]=true;}
+    gis::bottom(cmd,f);   // [gidle 3.12]
     if((r=vkEndCommandBuffer(cmd)))return r;VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acq;submit.pWaitDstStageMask=&stage;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&finished[index];
-    if((r=vkQueueSubmit(queue,1,&submit,done))){vkn_pp_forget(&pp);return r;}in_flight[f]=true;
+    const uint64_t gis_ts=gis::now();   // [gidle 3.12] (the CPU time of the submit)
+    if((r=vkQueueSubmit(queue,1,&submit,done))){gis::failed(f);vkn_pp_forget(&pp);return r;}in_flight[f]=true;gis::sent(f,gis_ts);if(gis_in)gis_t[3]=gis::now();
     vkn_pp_done(&pp,index,&pl,direct?1:0);   // [1.5] the image goes to PRESENT_SRC_KHR with its bars (whatever the present below returns)
     if(direct && pp.presents>=pp_logged+600){pp_logged=pp.presents;   // [1.5] census, every 600 route B presents
         __android_log_print(ANDROID_LOG_INFO,"dm","[dm] [vkn] present [1.5]: game image %dx%d (format %d) -> buffer %ux%u (format %d) at %d,%d %dx%d, scale %.3f%s; window %dx%d (the display scales the buffer); "
@@ -721,18 +758,21 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     const bool timed=pace::on && (pace::forced || (rbp::on && dm_present_period()>0));   // [fps-limit 3.12] auto: route B under the gear's limit only
     if(timed){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
     {int a=0;const char *w=dm_gpu_floor_report(&a);if(w)pc_note("gpu-floor",a,"%s; PNH-C01",w);}   // [pc]
+    if(gis_in)gis_t[4]=gis::now();
     XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
+    if(gis_in)gis_t[5]=gis::now();
     if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(timed?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
     // 呈现失败时先排空，拆除路径要求队列空闲。
     // Drain a failed present before teardown, which requires an idle queue.
     if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=queue_idle()))return r;}
-    else{if((r=fence_wait(done,10000000000ull)))return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[0]=false;if((r=queue_idle()))return r;}
+    else{if((r=fence_wait(done,10000000000ull)))return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[0]=false;gis::harvest(0);if((r=queue_idle()))return r;}
     if(pr==VK_ERROR_SURFACE_LOST_KHR){uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
     if(pr==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
     if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR)return pr;
     // 已成功呈现的帧不因尺寸瞬变报错；下帧再重建或等待可用尺寸。
     // Defer suboptimal recreation to the next frame, which can wait for a usable extent.
     if((rebuild||pr==VK_SUBOPTIMAL_KHR)&&!window_changed()&&surface_properties_changed())swap_dirty=true;   // [ETERNAL] no capability query on a destroyed surface
+    if(gis_in)gis::phases(gis_in,gis_t,gis::now());   // [gidle 3.12]
     return 0;
     }
 }
@@ -751,6 +791,24 @@ extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,
 // to TRANSFER_SRC and back, its first barrier waits for everything submitted before (ALL_COMMANDS)
 extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval){
     rbp::on=true;present_src_rest=rest;pp_direct=true;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);pp_direct=false;present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
+// [ETERNAL route B gidle 3.12] DM_VK_NATIVE_GPUIDLE (host/hle_etr_vkn_tline.c): the presents' GPU stamps on / off, and the finished ones not
+// taken yet, oldest first, 5 words each: the present's number (1-based), its vkQueueSubmit (CPU ns, CLOCK_MONOTONIC), the command processor
+// reached it, everything before it finished, it finished (GPU ns: ticks x timestampPeriod, the queue clock of vkn_mtf's stamps). Any thread.
+extern "C" void dm_vk_present_gidle(int on){gis::on.store(on?1:0,std::memory_order_relaxed);}
+// [ETERNAL route B gidle 3.12] the presents' CPU phases since the last call (ms a present, see gis::phases), then a new window; returns the presents counted
+extern "C" int dm_vk_present_gidle_cpu(double ms[7]){std::lock_guard<std::mutex> l(gis::mu);const uint64_t n=gis::phn;
+    for(int i=0;i<7;i++){ms[i]=n?double(gis::ph[i])/double(n)/1e6:0.0;gis::ph[i]=0;}gis::phn=0;return int(n);}
+// [ETERNAL route B gidle 3.12] CLOCK_MONOTONIC ns minus GPU ns (the stamps' clock: ticks x timestampPeriod) from one vkGetCalibratedTimestampsKHR
+// (DEVICE + CLOCK_MONOTONIC), *dev_ns its max deviation; 1 = measured, 0 = no calibrated timestamps (DM_VK_NATIVE_GPUIDLE=0 / not listed / failed).
+extern "C" int dm_vk_gpu_clock_offset(int64_t *cpu_minus_gpu_ns,uint64_t *dev_ns){
+    if(!gis::calib||!device)return 0;
+    if(!gis::calib_fn){gis::calib_fn=(PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(device,"vkGetCalibratedTimestampsKHR");if(!gis::calib_fn){gis::calib=0;return 0;}}
+    VkCalibratedTimestampInfoKHR ti[2]{};ti[0].sType=ti[1].sType=VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;ti[0].timeDomain=VK_TIME_DOMAIN_DEVICE_KHR;ti[1].timeDomain=VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+    uint64_t t[2]{},dev=0;if(gis::calib_fn(device,2,ti,t,&dev)!=VK_SUCCESS){return 0;}
+    if(!gis::tick_ns||gis::tick_ns==1){VkPhysicalDeviceProperties pp;vkGetPhysicalDeviceProperties(physical,&pp);if(pp.limits.timestampPeriod>0)gis::tick_ns=pp.limits.timestampPeriod;}
+    *cpu_minus_gpu_ns=int64_t(t[1])-int64_t(double(t[0])*gis::tick_ns);if(dev_ns)*dev_ns=dev;return 1;}
+extern "C" int dm_vk_present_gidle_take(uint64_t *out,int cap){std::lock_guard<std::mutex> l(gis::mu);int n=0;
+    while(gis::taken<gis::pushed && n<cap){memcpy(out+5*n,gis::ring[gis::taken%gis::R],5*sizeof(uint64_t));gis::taken++;n++;}return n;}
 // [ETERNAL route B pace 26.11] the presented times (s) of route B's presents n and n-1 (1-based): 2 = both from the display (actualPresentTime),
 // 1 = both CPU times at vkQueuePresentKHR's return, 0 = not (yet) known. count: presents recorded so far; disp: of them with a display time.
 extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(render_mutex);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
@@ -848,6 +906,10 @@ extern "C" int dm_android_vk_initialize(const char *path,char *error,size_t byte
      __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","Device %s api=%u.%u.%u driver=%#x minImportedHostPointerAlignment=%llu",pr.properties.deviceName,VK_VERSION_MAJOR(pr.properties.apiVersion),VK_VERSION_MINOR(pr.properties.apiVersion),VK_VERSION_PATCH(pr.properties.apiVersion),pr.properties.driverVersion,(unsigned long long)host.minImportedHostPointerAlignment);}
     std::vector<const char*> dext={VK_KHR_SWAPCHAIN_EXTENSION_NAME};if(mirror){dext.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);dm_vk_mirror_clamp=1;}
     if(dm_gpu_floor_want_hint(physical,available.data(),uint32_t(available.size()))){dext.push_back("VK_QCOM_queue_perf_hint");draw.pNext=dm_gpu_floor_chain(draw.pNext);}dm_gpu_floor_before_device();   // [gpu-floor] PNH-C01: Qualcomm's queue perf hint where the driver has it, else the KGSL contexts this process owns before the device (DM_GPU_FLOOR=0: off)
+    // [ETERNAL route B gidle 3.12] DM_VK_NATIVE_GPUIDLE=1 only: VK_KHR_calibrated_timestamps (the GPU clock of the stamps against CLOCK_MONOTONIC,
+    // dm_vk_gpu_clock_offset) when listed; otherwise the census bounds the offset by its submits. Off: the device as before.
+    {const char *e=getenv("DM_VK_NATIVE_GPUIDLE");if(e && atoi(e)>0){for(auto &x:available)if(!strcmp(x.extensionName,VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)){dext.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);gis::calib=1;break;}
+     __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","DM_VK_NATIVE_GPUIDLE=1: %s calibrated timestamps (GPU clock against CLOCK_MONOTONIC)",gis::calib?"VK_KHR_calibrated_timestamps enabled:":"no VK_KHR_calibrated_timestamps: no");}}
     // NVN min/max reduction samplers (depth pyramids): extension only (the instance is Vulkan 1.1); without it reductions sample as average.
     if(minmax){dext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);dm_vk_sampler_minmax=1;}
     // [DOOM] GPU-driven culling writes DrawElementsIndirect arguments and counts on the GPU; replayed as vkCmdDraw*IndirectCount.
