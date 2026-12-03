@@ -11,8 +11,12 @@
 //                  not a VT-cache shape; DM_GFX_BC_ASTC auto (on, except on a Qualcomm GPU - where this path only runs under a model:
 //                  =1 forces it there), 1 force, 0 off;
 //               3. RGBA8 by the GPU decoder (the same formats when route 2 is off or kept RGBA8 by its rules);
-//               4. the CPU decode of 2.12 (BC4 / BC5 / BC6H, 3D, multisampled, a format whose decoder failed its self-test,
-//                  DM_GFX_BC_DECODE=cpu, DM_VK_NATIVE_BCGPU=0).
+//               4. the CPU decode of 2.12 (BC4 / BC5 SNORM, 3D, multisampled, a format whose decoder failed its self-test,
+//                  DM_GFX_BC_DECODE=cpu, DM_VK_NATIVE_BCGPU=0, DM_GFX_BC_ASTC_BC45=0 / _BC6H=0 for those classes).
+//             [bcx 3.12] BC4 / BC5 UNORM and BC6H too (vkn_bcgpu.h): route 2 = BC4 -> ASTC 4x4 L, BC5 -> ASTC 4x4 LA (the views get the
+//             swizzle back to (R, 0, 0, 1) / (R, G, 0, 1): hle_etr_vkn_tex.c view_of), unsigned BC6H -> ASTC 4x4 HDR (only with
+//             VK_EXT_texture_compression_astc_hdr enabled); route 3 = R8 / RG8 / RGBA16F by the GPU decoder (signed BC6H; a kind off, kept
+//             by shape, or switched to 2); the census line adds "by class" (ASTC images and MB, what uncompressed would take).
 //             The setup ASTC pack (vkn_astc, DOS2's "1.") is NOT used: its key is a CRC of the texture's storage at creation, and Eternal's
 //             textures are created empty and streamed later (2.12): no bytes to key at creation, and no pack tool for Eternal's resources.
 //   fill      (hle_etr_vkn_texfill.c fill_one) a BC subresource of an ASTC 4x4 image, or of an RGBA8 image whose format has a GPU decoder,

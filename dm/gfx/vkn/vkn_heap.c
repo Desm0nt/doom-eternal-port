@@ -50,7 +50,8 @@ int vkn_fmt_is_depth(VkFormat f) {
     }
 }
 int vkn_fmt_is_compressed(VkFormat f) {
-    return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);   // BC, ETC2, EAC, ASTC LDR (contiguous enum range)
+    return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ||   // BC, ETC2, EAC, ASTC LDR (contiguous enum range)
+           (f >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && f <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);    // [bcx 3.12] ASTC HDR (BC6H -> ASTC 4x4 HDR, vkn_bcgpu.c)
 }
 
 // ---------------------------------------------------------------- image memory: chunks with first-fit free ranges

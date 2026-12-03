@@ -11,6 +11,13 @@
 //           decoder per block (and how often the CPU decoder nvn_bc_decode agrees: printed);
 //   cpu     the model + DM_GFX_BC_DECODE=cpu: RGBA8 by the CPU decoder, equal to nvn_bc_decode;
 //   native  no model: BC stays BC (the old path of 2.12, bit for bit), nothing asked of the GPU route; `nobc` (the old token): hidden.
+//   [bcx 3.12] kinds   the model + DM_GFX_BC_ASTC=1 + ASTC HDR on the mock: BC4 (2D array) -> ASTC L, BC5 (2 levels) -> ASTC LA, unsigned BC6H
+//           (cube) -> ASTC 4x4 SFLOAT, each kind's own self-test on the "GPU"; signed BC6H -> RGBA16F by the GPU decoder, BC4 SNORM -> the
+//           CPU (R8_SNORM); every subresource equal to "decode block (GLSL, the route's options) -> encode block (GLSL, the kind)"; the
+//           registered views of BC4 / BC5 carry the swizzle (R, 0, 0, 1) / (R, A, 0, 1), composed with a game swizzle; census by class;
+//   nohdr   the same without the HDR feature: unsigned BC6H -> RGBA16F by the GPU decoder (kind 3 off: "no ASTC HDR");
+//   dec     DM_GFX_BC_ASTC_BC45=2 / _BC6H=2: BC4 / BC5 / BC6H GPU-decoded into R8 / RG8 / RGBA16F (== GLSL decoder; agreement with
+//           nvn_bc_decode printed); off: =0 / =0: the CPU decode as before 3.12 (== nvn_bc_decode, nothing GPU-decoded).
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,8 +40,11 @@
 
 void etr_bc_emu_decode_block(uint32_t fmt, const uint8_t *blk, uint32_t bb, uint8_t out[64]);
 void etr_bc_emu_encode_block(uint32_t nvn, const uint8_t texels[64], const uint8_t *blk, uint32_t bb, uint8_t out[16]);
-int etr_bc_emu_dispatch_decode(uint32_t fmt, const uint32_t *src, uint64_t src_words, uint32_t *dst, uint64_t dst_words, const uint32_t pc[4]);
-int etr_bc_emu_dispatch_encode(uint32_t cands, const uint32_t *src, uint64_t src_words, const uint32_t *rgba, uint64_t rgba_words, uint32_t *dst, uint64_t dst_words, const uint32_t pc[4]);
+int etr_bc_emu_dispatch_decode(uint32_t fmt, uint32_t opt, const uint32_t *src, uint64_t src_words, uint32_t *dst, uint64_t dst_words, const uint32_t pc[4]);
+int etr_bc_emu_dispatch_encode(uint32_t cands, uint32_t kind, const uint32_t *src, uint64_t src_words, const uint32_t *rgba, uint64_t rgba_words, uint32_t *dst, uint64_t dst_words, const uint32_t pc[4]);
+void etr_bc_emu_decode_k(uint32_t fmt, const uint8_t *blk, uint32_t bb, uint8_t out[128], uint32_t *bpp);
+void etr_bc_emu_encode_k(uint32_t fmt, const uint8_t *texels, const uint8_t *blk, uint32_t bb, uint8_t out[16]);
+int dm_vk_astc_hdr;   // [bcx 3.12] (android/vulkan_present.cpp in the game): VK_EXT_texture_compression_astc_hdr enabled
 
 module_t g_mod[MAX_MOD]; int g_nmod;
 module_t *module_of(const void *p) {
@@ -78,12 +88,12 @@ int mk_cs_user(uint64_t h, const mk_obj *set, const uint32_t pc[16], const uint3
     uint64_t n0, n1, n2;
     if (h == g_dec_hash) {
         uint32_t *s = bind_words(set, 0, &n0), *d = bind_words(set, 1, &n1);
-        if (!s || !d || etr_bc_emu_dispatch_decode(mk_cs_spec0, s, n0, d, n1, pc)) { g_emu_bad++; mk_err("bc decode dispatch: bindings / table"); return 0; }
+        if (!s || !d || etr_bc_emu_dispatch_decode(mk_cs_spec0, mk_cs_spec1, s, n0, d, n1, pc)) { g_emu_bad++; mk_err("bc decode dispatch: bindings / table"); return 0; }
         g_dec_runs++; return 1;
     }
     if (h == g_enc_hash) {
         uint32_t *s = bind_words(set, 0, &n0), *r = bind_words(set, 1, &n1), *d = bind_words(set, 2, &n2);
-        if (!s || !r || !d || etr_bc_emu_dispatch_encode(mk_cs_spec0, s, n0, r, n1, d, n2, pc)) { g_emu_bad++; mk_err("bc encode dispatch: bindings / table"); return 0; }
+        if (!s || !r || !d || etr_bc_emu_dispatch_encode(mk_cs_spec0, mk_cs_spec1, s, n0, r, n1, d, n2, pc)) { g_emu_bad++; mk_err("bc encode dispatch: bindings / table"); return 0; }
         g_enc_runs++; return 1;
     }
     return 0;
@@ -182,19 +192,21 @@ static void setup(const char *sim, const char *astc, const char *decode) {
 // ---- references and the image model ----
 static uint32_t bbytes(int f) { return f == 0x41 || f == 0x42 || f == 0x45 || f == 0x46 || f == 0x49 || f == 0x4a ? 8 : 16; }
 static int mipd(uint32_t s, unsigned l) { s >>= l; return s ? (int)s : 1; }
-// what the image of a GPU route holds for (level, layer): ASTC 4x4 blocks (tight rows) or RGBA8 texels (tight rows, w x h)
+// what the image of a GPU route holds for (level, layer): ASTC 4x4 blocks (tight rows) or the decoded texels (tight rows, w x h; RGBA8,
+// [bcx 3.12] R8 / RG8 / RGBA16F: the decoder's bytes with the route's options)
 static uint8_t *want_gpu(const tex_t *t, unsigned level, unsigned layer, unsigned salt, int astc, uint64_t *n) {
     uint32_t row, rows, sl; uint8_t *raw = lin(t, level, layer, salt, &row, &rows, &sl);
     const uint32_t bb = bbytes(t->d.format), w = (uint32_t)mipd(t->d.width, level), h = (uint32_t)mipd(t->d.height, level), bx = (w + 3) / 4, by = (h + 3) / 4;
     CHECK(row == bx * bb && rows == by);
-    *n = astc ? (uint64_t)bx * by * 16 : (uint64_t)w * h * 4;
+    uint32_t bpp = 4; { uint8_t tex[128]; etr_bc_emu_decode_k((uint32_t)t->d.format, raw, bb, tex, &bpp); }
+    *n = astc ? (uint64_t)bx * by * 16 : (uint64_t)w * h * bpp;
     uint8_t *o = calloc(1, *n);
     for (uint32_t y = 0; y < by; y++)
         for (uint32_t x = 0; x < bx; x++) {
-            const uint8_t *blk = raw + (size_t)y * row + (size_t)x * bb; uint8_t tex[64];
-            etr_bc_emu_decode_block((uint32_t)t->d.format, blk, bb, tex);
-            if (astc) etr_bc_emu_encode_block((uint32_t)t->d.format, tex, blk, bb, o + ((size_t)y * bx + x) * 16);
-            else for (uint32_t r = 0; r < 4; r++) for (uint32_t c = 0; c < 4; c++) if (x * 4 + c < w && y * 4 + r < h) memcpy(o + ((size_t)(y * 4 + r) * w + x * 4 + c) * 4, tex + (r * 4 + c) * 4, 4);
+            const uint8_t *blk = raw + (size_t)y * row + (size_t)x * bb; uint8_t tex[128];
+            etr_bc_emu_decode_k((uint32_t)t->d.format, blk, bb, tex, NULL);
+            if (astc) etr_bc_emu_encode_k((uint32_t)t->d.format, tex, blk, bb, o + ((size_t)y * bx + x) * 16);
+            else for (uint32_t r = 0; r < 4; r++) for (uint32_t c = 0; c < 4; c++) if (x * 4 + c < w && y * 4 + r < h) memcpy(o + ((size_t)(y * 4 + r) * w + x * 4 + c) * bpp, tex + (r * 4 + c) * bpp, bpp);
         }
     free(raw); return o;
 }
@@ -238,27 +250,27 @@ static void run_astc(void) {
     T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x48, 32, 32, 1, 2, 11); tinit(g_obj[1], &T[1]); CHECK(fmt_of(g_obj[1]) == VK_FORMAT_ASTC_4x4_SRGB_BLOCK);
     T[2] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4d, 20, 12, 1, 1, 12); tinit(g_obj[2], &T[2]); CHECK(fmt_of(g_obj[2]) == VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
     T[3] = mk_tex(NVN_TEXTURE_TARGET_CUBEMAP, 0x43, 16, 16, 1, 1, 13); tinit(g_obj[3], &T[3]); CHECK(fmt_of(g_obj[3]) == VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
-    T[4] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x49, 16, 16, 1, 1, 14); tinit(g_obj[4], &T[4]); CHECK(fmt_of(g_obj[4]) == VK_FORMAT_R8_UNORM);   // BC4: the CPU
+    T[4] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x49, 16, 16, 1, 1, 14); tinit(g_obj[4], &T[4]); CHECK(fmt_of(g_obj[4]) == VK_FORMAT_ASTC_4x4_UNORM_BLOCK);   // BC4: [bcx 3.12] ASTC L
     T[5] = mk_tex(NVN_TEXTURE_TARGET_3D, 0x41, 8, 8, 4, 1, 15); tinit(g_obj[5], &T[5]); CHECK(fmt_of(g_obj[5]) == VK_FORMAT_R8G8B8A8_UNORM);   // 3D: the CPU
     for (unsigned l = 0; l < 3; l++) upload(g_obj[0], l, 0, 1);
     for (unsigned l = 0; l < 2; l++) upload(g_obj[1], l, 0, 2);
     upload(g_obj[2], 0, 0, 3);
     for (unsigned f = 0; f < 6; f++) upload(g_obj[3], 0, f, 4 + f);
     upload(g_obj[4], 0, 0, 11); upload(g_obj[5], 0, 0, 12);
-    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.pending == 12);
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.pending == 13);
     submit_now();
     for (unsigned l = 0; l < 3; l++) CHECK(gpu_is(&T[0], g_obj[0], l, 0, 1, 1));
     for (unsigned l = 0; l < 2; l++) CHECK(gpu_is(&T[1], g_obj[1], l, 0, 2, 1));
     CHECK(gpu_is(&T[2], g_obj[2], 0, 0, 3, 1));
     for (unsigned f = 0; f < 6; f++) CHECK(gpu_is(&T[3], g_obj[3], 0, f, 4 + f, 1));
-    CHECK(cpu_is(&T[4], g_obj[4], 0, 0, 11, 1)); CHECK(cpu_is(&T[5], g_obj[5], 0, 0, 12, 4));
+    CHECK(gpu_is(&T[4], g_obj[4], 0, 0, 11, 1)); CHECK(cpu_is(&T[5], g_obj[5], 0, 0, 12, 4));
     etr_vkn_bc_stats(&s);
-    CHECK(s.picked[ETR_BC_ASTC] == 4); CHECK(s.picked[ETR_BC_CPU] == 2); CHECK(s.picked[ETR_BC_RGBA8] == 0); CHECK(s.hidden == 6 && s.asked == 6);
-    CHECK(s.fills[ETR_BC_ASTC] == 12); CHECK(s.fills[ETR_BC_CPU] == 2); CHECK(s.refused_job + s.refused_stage + s.refused_rec + s.refused_geom == 0);
-    CHECK(s.pending == 0); CHECK(s.done == 12);
-    vkn_bcgpu_get_stats(&g); CHECK(g.enc_dispatch >= 12); CHECK(g_emu_bad == 0); CHECK(g_dec_runs > 12); CHECK(g_enc_runs > 12);
-    CHECK(g.why[VKN_BCGW_FMT] == 1); CHECK(g.why[VKN_BCGW_SHAPE] == 1);
-    etr_tf_stats ts; etr_vkn_texfill_stats(&ts); CHECK(ts.staging_live == 0); CHECK(ts.decoded == 2);
+    CHECK(s.picked[ETR_BC_ASTC] == 5); CHECK(s.picked[ETR_BC_CPU] == 1); CHECK(s.picked[ETR_BC_RGBA8] == 0); CHECK(s.hidden == 6 && s.asked == 6);
+    CHECK(s.fills[ETR_BC_ASTC] == 13); CHECK(s.fills[ETR_BC_CPU] == 1); CHECK(s.refused_job + s.refused_stage + s.refused_rec + s.refused_geom == 0);
+    CHECK(s.pending == 0); CHECK(s.done == 13);
+    vkn_bcgpu_get_stats(&g); CHECK(g.enc_dispatch >= 13); CHECK(g_emu_bad == 0); CHECK(g_dec_runs > 13); CHECK(g_enc_runs > 13);
+    CHECK(g.why[VKN_BCGW_FMT] == 0); CHECK(g.why[VKN_BCGW_SHAPE] == 1); CHECK(g.kst[VKN_BCC_BC4] == 1); CHECK(g.cls_astc[VKN_BCC_BC4] == 1 && g.cls_astc[VKN_BCC_RGBA] == 4);
+    etr_tf_stats ts; etr_vkn_texfill_stats(&ts); CHECK(ts.staging_live == 0); CHECK(ts.decoded == 1);
     etr_vkn_bc_census();
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
@@ -302,6 +314,110 @@ static void run_nobc(void) {   // the old profile token: BC hidden, no class mod
     CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
 }
 
+// ---- [bcx 3.12] kinds: BC4 / BC5 / BC6H ----
+static VkComponentMapping view_swz(const void *obj, int id, const view16 *v) {   // registers obj at id of a pool, returns its view's mapping
+    static uint8_t tp[64] __attribute__((aligned(16))); static int pool_made;
+    VkComponentMapping m; memset(&m, 0xff, sizeof m);
+    if (!pool_made) { pool_made = ((uint8_t (*)(void *, const void *, ptrdiff_t, int))i_tpinit)(tp, NULL, 0, 64) == 1; CHECK(pool_made); }
+    vkn_img *im = etr_vkn_tex_img(obj); if (!im) return m;
+    VkImageView before[16]; const uint32_t nb = mk_views_of(im->img, before, 16);
+    ((void (*)(const void *, int, const void *, const void *))i_treg)(tp, id, obj, v);
+    VkImageView after[16]; const uint32_t na = mk_views_of(im->img, after, 16);
+    CHECK(na == nb + 1);
+    pthread_mutex_lock(&mk_mu);
+    for (uint32_t i = 0; i < na; i++) { int old = 0; for (uint32_t k = 0; k < nb; k++) old |= before[k] == after[i]; if (!old) { const mk_obj *o = mk_find((uint64_t)(uintptr_t)after[i], MK_VIEW); if (o) m = o->vci.components; } }
+    pthread_mutex_unlock(&mk_mu);
+    return m;
+}
+static int swz_is(VkComponentMapping m, VkComponentSwizzle r, VkComponentSwizzle g, VkComponentSwizzle b, VkComponentSwizzle a) {
+    const int ok = m.r == r && m.g == g && m.b == b && m.a == a;
+    if (!ok) printf("  view mapping %d %d %d %d, want %d %d %d %d\n", m.r, m.g, m.b, m.a, r, g, b, a);
+    return ok;
+}
+static void run_kinds(void) {
+    mk_astc_hdr = 1; dm_vk_astc_hdr = 1;
+    setup("mali", "1", NULL);
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D_ARRAY, 0x49, 24, 20, 3, 1, 60); tinit(g_obj[0], &T[0]); CHECK(fmt_of(g_obj[0]) == VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g);
+    CHECK(g.kst[VKN_BCC_BC4] == 1); CHECK(strstr(g.kline[VKN_BCC_BC4], "bad=0") != NULL); printf("encoder self-test bc4: %s\n", g.kline[VKN_BCC_BC4]);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4b, 64, 32, 1, 2, 61); tinit(g_obj[1], &T[1]); CHECK(fmt_of(g_obj[1]) == VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_CUBEMAP, 0x50, 16, 16, 1, 2, 62); tinit(g_obj[2], &T[2]); CHECK(fmt_of(g_obj[2]) == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK);
+    T[3] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4f, 20, 12, 1, 1, 63); tinit(g_obj[3], &T[3]); CHECK(fmt_of(g_obj[3]) == VK_FORMAT_R16G16B16A16_SFLOAT);   // signed: route 3
+    T[4] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4a, 16, 16, 1, 1, 64); tinit(g_obj[4], &T[4]); CHECK(fmt_of(g_obj[4]) == VK_FORMAT_R8_SNORM);   // SNORM: the CPU
+    vkn_bcgpu_get_stats(&g);
+    CHECK(g.kst[VKN_BCC_BC5] == 1); CHECK(g.kst[VKN_BCC_BC6H] == 1); CHECK(strstr(g.kline[VKN_BCC_BC5], "bad=0") != NULL); CHECK(strstr(g.kline[VKN_BCC_BC6H], "bad=0") != NULL);
+    printf("encoder self-test bc5: %s\nencoder self-test bc6h: %s\n", g.kline[VKN_BCC_BC5], g.kline[VKN_BCC_BC6H]);
+    CHECK(g.kat_ok & (1u << (0x49 - 0x41))); CHECK(g.kat_ok & (1u << (0x4b - 0x41))); CHECK(g.kat_ok & (1u << (0x50 - 0x41))); CHECK(g.kat_ok & (1u << (0x4f - 0x41))); CHECK(g.kat_bad == 0);
+    for (unsigned l = 0; l < 3; l++) upload(g_obj[0], 0, l, 1 + l);
+    for (unsigned l = 0; l < 2; l++) upload(g_obj[1], l, 0, 5 + l);
+    for (unsigned f = 0; f < 6; f++) for (unsigned l = 0; l < 2; l++) upload(g_obj[2], l, f, 10 + f * 2 + l);
+    upload(g_obj[3], 0, 0, 30); upload(g_obj[4], 0, 0, 31);
+    submit_now();
+    for (unsigned l = 0; l < 3; l++) CHECK(gpu_is(&T[0], g_obj[0], 0, l, 1 + l, 1));
+    for (unsigned l = 0; l < 2; l++) CHECK(gpu_is(&T[1], g_obj[1], l, 0, 5 + l, 1));
+    for (unsigned f = 0; f < 6; f++) for (unsigned l = 0; l < 2; l++) CHECK(gpu_is(&T[2], g_obj[2], l, f, 10 + f * 2 + l, 1));
+    CHECK(gpu_is(&T[3], g_obj[3], 0, 0, 30, 0)); CHECK(cpu_is(&T[4], g_obj[4], 0, 0, 31, 1));
+    printf("GPU decoder vs nvn_bc_decode: signed BC6H %s\n", cpu_is(&T[3], g_obj[3], 0, 0, 30, 8) ? "equal" : "differ");
+    // the ASTC images decode to what the game reads: BC4 -> (R, 0, 0, 1), BC5 -> (R, G, 0, 1) through the view's swizzle
+    CHECK(swz_is(view_swz(g_obj[0], 1, NULL), VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE));
+    CHECK(swz_is(view_swz(g_obj[1], 2, NULL), VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE));
+    { view16 v = vw(-1, -1); v.flags |= 16; v.swz[0] = 3; v.swz[1] = 2; v.swz[2] = 1; v.swz[3] = 0;   // the game's (G, R, 1, 0) over BC5
+      CHECK(swz_is(view_swz(g_obj[1], 3, &v), VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ZERO)); }
+    { view16 v = vw(-1, -1); v.flags |= 16; v.swz[0] = 2; v.swz[1] = 2; v.swz[2] = 2; v.swz[3] = 5;   // (R, R, R, A) over BC4: alpha one
+      CHECK(swz_is(view_swz(g_obj[0], 4, &v), VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE)); }
+    CHECK(swz_is(view_swz(g_obj[2], 5, NULL), 0, 0, 0, 0));   // BC6H: identity
+    etr_bc_stats s; etr_vkn_bc_stats(&s);
+    CHECK(s.picked[ETR_BC_ASTC] == 3); CHECK(s.picked[ETR_BC_RGBA8] == 1); CHECK(s.picked[ETR_BC_CPU] == 1);
+    CHECK(s.fills[ETR_BC_ASTC] == 17); CHECK(s.fills[ETR_BC_RGBA8] == 1); CHECK(s.fills[ETR_BC_CPU] == 1); CHECK(s.pending == 0);
+    vkn_bcgpu_get_stats(&g);
+    CHECK(g.cls_astc[VKN_BCC_BC4] == 1 && g.cls_astc[VKN_BCC_BC5] == 1 && g.cls_astc[VKN_BCC_BC6H] == 1 && g.cls_rgba[VKN_BCC_BC6H] == 1);
+    CHECK(g.cls_astc_bytes[VKN_BCC_BC6H] == 6 * (16 + 4) * 16 && g.cls_unc_bytes[VKN_BCC_BC6H] == 6 * (256 + 64) * 8);
+    CHECK(g.kept[VKN_BCAK_KIND] == 1); CHECK(g.why[VKN_BCGW_FMT] == 1); CHECK(g_emu_bad == 0);
+    etr_vkn_bc_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_nohdr(void) {
+    mk_astc_hdr = 1; dm_vk_astc_hdr = 0;   // the format would be there, the feature is not enabled
+    setup("mali", "1", NULL);
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x50, 32, 16, 1, 2, 70); tinit(g_obj[0], &T[0]); CHECK(fmt_of(g_obj[0]) == VK_FORMAT_R16G16B16A16_SFLOAT);
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g);
+    CHECK(g.kst[VKN_BCC_BC6H] == -1 && g.koff[VKN_BCC_BC6H] == VKN_BCAK_HDR);
+    upload(g_obj[0], 0, 0, 1); upload(g_obj[0], 1, 0, 2); submit_now();
+    CHECK(gpu_is(&T[0], g_obj[0], 0, 0, 1, 0)); CHECK(gpu_is(&T[0], g_obj[0], 1, 0, 2, 0));
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.picked[ETR_BC_RGBA8] == 1); CHECK(s.fills[ETR_BC_RGBA8] == 2);
+    etr_vkn_bc_census();
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+static void run_dec(void) {   // =2: GPU decode only
+    mk_astc_hdr = 1; dm_vk_astc_hdr = 1; setenv("DM_GFX_BC_ASTC_BC45", "2", 1); setenv("DM_GFX_BC_ASTC_BC6H", "2", 1);
+    setup("mali", "1", NULL);
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x49, 20, 20, 1, 1, 80); tinit(g_obj[0], &T[0]); CHECK(fmt_of(g_obj[0]) == VK_FORMAT_R8_UNORM);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4b, 16, 8, 1, 1, 81); tinit(g_obj[1], &T[1]); CHECK(fmt_of(g_obj[1]) == VK_FORMAT_R8G8_UNORM);
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x50, 16, 16, 1, 1, 82); tinit(g_obj[2], &T[2]); CHECK(fmt_of(g_obj[2]) == VK_FORMAT_R16G16B16A16_SFLOAT);
+    for (int k = 0; k < 3; k++) upload(g_obj[k], 0, 0, 1 + k);
+    submit_now();
+    for (int k = 0; k < 3; k++) CHECK(gpu_is(&T[k], g_obj[k], 0, 0, 1 + k, 0));
+    printf("GPU decoder (=2) vs nvn_bc_decode: BC4 %s, BC5 %s, BC6H %s\n", cpu_is(&T[0], g_obj[0], 0, 0, 1, 1) ? "equal" : "differ", cpu_is(&T[1], g_obj[1], 0, 0, 2, 2) ? "equal" : "differ",
+           cpu_is(&T[2], g_obj[2], 0, 0, 3, 8) ? "equal" : "differ");
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g); CHECK(g.kept[VKN_BCAK_SWITCH] == 3); CHECK(g.kst[VKN_BCC_BC4] == -1 && g.koff[VKN_BCC_BC4] == VKN_BCAK_SWITCH);
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.picked[ETR_BC_RGBA8] == 3); CHECK(s.fills[ETR_BC_RGBA8] == 3); CHECK(s.fills[ETR_BC_CPU] == 0);
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+static void run_off(void) {   // =0: the CPU decode as before 3.12
+    mk_astc_hdr = 1; dm_vk_astc_hdr = 1; setenv("DM_GFX_BC_ASTC_BC45", "0", 1); setenv("DM_GFX_BC_ASTC_BC6H", "0", 1);
+    setup("mali", "1", NULL);
+    T[0] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x49, 20, 20, 1, 1, 90); tinit(g_obj[0], &T[0]); CHECK(fmt_of(g_obj[0]) == VK_FORMAT_R8_UNORM);
+    T[1] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x4b, 16, 8, 1, 1, 91); tinit(g_obj[1], &T[1]); CHECK(fmt_of(g_obj[1]) == VK_FORMAT_R8G8_UNORM);
+    T[2] = mk_tex(NVN_TEXTURE_TARGET_2D, 0x50, 16, 16, 1, 1, 92); tinit(g_obj[2], &T[2]); CHECK(fmt_of(g_obj[2]) == VK_FORMAT_R16G16B16A16_SFLOAT);
+    for (int k = 0; k < 3; k++) upload(g_obj[k], 0, 0, 1 + k);
+    submit_now();
+    CHECK(cpu_is(&T[0], g_obj[0], 0, 0, 1, 1)); CHECK(cpu_is(&T[1], g_obj[1], 0, 0, 2, 2)); CHECK(cpu_is(&T[2], g_obj[2], 0, 0, 3, 8));
+    vkn_bcgpu_stats g; vkn_bcgpu_get_stats(&g); CHECK(g.why[VKN_BCGW_SWITCH] == 3); CHECK(g_dec_runs == 0);
+    etr_bc_stats s; etr_vkn_bc_stats(&s); CHECK(s.picked[ETR_BC_CPU] == 3); CHECK(s.fills[ETR_BC_CPU] == 3);
+    CHECK(mk_val_errors == 0); CHECK(mk_errors == 0);
+}
+
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -323,13 +439,20 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static char out[1 << 21];
     CHECK(run(run_astc, "run_astc", out, sizeof out) == 0);
-    HAS("bc-gpu: route 2 on"); HAS("[vkn] bc (4.3): BC textures 6 (hidden by the model 6), native 0, substituted: GPU ASTC 4x4 4, GPU RGBA8 0, CPU 2");
-    HAS("fills: GPU ASTC 12"); HAS("VAL 0 MK 0");
+    HAS("bc-gpu: route 2 on"); HAS("[vkn] bc (4.3): BC textures 6 (hidden by the model 6), native 0, substituted: GPU ASTC 4x4 5, GPU RGBA8 0, CPU 1");
+    HAS("fills: GPU ASTC 13"); HAS("VAL 0 MK 0"); HAS("bc-gpu: route 2 on for BC4 -> ASTC 4x4 L");
     CHECK(run(run_rgba8, "run_rgba8", out, sizeof out) == 0);
     HAS("bc-gpu: route 2 off (DM_GFX_BC_ASTC=auto on Qualcomm"); HAS("GPU RGBA8 2");
     CHECK(run(run_cpu, "run_cpu", out, sizeof out) == 0);
     CHECK(run(run_native, "run_native", out, sizeof out) == 0);
     CHECK(run(run_nobc, "run_nobc", out, sizeof out) == 0);
+    CHECK(run(run_kinds, "run_kinds", out, sizeof out) == 0);   // [bcx 3.12]
+    HAS("bc-gpu: route 2 on for BC5 -> ASTC 4x4 LA"); HAS("bc-gpu: route 2 on for BC6H -> ASTC 4x4 HDR"); HAS("VAL 0 MK 0");
+    HAS("by class: bc1-3/7 ASTC 0 (0.0 MB, uncompressed 0.0 MB) decoded 0 route 2 -; bc4 ASTC 1"); HAS("bc6h ASTC 1 (0.0 MB, uncompressed 0.0 MB) decoded 1 route 2 on");
+    CHECK(run(run_nohdr, "run_nohdr", out, sizeof out) == 0);
+    HAS("route 2 off for BC6H -> ASTC 4x4 HDR (no ASTC HDR"); HAS("route 2 no ASTC HDR");
+    CHECK(run(run_dec, "run_dec", out, sizeof out) == 0);
+    CHECK(run(run_off, "run_off", out, sizeof out) == 0);
     if (g_fails) { printf("etr_vkn_bc_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_bc_test: %d checks passed\n", g_checks);
     return 0;

@@ -28,18 +28,34 @@ static VkDescriptorSet g_set_dec, g_set_enc; static VkShaderModule g_mod_dec, g_
 static VkPipeline g_pipe[FMTS]; static uint8_t g_pipe_st[FMTS];   // per NVN format: 0 untried, 1 usable, 2 failed (pipeline or self-test)
 static VkPipeline g_enc; static int g_astc_st, g_astc_off;        // route 2: 0 undecided, 1 on, -1 off (VKN_BCAK_*)
 static vkn_bcgpu_stats g_st;
+// [bcx 3.12] kinds 1..3 (BC4 / BC5 / unsigned BC6H): their encoder pipelines and decisions ([0] unused: kind 0 is g_enc / g_astc_st);
+// the encoder's shared objects (ASTC scratch, tables, layouts, set, module) made once for every kind; the class switches
+// DM_GFX_BC_ASTC_BC45 / _BC6H (1 ASTC where it can, 2 GPU decode only, 0 CPU as before)
+static VkPipeline g_enck[VKN_BCC_N]; static int g_kst[VKN_BCC_N], g_koff[VKN_BCC_N];
+static int g_enc_common;   // 0 not tried, 1 made, -1 failed
+static int g_sw45 = 1, g_sw6 = 1;
+extern int dm_vk_astc_hdr __attribute__((weak));   // android/vulkan_present.cpp: VK_EXT_texture_compression_astc_hdr enabled
 
 static void cnt(uint64_t *c, uint64_t v) { __atomic_add_fetch(c, v, __ATOMIC_RELAXED); }
 
 static int rgba8_fmt(uint32_t f) { return (f >= 0x41 && f <= 0x48) || f == 0x4d || f == 0x4e; }
+// [bcx 3.12] the census class of a BC format (VKN_BCC_*), -1 = none; BC4 / BC5 UNORM and both BC6H are GPU-decoded too
+static int bc_class(uint32_t f) { return rgba8_fmt(f) ? VKN_BCC_RGBA : f == 0x49 ? VKN_BCC_BC4 : f == 0x4b ? VKN_BCC_BC5 : f == 0x4f || f == 0x50 ? VKN_BCC_BC6H : -1; }
+static uint32_t dec_bpp(uint32_t f) { return f == 0x49 ? 1 : f == 0x4b ? 2 : f == 0x4f || f == 0x50 ? 8 : 4; }   // the decoder's output bytes a texel
 // a BC format and its sRGB twin (xbg_bc_astc.h xbg_bc_astc_family): 0 bc1, 1 bc1a, 2 bc2, 3 bc3, 4 bc7, -1 others
 static int family(uint32_t f) {
     switch (f) { case 0x41: case 0x45: return 0; case 0x42: case 0x46: return 1; case 0x43: case 0x47: return 2; case 0x44: case 0x48: return 3;
                  case 0x4d: case 0x4e: return 4; default: return -1; }
 }
 static int is_srgb(uint32_t f) { return (f >= 0x45 && f <= 0x48) || f == 0x4e; }
-static uint32_t block_bytes(uint32_t f) { return f == 0x41 || f == 0x42 || f == 0x45 || f == 0x46 ? 8 : 16; }
+static uint32_t block_bytes(uint32_t f) { return f == 0x41 || f == 0x42 || f == 0x45 || f == 0x46 || f == 0x49 ? 8 : 16; }
 VkFormat vkn_bcgpu_format(uint32_t nvn, int route) {
+    const int c = bc_class(nvn);
+    if (c > 0) {   // [bcx 3.12] route 3 = the CPU route's formats; route 2 only where the kind has an ASTC form
+        if (route == VKN_BCG_RGBA8) return c == VKN_BCC_BC4 ? VK_FORMAT_R8_UNORM : c == VKN_BCC_BC5 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (route == VKN_BCG_ASTC && nvn != 0x4f) return c == VKN_BCC_BC6H ? VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        return VK_FORMAT_UNDEFINED;
+    }
     if (!rgba8_fmt(nvn)) return VK_FORMAT_UNDEFINED;
     if (route == VKN_BCG_ASTC) return is_srgb(nvn) ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     if (route == VKN_BCG_RGBA8) return is_srgb(nvn) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -117,6 +133,8 @@ static void destroy_locked(void) {
     const vkn_dev *d = vkn_device(); if (!d) return;
     for (int i = 0; i < FMTS; i++) if (g_pipe[i]) vkDestroyPipeline(d->dev, g_pipe[i], NULL);
     if (g_enc) vkDestroyPipeline(d->dev, g_enc, NULL);
+    for (int k = 1; k < VKN_BCC_N; k++) if (g_enck[k]) vkDestroyPipeline(d->dev, g_enck[k], NULL);
+    memset(g_enck, 0, sizeof g_enck); memset(g_kst, 0, sizeof g_kst); memset(g_koff, 0, sizeof g_koff); g_enc_common = 0;
     if (g_mod_dec) vkDestroyShaderModule(d->dev, g_mod_dec, NULL);
     if (g_mod_enc) vkDestroyShaderModule(d->dev, g_mod_enc, NULL);
     if (g_pool) vkDestroyDescriptorPool(d->dev, g_pool, NULL);
@@ -145,6 +163,8 @@ static int prepare_locked(void) {
     e = getenv("DM_GFX_BC_ASTC"); g_astc_mode = !e || !*e || !strcmp(e, "auto") ? 1 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 2 : 1;
     e = getenv("DM_GFX_BC_ASTC_CANDS"); g_cands = e && atoi(e) == 1 ? 1 : 3;
     e = getenv("DM_GFX_BC_ASTC_VT"); g_vt = e && atoi(e) != 0;
+    e = getenv("DM_GFX_BC_ASTC_BC45"); g_sw45 = e && *e ? atoi(e) : 1; if (g_sw45 < 0 || g_sw45 > 2) g_sw45 = 1;   // [bcx 3.12]
+    e = getenv("DM_GFX_BC_ASTC_BC6H"); g_sw6 = e && *e ? atoi(e) : 1; if (g_sw6 < 0 || g_sw6 > 2) g_sw6 = 1;
     e = getenv("DM_GFX_BC_BATCH_MB"); long mb = e ? atol(e) : 32; if (mb < 4) mb = 4; if (mb > 128) mb = 128;
     g_out_bytes = (uint64_t)mb << 20; g_in_bytes = g_out_bytes / 2 + (uint64_t)MAXR * 32; g_astc_bytes = g_out_bytes / 4;
     const vkn_dev *d = vkn_device();
@@ -172,8 +192,9 @@ static int prepare_locked(void) {
     if (!g_ok) { destroy_locked(); g_st.ready = -1; vkn_logf("bc-gpu: GPU BC decode off (%s): BC textures without the pack are decoded on the CPU", why ? why : "?"); }
     else {
         g_st.ready = 1;
-        vkn_logf("bc-gpu: GPU BC decode ready (scratch in %.1f MB, out %.1f MB, self-test %d (DM_GFX_BC_SELFTEST), DM_GFX_BC_ASTC=%s)", g_in_bytes / 1048576.0,
-                 g_out_bytes / 1048576.0, g_selftest, g_astc_mode == 0 ? "0" : g_astc_mode == 2 ? "1" : "auto");
+        vkn_logf("bc-gpu: GPU BC decode ready (scratch in %.1f MB, out %.1f MB, self-test %d (DM_GFX_BC_SELFTEST), DM_GFX_BC_ASTC=%s, DM_GFX_BC_ASTC_BC45=%d, "
+                 "DM_GFX_BC_ASTC_BC6H=%d, ASTC HDR %s)", g_in_bytes / 1048576.0, g_out_bytes / 1048576.0, g_selftest, g_astc_mode == 0 ? "0" : g_astc_mode == 2 ? "1" : "auto",
+                 g_sw45, g_sw6, &dm_vk_astc_hdr && dm_vk_astc_hdr > 0 ? "enabled" : "not enabled");
     }
     cnt(&g_st.prep_ns, vkn_now_ns() - t0);
     return g_ok;
@@ -204,10 +225,10 @@ static void dec_kat_rec(VkCommandBuffer cb, const vkn_block *b, void *ctx) {
 static int dec_selftest_locked(VkPipeline p, uint32_t fmt) {
     if (!g_selftest) return 1;
     dec_kat k = {.p = p}; vkn_block b; char line[200] = "";
-    const uint64_t cap = 2048ull * 16 + 64;   // input of 2048 blocks of at most 16 bytes + one region
-    if (vkn_block_alloc(VKN_ARENA_STAGING, cap + 2048ull * 64, 16, &b)) { vkn_logf(RED "bc-gpu: self-test fmt=%#x: no staging memory, format left on the CPU", fmt); return 0; }
+    const uint64_t cap = 2048ull * 16 + 64, ocap = 2048ull * 16 * 8;   // input of 2048 blocks of at most 16 bytes + one region; output up to RGBA16F
+    if (vkn_block_alloc(VKN_ARENA_STAGING, cap + ocap, 16, &b)) { vkn_logf(RED "bc-gpu: self-test fmt=%#x: no staging memory, format left on the CPU", fmt); return 0; }
     size_t in_b = 0, out_b = 0; int bad = -1, ran = 0;
-    if (!vkn_shlib_bc_kat_input(fmt, b.cpu, (size_t)cap, &in_b, &out_b, k.push) && out_b <= 2048ull * 64 && out_b <= g_out_bytes && in_b <= g_in_bytes) {
+    if (!vkn_shlib_bc_kat_input(fmt, b.cpu, (size_t)cap, &in_b, &out_b, k.push) && out_b <= ocap && out_b <= g_out_bytes && in_b <= g_in_bytes) {
         k.in_b = in_b; k.out_b = out_b; k.rb_at = (in_b + 15) & ~15ull;
         if (k.rb_at + out_b <= b.size && !kat_run(&b, dec_kat_rec, &k)) { ran = 1; bad = vkn_shlib_bc_kat_check(fmt, (const uint8_t *)b.cpu + k.rb_at, out_b, line, sizeof line); }
     }
@@ -223,7 +244,10 @@ static int decode_pipe_locked(uint32_t fmt) {
     if (g_pipe_st[i]) return g_pipe_st[i] == 1;
     const vkn_dev *d = vkn_device(); if (!d) return 0;
     const uint64_t t0 = vkn_now_ns();
-    const uint32_t spec[2] = {fmt, 0};   // options 0: BC1..BC3 / BC7 decode to RGBA8 whatever the options say
+    // options 0: BC1..BC3 / BC7 decode to RGBA8 whatever the options say; [bcx 3.12] BC4 / BC5: 1 (8-bit channels), BC6H: 0 (RGBA16F)
+    const int opt = vkn_shlib_bc_dec_opt ? vkn_shlib_bc_dec_opt(fmt, NULL) : (rgba8_fmt(fmt) ? 0 : -1);
+    if (opt < 0) { g_pipe_st[i] = 2; return 0; }
+    const uint32_t spec[2] = {fmt, (uint32_t)opt};
     VkPipeline p = make_pipe(d, g_mod_dec, g_pl_dec, spec, 2);
     int ok = p != VK_NULL_HANDLE;
     if (!ok) vkn_logf(RED "bc-gpu: decoder pipeline fmt=%#x failed: decoded on the CPU", fmt);
@@ -234,15 +258,15 @@ static int decode_pipe_locked(uint32_t fmt) {
     return ok;
 }
 
-// ---- route 2: the encoder, decided once ----
-typedef struct enc_kat { uint64_t in_b, rgba_at, rgba_b, rb_at; uint32_t nd, blocks; uint32_t push[8][4]; } enc_kat;
+// ---- route 2: the encoder, decided once (per kind) ----
+typedef struct enc_kat { VkPipeline p; uint64_t in_b, rgba_at, rgba_b, rb_at; uint32_t nd, blocks; uint32_t push[8][4]; } enc_kat;
 static void enc_kat_rec(VkCommandBuffer cb, const vkn_block *b, void *ctx) {
     const enc_kat *k = (const enc_kat *)ctx;
     full_barrier(cb);
     VkBufferCopy c = {b->off, 0, k->in_b}; vkCmdCopyBuffer(cb, b->buf, g_in, 1, &c);
     c = (VkBufferCopy){b->off + k->rgba_at, 0, k->rgba_b}; vkCmdCopyBuffer(cb, b->buf, g_out, 1, &c);
     full_barrier(cb);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_enc);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, k->p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_enc, 0, 1, &g_set_enc, 0, NULL);
     for (uint32_t i = 0; i < k->nd; i++) {
         vkCmdPushConstants(cb, g_pl_enc, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, k->push[i]);
@@ -252,44 +276,92 @@ static void enc_kat_rec(VkCommandBuffer cb, const vkn_block *b, void *ctx) {
     c = (VkBufferCopy){0, b->off + k->rb_at, (VkDeviceSize)k->blocks * 16}; vkCmdCopyBuffer(cb, g_astcb, b->buf, 1, &c);
     host_barrier(cb);
 }
-static int astc_feat_ok(const vkn_dev *d) {
+static int fmt_feat_ok(const vkn_dev *d, VkFormat f) {
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                                       VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    const VkFormat f[2] = {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK};
-    for (int i = 0; i < 2; i++) {
-        VkFormatProperties p; vkGetPhysicalDeviceFormatProperties(d->phys, f[i], &p);
-        VkFormatFeatureFlags v = p.optimalTilingFeatures;
-        if (d->props.apiVersion < VK_API_VERSION_1_1 && (v & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) v |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
-        if ((v & need) != need) return 0;
-    }
-    return 1;
+    VkFormatProperties p; vkGetPhysicalDeviceFormatProperties(d->phys, f, &p);
+    VkFormatFeatureFlags v = p.optimalTilingFeatures;
+    if (d->props.apiVersion < VK_API_VERSION_1_1 && (v & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) v |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    return (v & need) == need;
 }
-// FN-61: the module's 285 blocks through the real pipeline and set; 1 = pass.
-static int enc_selftest_locked(char *line, size_t cap) {
-    enc_kat k; memset(&k, 0, sizeof k);
+static int astc_feat_ok(const vkn_dev *d) { return fmt_feat_ok(d, VK_FORMAT_ASTC_4x4_UNORM_BLOCK) && fmt_feat_ok(d, VK_FORMAT_ASTC_4x4_SRGB_BLOCK); }
+// [bcx 3.12] ASTC HDR: the device feature enabled at creation (android/vulkan_present.cpp) and the SFLOAT format's features
+static int hdr_ok(const vkn_dev *d) { return &dm_vk_astc_hdr && dm_vk_astc_hdr > 0 && fmt_feat_ok(d, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK); }
+// One encoder self-test submission (staging: input, texels, readback) and its verdict; kind 0 = the module's 285 blocks (8 dispatches),
+// 1..3 = the kind's set (one dispatch). 1 = pass.
+static int enc_selftest_locked(int kind, VkPipeline p, char *line, size_t cap) {
+    enc_kat k; memset(&k, 0, sizeof k); k.p = p;
     const uint64_t in_cap = 64 * 1024, rgba_cap = 512 * 1024, rb_cap = 64 * 1024;
     vkn_block b;
     if (vkn_block_alloc(VKN_ARENA_STAGING, in_cap + rgba_cap + rb_cap, 16, &b)) { snprintf(line, cap, "no staging memory"); return 0; }
     size_t in_b = 0, rgba_b = 0;
     int good = 0, ran = 0, zero = 0, retries = 0;
     k.rgba_at = in_cap; k.rb_at = in_cap + rgba_cap;
-    if (vkn_shlib_bca_kat_input(b.cpu, (size_t)in_cap, &in_b, (uint8_t *)b.cpu + k.rgba_at, (size_t)rgba_cap, &rgba_b, k.push, 8, &k.nd, &k.blocks) ||
-        in_b > g_in_bytes || rgba_b > g_out_bytes || (uint64_t)k.blocks * 16 > rb_cap || (uint64_t)k.blocks * 16 > g_astc_bytes) snprintf(line, cap, "self-test does not fit");
+    const int in_bad = kind ? vkn_shlib_bca_kat_input_k(kind, b.cpu, (size_t)in_cap, &in_b, (uint8_t *)b.cpu + k.rgba_at, (size_t)rgba_cap, &rgba_b, k.push[0], &k.blocks)
+                            : vkn_shlib_bca_kat_input(b.cpu, (size_t)in_cap, &in_b, (uint8_t *)b.cpu + k.rgba_at, (size_t)rgba_cap, &rgba_b, k.push, 8, &k.nd, &k.blocks);
+    if (kind) k.nd = 1;
+    if (in_bad || in_b > g_in_bytes || rgba_b > g_out_bytes || (uint64_t)k.blocks * 16 > rb_cap || (uint64_t)k.blocks * 16 > g_astc_bytes) snprintf(line, cap, "self-test does not fit");
     else {
         k.in_b = in_b; k.rgba_b = rgba_b;
         uint8_t *rb = (uint8_t *)b.cpu + k.rb_at;
+#define ENC_CHECK() (kind ? vkn_shlib_bca_kat_check_k(kind, rb, &zero, line, cap) : vkn_shlib_bca_kat_check(rb, (uint32_t)g_cands, &zero, line, cap))
         memset(rb, 0, (size_t)k.blocks * 16);
         if (!kat_run(&b, enc_kat_rec, &k)) {
-            ran = 1; good = vkn_shlib_bca_kat_check(rb, (uint32_t)g_cands, &zero, line, cap);
+            ran = 1; good = ENC_CHECK();
             // FN-61: a result read as zeros may be a stale read: look again, then run the test once more
-            if (zero) { retries++; good = vkn_shlib_bca_kat_check(rb, (uint32_t)g_cands, &zero, line, cap); }
-            if (zero) { retries++; memset(rb, 0, (size_t)k.blocks * 16); ran = !kat_run(&b, enc_kat_rec, &k); if (ran) good = vkn_shlib_bca_kat_check(rb, (uint32_t)g_cands, &zero, line, cap); }
+            if (zero) { retries++; good = ENC_CHECK(); }
+            if (zero) { retries++; memset(rb, 0, (size_t)k.blocks * 16); ran = !kat_run(&b, enc_kat_rec, &k); if (ran) good = ENC_CHECK(); }
         } else snprintf(line, cap, "submission failed");
+#undef ENC_CHECK
     }
     vkn_block_free(&b);
-    vkn_logf("%sbc-gpu: encoder self-test ran=%d zero-retries=%d %s -> %s", good ? "" : RED, ran, retries, line, good ? "gpu" : "off (every BC texture stays RGBA8)");
+    vkn_logf("%sbc-gpu: encoder self-test%s%s ran=%d zero-retries=%d %s -> %s", good ? "" : RED, kind ? " kind " : "", kind ? (kind == 1 ? "bc4" : kind == 2 ? "bc5" : "bc6h") : "",
+             ran, retries, line, good ? "gpu" : kind ? "off (this class stays GPU-decoded, uncompressed)" : "off (every BC texture stays RGBA8)");
     return ran && good;
 }
+// The encoder's shared objects (every kind binds the same set): ASTC scratch, tables, layouts, set, module. 1 = made (once).
+static int enc_common_locked(const vkn_dev *d, char *line, size_t cap) {
+    if (g_enc_common) return g_enc_common > 0;
+    g_enc_common = -1;
+    size_t tb = 0; const uint32_t *tab = vkn_shlib_bc_blob(2, &tb); void *map = NULL;
+    VkBuffer eb[4] = {g_in, g_out, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    if (make_buffer(d, g_astc_bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_astcb, &g_astc_mem)) snprintf(line, cap, "ASTC scratch failed");
+    else if (make_buffer(d, tb, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_tab, &g_tab_mem) ||
+             vkMapMemory(d->dev, g_tab_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) snprintf(line, cap, "table buffer failed");
+    else {
+        memcpy(map, tab, tb); vkUnmapMemory(d->dev, g_tab_mem);
+        eb[2] = g_astcb; eb[3] = g_tab;
+        if (!(g_dsl_enc = make_dsl(d, 4)) || !(g_pl_enc = make_pl(d, g_dsl_enc)) || !(g_set_enc = make_set(d, g_dsl_enc, eb, 4))) snprintf(line, cap, "encoder layouts / set failed");
+        else if (!(g_mod_enc = make_module(d, 1))) snprintf(line, cap, "encoder shader module failed");
+        else g_enc_common = 1;
+    }
+    if (g_enc_common < 0) {   // the encoder's objects go (the ASTC scratch is 1/4 of a batch)
+        if (g_mod_enc) vkDestroyShaderModule(d->dev, g_mod_enc, NULL);
+        if (g_pl_enc) vkDestroyPipelineLayout(d->dev, g_pl_enc, NULL);
+        if (g_dsl_enc) vkDestroyDescriptorSetLayout(d->dev, g_dsl_enc, NULL);
+        if (g_astcb) vkDestroyBuffer(d->dev, g_astcb, NULL);
+        if (g_astc_mem) vkFreeMemory(d->dev, g_astc_mem, NULL);
+        if (g_tab) vkDestroyBuffer(d->dev, g_tab, NULL);
+        if (g_tab_mem) vkFreeMemory(d->dev, g_tab_mem, NULL);
+        g_mod_enc = VK_NULL_HANDLE; g_pl_enc = VK_NULL_HANDLE; g_dsl_enc = VK_NULL_HANDLE;
+        g_astcb = g_tab = VK_NULL_HANDLE; g_astc_mem = g_tab_mem = VK_NULL_HANDLE; g_set_enc = VK_NULL_HANDLE;   // (the set stays in the pool)
+    }
+    return g_enc_common > 0;
+}
+// The pipeline of a kind (specialization: candidates, kind) and its self-test; NULL = failed (line: why).
+static VkPipeline enc_pipe_locked(const vkn_dev *d, int kind, char *line, size_t cap) {
+    const uint32_t spec[2] = {(uint32_t)g_cands, (uint32_t)kind};
+    const uint64_t p0 = vkn_now_ns();
+    VkPipeline p = make_pipe(d, g_mod_enc, g_pl_enc, spec, 2);
+    vkn_logf("bc-gpu: encoder pipeline%s%s %s ms=%.1f (candidates %d, scratch %.1f MB)", kind ? " kind " : "", kind ? (kind == 1 ? "bc4" : kind == 2 ? "bc5" : "bc6h") : "",
+             p ? "ok" : "failed", (vkn_now_ns() - p0) / 1e6, g_cands, g_astc_bytes / 1048576.0);
+    if (!p) { snprintf(line, cap, "encoder pipeline failed"); return VK_NULL_HANDLE; }
+    if (!enc_selftest_locked(kind, p, line, cap)) { vkDestroyPipeline(d->dev, p, NULL); return VK_NULL_HANDLE; }
+    return p;
+}
+static const char *const k_off[VKN_BCAK_N] = {"DM_GFX_BC_ASTC=0", "DM_GFX_BC_ASTC=auto on Qualcomm (this path only runs simulated here; =1 forces)",
+    "VK_FORMAT_ASTC_4x4 lacks sampled / linear filter / transfer features", "encoder", "family", "shape", "image format properties", "no ASTC form (signed)",
+    "class switch =2 (GPU decode only)", "no ASTC HDR (VK_EXT_texture_compression_astc_hdr feature / ASTC_4x4_SFLOAT features)"};
 static void astc_decide_locked(void) {
     if (g_astc_st) return;
     const uint64_t t0 = vkn_now_ns();
@@ -302,44 +374,12 @@ static void astc_decide_locked(void) {
     else if (!vkn_shlib_bca_kat_input || !vkn_shlib_bca_kat_check || !vkn_shlib_bca_flags || !vkn_shlib_bca_shape || !vkn_shlib_bc_blob(1, NULL) || !vkn_shlib_bc_blob(2, NULL)) {
         off = VKN_BCAK_ENC; snprintf(line, sizeof line, "no encoder doors in this build");
     } else {
-        size_t tb = 0; const uint32_t *tab = vkn_shlib_bc_blob(2, &tb); void *map = NULL;
-        VkBuffer eb[4] = {g_in, g_out, VK_NULL_HANDLE, VK_NULL_HANDLE};
         off = VKN_BCAK_ENC;
-        if (make_buffer(d, g_astc_bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g_astcb, &g_astc_mem)) snprintf(line, sizeof line, "ASTC scratch failed");
-        else if (make_buffer(d, tb, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_tab, &g_tab_mem) ||
-                 vkMapMemory(d->dev, g_tab_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) snprintf(line, sizeof line, "table buffer failed");
-        else {
-            memcpy(map, tab, tb); vkUnmapMemory(d->dev, g_tab_mem);
-            eb[2] = g_astcb; eb[3] = g_tab;
-            const uint32_t spec = (uint32_t)g_cands;
-            if (!(g_dsl_enc = make_dsl(d, 4)) || !(g_pl_enc = make_pl(d, g_dsl_enc)) || !(g_set_enc = make_set(d, g_dsl_enc, eb, 4))) snprintf(line, sizeof line, "encoder layouts / set failed");
-            else if (!(g_mod_enc = make_module(d, 1))) snprintf(line, sizeof line, "encoder shader module failed");
-            else {
-                const uint64_t p0 = vkn_now_ns();
-                g_enc = make_pipe(d, g_mod_enc, g_pl_enc, &spec, 1);
-                vkn_logf("bc-gpu: encoder pipeline %s ms=%.1f (candidates %d, scratch %.1f MB)", g_enc ? "ok" : "failed", (vkn_now_ns() - p0) / 1e6, g_cands, g_astc_bytes / 1048576.0);
-                if (!g_enc) snprintf(line, sizeof line, "encoder pipeline failed");
-                else if (enc_selftest_locked(line, sizeof line)) off = -1;
-            }
-        }
+        if (enc_common_locked(d, line, sizeof line) && (g_enc = enc_pipe_locked(d, 0, line, sizeof line))) off = -1;
         snprintf(g_st.line, sizeof g_st.line, "%s", line);
-        if (off >= 0) {   // route 2 stays off: the encoder's objects go (the ASTC scratch is 1/4 of a batch)
-            if (g_enc) vkDestroyPipeline(d->dev, g_enc, NULL);
-            if (g_mod_enc) vkDestroyShaderModule(d->dev, g_mod_enc, NULL);
-            if (g_pl_enc) vkDestroyPipelineLayout(d->dev, g_pl_enc, NULL);
-            if (g_dsl_enc) vkDestroyDescriptorSetLayout(d->dev, g_dsl_enc, NULL);
-            if (g_astcb) vkDestroyBuffer(d->dev, g_astcb, NULL);
-            if (g_astc_mem) vkFreeMemory(d->dev, g_astc_mem, NULL);
-            if (g_tab) vkDestroyBuffer(d->dev, g_tab, NULL);
-            if (g_tab_mem) vkFreeMemory(d->dev, g_tab_mem, NULL);
-            g_enc = VK_NULL_HANDLE; g_mod_enc = VK_NULL_HANDLE; g_pl_enc = VK_NULL_HANDLE; g_dsl_enc = VK_NULL_HANDLE;
-            g_astcb = g_tab = VK_NULL_HANDLE; g_astc_mem = g_tab_mem = VK_NULL_HANDLE; g_set_enc = VK_NULL_HANDLE;   // (the set stays in the pool)
-        }
     }
     g_astc_st = off < 0 ? 1 : -1; g_astc_off = off < 0 ? 0 : off;
-    g_st.astc = g_astc_st; g_st.astc_off = g_astc_off;
-    static const char *const k_off[VKN_BCAK_N] = {"DM_GFX_BC_ASTC=0", "DM_GFX_BC_ASTC=auto on Qualcomm (this path only runs simulated here; =1 forces)",
-        "VK_FORMAT_ASTC_4x4 lacks sampled / linear filter / transfer features", "encoder", "family", "shape", "image format properties"};
+    g_st.astc = g_astc_st; g_st.astc_off = g_astc_off; g_st.kst[0] = g_astc_st; g_st.koff[0] = g_astc_off; snprintf(g_st.kline[0], sizeof g_st.kline[0], "%s", g_st.line);
     if (off < 0) vkn_logf("bc-gpu: route 2 on: BC1 / BC2 / BC3 / BC7 without the pack stored as ASTC 4x4 (GPU decode + GPU encode, DM_GFX_BC_ASTC=%s)", g_astc_mode == 2 ? "1" : "auto");
     else vkn_logf("bc-gpu: route 2 off (%s%s%s): GPU-decoded BC stays RGBA8", k_off[off], line[0] ? ": " : "", line);
     if (pc_note) {
@@ -348,26 +388,66 @@ static void astc_decide_locked(void) {
     }
     cnt(&g_st.prep_ns, vkn_now_ns() - t0);
 }
+// [bcx 3.12] kinds 1..3 (BC4 -> ASTC L, BC5 -> ASTC LA, unsigned BC6H -> ASTC HDR), decided at the first texture of the class
+static void kind_decide_locked(int kind) {
+    if (kind < 1 || kind >= VKN_BCC_N || g_kst[kind]) return;
+    static const char *const names[VKN_BCC_N] = {"", "BC4 -> ASTC 4x4 L", "BC5 -> ASTC 4x4 LA", "BC6H -> ASTC 4x4 HDR"};
+    const uint64_t t0 = vkn_now_ns();
+    const vkn_dev *d = vkn_device();
+    char line[200] = "";
+    int off = -1;
+    const int sw = kind == VKN_BCC_BC6H ? g_sw6 : g_sw45;
+    if (!g_astc_mode) off = VKN_BCAK_OFF;
+    else if (g_astc_mode == 1 && d && d->props.vendorID == 0x5143) off = VKN_BCAK_QCOM;
+    else if (sw != 1) off = VKN_BCAK_SWITCH;
+    else if (!d) off = VKN_BCAK_FEAT;
+    else if (kind == VKN_BCC_BC6H ? !hdr_ok(d) : !fmt_feat_ok(d, VK_FORMAT_ASTC_4x4_UNORM_BLOCK)) off = kind == VKN_BCC_BC6H ? VKN_BCAK_HDR : VKN_BCAK_FEAT;
+    else if (!vkn_shlib_bca_kat_input_k || !vkn_shlib_bca_kat_check_k || !vkn_shlib_bca_kind || !vkn_shlib_bca_shape || !vkn_shlib_bc_blob(1, NULL) || !vkn_shlib_bc_blob(2, NULL)) {
+        off = VKN_BCAK_ENC; snprintf(line, sizeof line, "no encoder doors in this build");
+    } else {
+        off = VKN_BCAK_ENC;
+        if (enc_common_locked(d, line, sizeof line) && (g_enck[kind] = enc_pipe_locked(d, kind, line, sizeof line))) off = -1;
+    }
+    g_kst[kind] = off < 0 ? 1 : -1; g_koff[kind] = off < 0 ? 0 : off;
+    g_st.kst[kind] = g_kst[kind]; g_st.koff[kind] = g_koff[kind]; snprintf(g_st.kline[kind], sizeof g_st.kline[kind], "%s", line);
+    if (off < 0) vkn_logf("bc-gpu: route 2 on for %s (GPU decode + GPU encode, DM_GFX_BC_ASTC=%s, %s=1)", names[kind], g_astc_mode == 2 ? "1" : "auto",
+                          kind == VKN_BCC_BC6H ? "DM_GFX_BC_ASTC_BC6H" : "DM_GFX_BC_ASTC_BC45");
+    else vkn_logf("%sbc-gpu: route 2 off for %s (%s%s%s): this class stays GPU-decoded (%s)", off == VKN_BCAK_ENC ? RED : "", names[kind], k_off[off], line[0] ? ": " : "", line,
+                  kind == VKN_BCC_BC4 ? "R8" : kind == VKN_BCC_BC5 ? "RG8" : "RGBA16F");
+    cnt(&g_st.prep_ns, vkn_now_ns() - t0);
+}
 static int family_ok_locked(int f) {
     static const uint32_t lin[5] = {0x41, 0x42, 0x43, 0x44, 0x4d}, srgb[5] = {0x45, 0x46, 0x47, 0x48, 0x4e};
     return f >= 0 && f < 5 && decode_pipe_locked(lin[f]) && decode_pipe_locked(srgb[f]);
+}
+// image bytes of a 2D-like texture of 4x4 blocks (block_b a block) / of texels (texel_b a texel), every level and layer
+static uint64_t img_bytes(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, uint32_t block_b, uint32_t texel_b) {
+    uint64_t n = 0;
+    for (uint32_t l = 0; l < levels && l < 32; l++) {
+        const uint32_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+        n += block_b ? (uint64_t)((lw + 3) / 4) * ((lh + 3) / 4) * block_b : (uint64_t)lw * lh * texel_b;
+    }
+    return n * (layers ? layers : 1);
 }
 
 int vkn_bcgpu_route(uint32_t nvn, uint32_t target, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, uint32_t samples, int storage, int *why) {
     int dummy; if (!why) why = &dummy;
     int r = VKN_BCG_NONE, kept = -1;
+    const int cls = bc_class(nvn);
     pthread_mutex_lock(&g_mu);
     if (!prepare_locked()) *why = g_why_dev;
-    else if (!rgba8_fmt(nvn)) *why = VKN_BCGW_FMT;
+    else if (cls < 0 || (cls > 0 && !vkn_shlib_bc_dec_opt)) *why = VKN_BCGW_FMT;   // (BC4 / BC5 SNORM; a build without the [bcx] doors: BC4 / BC5 / BC6H)
+    else if (cls > 0 && (cls == VKN_BCC_BC6H ? g_sw6 : g_sw45) == 0) *why = VKN_BCGW_SWITCH;
     else if (samples > 1 || !(target == 1 || target == 4 || target == 8 || target == 9)) *why = VKN_BCGW_SHAPE;   // 2D, 2D array, cube, cube array
     else if (!decode_pipe_locked(nvn)) *why = VKN_BCGW_PIPE;
     else {
         r = VKN_BCG_RGBA8;
-        astc_decide_locked();
-        if (g_astc_st < 0) kept = g_astc_off;
-        else if (!family_ok_locked(family(nvn))) kept = VKN_BCAK_FAMILY;
-        else if (vkn_shlib_bca_shape(nvn, (int)target, w, h, levels, layers, (int)samples, storage, g_vt)) kept = VKN_BCAK_SHAPE;
-        else {
+        const int kind = cls == 0 ? 0 : vkn_shlib_bca_kind ? vkn_shlib_bca_kind(nvn) : -1;
+        if (kind < 0) kept = VKN_BCAK_KIND;
+        else if (kind == 0) { astc_decide_locked(); if (g_astc_st < 0) kept = g_astc_off; else if (!family_ok_locked(family(nvn))) kept = VKN_BCAK_FAMILY; }
+        else { kind_decide_locked(kind); if (g_kst[kind] < 0) kept = g_koff[kind]; }
+        if (kept < 0 && vkn_shlib_bca_shape(nvn, (int)target, w, h, levels, layers, (int)samples, storage, g_vt)) kept = VKN_BCAK_SHAPE;
+        if (kept < 0) {
             const vkn_dev *d = vkn_device(); VkImageFormatProperties q; memset(&q, 0, sizeof q);
             const VkImageCreateFlags fl = (target == 8 || target == 9) && w == h ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
             const VkResult qr = d ? vkGetPhysicalDeviceImageFormatProperties(d->phys, vkn_bcgpu_format(nvn, VKN_BCG_ASTC), VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -379,11 +459,14 @@ int vkn_bcgpu_route(uint32_t nvn, uint32_t target, uint32_t w, uint32_t h, uint3
     g_st.routed[r]++;
     if (r == VKN_BCG_NONE) g_st.why[*why < VKN_BCGW_N ? *why : 0]++;
     if (kept >= 0) g_st.kept[kept]++;
+    if (r == VKN_BCG_ASTC) {   // [bcx 3.12] the census by class: what route 2 stores and what route 3 would have
+        g_st.cls_astc[cls]++; g_st.cls_astc_bytes[cls] += img_bytes(w, h, levels, layers, 16, 0); g_st.cls_unc_bytes[cls] += img_bytes(w, h, levels, layers, 0, dec_bpp(nvn));
+    } else if (r == VKN_BCG_RGBA8) g_st.cls_rgba[cls]++;
     pthread_mutex_unlock(&g_mu);
     if (kept == VKN_BCAK_SHAPE || kept == VKN_BCAK_PROPS) {
         static uint32_t told;
         if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 16)
-            vkn_logf("bc-gpu: kept RGBA8 fmt=%#x target=%u %ux%u levels=%u layers=%u%s (%s)", nvn, target, w, h, levels, layers, storage ? " storage" : "",
+            vkn_logf("bc-gpu: kept %s fmt=%#x target=%u %ux%u levels=%u layers=%u%s (%s)", cls == 0 ? "RGBA8" : "decoded", nvn, target, w, h, levels, layers, storage ? " storage" : "",
                      kept == VKN_BCAK_SHAPE ? vkn_shlib_bca_shape(nvn, (int)target, w, h, levels, layers, (int)samples, storage, g_vt) : "image format properties");
     }
     return r;
@@ -396,21 +479,23 @@ typedef struct bcg_batch {
     uint64_t in_off, in_bytes;                                 // in the staging block (vkn_bcgpu_job_stage)
 } bcg_batch;
 struct vkn_bcg_job {
-    uint32_t nvn, route, bb, flags; VkPipeline dec;
+    uint32_t nvn, route, bb, flags, bpp; VkPipeline dec, enc;   // [bcx 3.12] bpp: the decoder's output bytes a texel; enc: the kind's encoder
     bcg_batch *b; uint32_t nb, cap_b;
     vkn_block blk; int staged; uint64_t ns;
 };
 vkn_bcg_job *vkn_bcgpu_job_new(uint32_t nvn, int route) {
-    if ((route != VKN_BCG_ASTC && route != VKN_BCG_RGBA8) || !rgba8_fmt(nvn)) return NULL;
+    const int cls = bc_class(nvn);
+    if ((route != VKN_BCG_ASTC && route != VKN_BCG_RGBA8) || cls < 0) return NULL;
     pthread_mutex_lock(&g_mu);
     const int i = (int)(nvn - 0x41);
     VkPipeline dec = g_ok && g_pipe_st[i] == 1 ? g_pipe[i] : VK_NULL_HANDLE;
-    const int enc_ok = route != VKN_BCG_ASTC || (g_astc_st > 0 && g_enc);
+    const int kind = cls == 0 ? 0 : vkn_shlib_bca_kind ? vkn_shlib_bca_kind(nvn) : -1;   // [bcx 3.12]
+    VkPipeline enc = route != VKN_BCG_ASTC ? VK_NULL_HANDLE : kind == 0 ? (g_astc_st > 0 ? g_enc : VK_NULL_HANDLE) : kind > 0 && g_kst[kind] > 0 ? g_enck[kind] : VK_NULL_HANDLE;
     pthread_mutex_unlock(&g_mu);
-    if (!dec || !enc_ok) return NULL;
+    if (!dec || (route == VKN_BCG_ASTC && !enc)) return NULL;
     vkn_bcg_job *j = (vkn_bcg_job *)calloc(1, sizeof *j); if (!j) return NULL;
-    j->nvn = nvn; j->route = (uint32_t)route; j->bb = block_bytes(nvn); j->dec = dec;
-    j->flags = route == VKN_BCG_ASTC && vkn_shlib_bca_flags ? vkn_shlib_bca_flags(nvn) : 0;
+    j->nvn = nvn; j->route = (uint32_t)route; j->bb = block_bytes(nvn); j->dec = dec; j->enc = enc; j->bpp = dec_bpp(nvn);
+    j->flags = route == VKN_BCG_ASTC && kind == 0 && vkn_shlib_bca_flags ? vkn_shlib_bca_flags(nvn) : 0;
     return j;
 }
 static uint64_t al16(uint64_t n) { return (n + 15) & ~15ull; }
@@ -428,7 +513,7 @@ static bcg_batch *batch_for(vkn_bcg_job *j, uint64_t raw_n, uint64_t out_n, uint
 }
 static int add_region(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *src, uint64_t pitch,
                       uint32_t bx, uint32_t by) {
-    const uint64_t row = (uint64_t)bx * j->bb, raw_n = row * by, out_n = (uint64_t)bx * by * 64;
+    const uint64_t row = (uint64_t)bx * j->bb, raw_n = row * by, out_n = (uint64_t)bx * by * 16 * j->bpp;
     bcg_batch *b = batch_for(j, raw_n, out_n, bx * by); if (!b) return -1;
     if (b->nr == b->cap_r) {
         const uint32_t nc = b->cap_r ? 2 * b->cap_r : 8;
@@ -446,9 +531,9 @@ static int add_region(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t x
     memset(b->raw + b->raw_bytes, 0, (size_t)(raw_at - b->raw_bytes));
     for (uint32_t r = 0; r < by; r++) memcpy(b->raw + raw_at + r * row, src + r * pitch, (size_t)row);
     // xbg_bc_gpu.h XbgBcGpuBatch region words: first block, blocks x, blocks a slice, blocks y, input word of its first block (moved past the
-    // table at staging), output word of its first pixel, output words per pixel row (RGBA8: blocks x * 4), block count
+    // table at staging), output word of its first pixel, output words per pixel row (blocks x * bytes a texel: RGBA8 blocks x * 4), block count
     uint32_t *t = b->tab + 8 * b->nr;
-    t[0] = b->blocks; t[1] = bx; t[2] = bx * by; t[3] = by; t[4] = (uint32_t)(raw_at / 4); t[5] = (uint32_t)(out_at / 4); t[6] = bx * 4; t[7] = bx * by;
+    t[0] = b->blocks; t[1] = bx; t[2] = bx * by; t[3] = by; t[4] = (uint32_t)(raw_at / 4); t[5] = (uint32_t)(out_at / 4); t[6] = bx * j->bpp; t[7] = bx * by;
     VkBufferImageCopy *c = &b->c[b->nr];
     memset(c, 0, sizeof *c);
     // RGBA8: the decoder's output (rows padded to whole blocks); ASTC: the encoder's blocks, block g of the batch at 16 * g (tight rows)
@@ -463,9 +548,9 @@ int vkn_bcgpu_job_add(vkn_bcg_job *j, uint32_t level, uint32_t layer, uint32_t x
     if (!j || !blocks || !w || !h || (x & 3) || (y & 3)) return -1;
     const uint64_t t0 = vkn_now_ns();
     const uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
-    if (pitch < (uint64_t)bx * j->bb || (uint64_t)bx * 64 > g_out_bytes) return -1;
+    if (pitch < (uint64_t)bx * j->bb || (uint64_t)bx * 16 * j->bpp > g_out_bytes) return -1;
     // a rectangle bigger than a batch: bands of block rows (each band a region of its own; the last one may be short)
-    uint32_t band = (uint32_t)(g_out_bytes / ((uint64_t)bx * 64)); if (band > by) band = by;
+    uint32_t band = (uint32_t)(g_out_bytes / ((uint64_t)bx * 16 * j->bpp)); if (band > by) band = by;
     const uint32_t astc_rows = (uint32_t)(g_astc_bytes / ((uint64_t)bx * 16)); if (band > astc_rows) band = astc_rows;
     if (!band) return -1;
     for (uint32_t r = 0; r < by; r += band) {
@@ -499,7 +584,7 @@ void vkn_bcgpu_job_record(VkCommandBuffer cb, vkn_bcg_job *j, VkImage img) {
     if (!j || !j->staged || !cb || !img) return;
     for (uint32_t i = 0; i < j->nb; i++) {
         const bcg_batch *b = &j->b[i];
-        const uint32_t push_d[4] = {b->nr, b->blocks, 4, j->bb / 4};
+        const uint32_t push_d[4] = {b->nr, b->blocks, j->bpp, j->bb / 4};
         full_barrier(cb);   // the scratch: every earlier batch (any command buffer, earlier in queue order) is done with it
         const VkBufferCopy c = {j->blk.off + b->in_off, 0, b->in_bytes}; vkCmdCopyBuffer(cb, j->blk.buf, g_in, 1, &c);
         full_barrier(cb);
@@ -510,7 +595,7 @@ void vkn_bcgpu_job_record(VkCommandBuffer cb, vkn_bcg_job *j, VkImage img) {
         full_barrier(cb);
         if (j->route == VKN_BCG_ASTC) {
             const uint32_t push_e[4] = {b->nr, 0, b->blocks, j->flags};
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_enc);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, j->enc);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_enc, 0, 1, &g_set_enc, 0, NULL);
             vkCmdPushConstants(cb, g_pl_enc, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_e);
             vkCmdDispatch(cb, (b->blocks + 63) / 64, 1, 1);
@@ -538,7 +623,7 @@ void vkn_bcgpu_get_stats(vkn_bcgpu_stats *s) {
 void vkn_bcgpu_reset(void) {
     pthread_mutex_lock(&g_mu);
     destroy_locked();
-    g_tried = g_ok = g_why_dev = 0; g_astc_st = g_astc_off = 0;
+    g_tried = g_ok = g_why_dev = 0; g_astc_st = g_astc_off = 0; g_enc_common = 0;
     memset(&g_st, 0, sizeof g_st);
     pthread_mutex_unlock(&g_mu);
 }
