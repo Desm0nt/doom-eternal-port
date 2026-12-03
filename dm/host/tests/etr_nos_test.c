@@ -56,6 +56,8 @@ static void tlr_setup(int i, uint32_t handle) {
     uint8_t *tlr = g_tlr[i]; *(uint8_t **)(tlr + 0x1f8) = tlr + 0x400; *(uint32_t *)(tlr + 0x400 + 0x1b0) = handle;
     pthread_setspecific(g_keytlr, tlr);
 }
+void dm_call_on_stack(uint64_t sp, void (*fn)(void *), void *arg) { (void)sp; fn(arg); abort(); }   // [relmods] HLE-06 thread-exit-hoststack (entry.S; x86 hosts never record a host sp: fn on this stack)
+void pc_note(const char *id, int applied, const char *fmt, ...) { (void)id; (void)applied; (void)fmt; }   // [relmods] hle_pc.c
 void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) {
     (void)entry; (void)sp;
     garg_t *a = (garg_t *)(uintptr_t)arg;

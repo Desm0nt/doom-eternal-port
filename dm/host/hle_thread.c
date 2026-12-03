@@ -65,6 +65,7 @@ typedef struct event { int signaled; int refs; } event_t;
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    uint64_t host_sp;          // [DOOM] sp of the host pthread stack when thread_main entered the guest (0 = none, e.g. the main thread): thread_exit runs there
     uint64_t own_stack;        // [ETERNAL 1.1 27.11] DM_VK_NATIVE_DIRECT=1: runs on its pthread stack (the game's stack + 1 MiB); the game's stack size, ~0 = not known
     _Atomic int vcore, vlast;  // [ETERNAL] emulated current core while running (-1 blocked / not started) and the last one (vcore_enter);
                                // [6.1 3.12] atomic: dm_nos_wait_begin / _end move it without G (DM_NATIVE_OS_FAST)
@@ -1114,6 +1115,12 @@ static void *thread_main(void *p) {
         dm_thread_enter(t->entry, t->arg, (sp - 256) & ~(uintptr_t)15);
     }
 #endif
+#if defined(__aarch64__)
+    // [DOOM] issues #12/#20: remember where this pthread's own 1 MiB stack stands before leaving it for the guest stack. Nothing
+    // below this sp is live once dm_thread_enter has switched (thread_main never resumes), so thread_exit can run the host-side
+    // teardown there instead of on the guest's small stack
+    { uint64_t hsp; __asm__ volatile("mov %0, sp" : "=r"(hsp)); t->host_sp = hsp; }
+#endif
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // 不返回：客体须经 ExitThread 退出 | Does not return: the guest must exit through ExitThread
     die("客体线程入口返回");
 }
@@ -1125,10 +1132,26 @@ static void thr_free(thr_t *t) {   // 持 G；从全部线程链摘下并释放 
 }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
 static void wake_sync_waiters_obj(const void *obj);
+// [DOOM] issues #12/#20 (Samsung S23+, Android 17): pthread_exit used to run on the guest thread's own stack, which Horizon code
+// sizes small because the real kernel runs SVCs on a kernel stack. bionic's thread teardown there (key destructors, stack unmap)
+// ran into the guard page below it: SIGSEGV at pc=libc.so+0x8ac44 with the fault address next to sp, backtrace svc_dispatch ->
+// gate_dispatch -> the bl pthread_exit in svc_thread. thread_exit now switches to the saved host pthread stack (host_sp) first and
+// does the whole teardown there; nothing on the guest stack (the dm_gate frame, the SVC regs) is used again. The guest may
+// also free or reuse that stack as soon as it sees the thread exited, which used to race with pthread_exit still running on it.
+// x18 (bionic's shadow call stack) is the host's: the gate never loads the guest's x18, so it stays valid across the switch.
+extern void dm_call_on_stack(uint64_t sp, void (*fn)(void *), void *arg) __attribute__((noreturn));   // entry.S
+static void thread_exit_body(void *p) __attribute__((noreturn));
 static void thread_exit(thr_t *t) {
+    uint64_t hsp = t->host_sp;   // t stays valid here: it is freed only once it is both exited and closed
+    if (hsp) dm_call_on_stack(hsp, thread_exit_body, t);
+    thread_exit_body(t);         // no saved host stack (the main thread runs on its host stack anyway)
+}
+static void thread_exit_body(void *p) {
+    thr_t *t = p;
     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
     // 这里不打日志：退出发生在客体线程自己的栈上（有的只有十几 KiB），带浮点的 printf 会把栈撑爆（真机冒烟：LibcurlResolver 退出时 SIGBUS，回溯 fprintf → __dtoa）。时刻只记下来，现场导出时再打
     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
+    { void pc_note(const char *, int, const char *, ...); if (t->host_sp) pc_note("thread-exit-hoststack", 1, "guest threads exit on their host pthread stack, first %#x; HLE-06", t->handle); }   // [pc] on the host stack here
     G_LOCK();
     t->exited = 1;
 #ifdef DM_GAME_ETERNAL
