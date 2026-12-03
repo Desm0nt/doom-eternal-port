@@ -782,5 +782,8 @@ else echo "etr_vkn_taalite_test: FAILED"; grep -E "FAIL|DIFFERS|INVALID|BUILD" $
 # interpreter: the same bits), the driver side on the mock (plain, ASan, TSan), spirv-val
 if B=$B/gext WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_vkn_gext_test.sh") > $B/out_etr_vkn_gext.txt 2>&1; then echo "etr_vkn_gext_test: $(grep -E '^etr_vkn_gext_test rc' $B/out_etr_vkn_gext.txt)"
 else echo "etr_vkn_gext_test: FAILED"; grep -E "FAIL|differs|INVALID|BUILD" $B/out_etr_vkn_gext.txt | head -20; rc=1; fi
+# [6.8 3.12] etr_gfast_test.sh: DM_GAME_FAST (hle_etr_gfast.c: stub words, modes, live A/B) + DM_GAME_PCPROF (hle_etr_gprof.c: codes, frame walk); plain, ASan, TSan
+if B=$B/gfast WT="$WT" bash <(tr -d '' < "$WT/dm/host/tests/etr_gfast_test.sh") > $B/out_etr_gfast.txt 2>&1; then grep -E "^etr_gfast_test|^game_hot" $B/out_etr_gfast.txt
+else echo "etr_gfast_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_gfast.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc
