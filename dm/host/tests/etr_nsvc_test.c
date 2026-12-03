@@ -9,6 +9,7 @@
 //          (no lost wake-up), then both direct; the emulated core counts back to the main thread alone; the census counts the direct
 //          SVCs apart from the gate ones (gate SVCs of those numbers: only the ones made through svc_dispatch) and prints its lines;
 //          the shape check on the real sdk.patched.bin (argv[2], optional): the 10 wrappers pass, the profiler copies do not.
+//          [Р28] hle_svc.c's job watch: dm_jw_unhold (the held span taken out of a job wait), dm_guest_clock_frozen.
 //   det  - DM_DETCLOCK=1000000: a SleepThread(5 ms) and a WaitSynchronization(timeout 5 ms) on another thread, direct and through the
 //          gate, do not end while the guest clock is frozen (frames ticked meanwhile) and end after the thaw - the same both ways.
 //   hold - the pause-menu hold (freeze reason 3): a direct SleepThread ends during the hold as through the gate (as before: the hold
@@ -63,6 +64,8 @@ int dm_thread_vrun(int c);
 void guest_clock_freeze_for(int reason, int on);
 void guest_clock_read_wait(void);
 void dm_guest_frame_tick(void);
+uint64_t dm_jw_unhold(uint64_t tick, uint64_t h0, uint64_t h1);   // hle_svc.c [Р28]
+int dm_guest_clock_frozen(void);
 int dm_detclock_enabled(void);
 
 // one SVC both ways
@@ -219,6 +222,11 @@ static void mode_eq(const char *img_path) {
     uint64_t back = 0; for (int i = 0; i < 4; i++) back |= (uint64_t)((w[i] >> 5) & 0xFFFF) << (16 * i);
     CHECK(back == to && (w[0] & 0xFF80001F) == 0xD2800010 && (w[1] & 0xFFE0001F) == 0xF2A00010 && (w[2] & 0xFFE0001F) == 0xF2C00010 && (w[3] & 0xFFE0001F) == 0xF2E00010 && w[4] == 0xD61F0200,
           "movz / movk x16 / br x16 words (%#llx)", (unsigned long long)back);
+    // [Р28] the job watch's held span: a wait that began before a hold moves on by it, one that began inside counts from its end
+    CHECK(dm_jw_unhold(0, 100, 200) == 0 && dm_jw_unhold(50, 100, 200) == 150 && dm_jw_unhold(150, 100, 200) == 200 && dm_jw_unhold(100, 100, 200) == 200 &&
+          dm_jw_unhold(250, 100, 200) == 250 && dm_jw_unhold(50, 200, 200) == 50, "dm_jw_unhold");
+    CHECK(!dm_guest_clock_frozen(), "not frozen"); guest_clock_freeze_for(2, 1); CHECK(dm_guest_clock_frozen(), "frozen (keyboard)"); guest_clock_freeze_for(2, 0);
+    CHECK(!dm_guest_clock_frozen(), "thawed");
     CHECK(dm_nsvc_branch(0x1000, 0x800) == 0x17FFFE00 && dm_nsvc_branch(0x1000, 0x1010) == 0x14000004, "b encoding");
 }
 
