@@ -33,6 +33,7 @@
 #include "nvn_dirty.h"
 #include "nvn_present.h"   // [7.3б] the present service (nvn_present.c)
 #include "../tex/nvn_deswizzle.h"
+#include "../../host/dm_cpu.h"   // [DOOM] LSE or ARMv8.0 thunks (GitHub issue #10)
 #ifdef DM_GAME_DOOM
 #include "../vulkan/engine/xbg_draw_plan.h"   // xbg_draw_call record (OP_X_DRAW_CALL)
 #endif
@@ -65,9 +66,12 @@ typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
 nvn_slot_t nvn_slot[NVN_NFUNC];                 // 跳板按 i*16 访问，布局不可改 | The thunk accesses it by i*16; the layout must not change
 _Static_assert(sizeof(nvn_slot_t) == 16, "跳板按 16 字节步长寻址");
 extern void *nvn_thunk[NVN_NFUNC];
+// [DOOM] The same thunks without LSE (plain counter) for ARMv8.0 cores; nvn_lookup picks the table (dm_cpu_lse(), host/dm_cpu.h)
+extern void *nvn_thunk_v80[NVN_NFUNC];
 extern const char *nvn_names[NVN_NFUNC];
 extern void nvn_unimpl_entry(void);
 extern void nvn_prof_entry(void);
+extern void nvn_prof_entry_v80(void);    // [DOOM] DM_NVN_PROF wrapper with an LL/SC add instead of stadd (nvn_entry.S)
 void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF：计时包装调用的真实现 | DM_NVN_PROF: the real implementation called by the timing wrapper
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF：各函数累计耗时（cntvct 计数） | DM_NVN_PROF: cumulative time of each function (cntvct counts)
 static uint8_t g_unimpl_seen[NVN_NFUNC];
@@ -250,16 +254,22 @@ static void *nvn_lookup_hle(const char *name) {
 #ifdef DM_GAME_DOOM
     nvn_count_start();
 #endif
+    // [DOOM] LSE phones get the same thunk addresses as before; ARMv8.0 cores (no HWCAP_ATOMICS) the stadd-free set
+    // [relmods 3.12, port-common lse-select manual merge] Eternal: the table is chosen here, after the trace / big-stack wrapping above
+    // (both thunk sets jump through the same slots) and before route B's direct entries and k_et_nvn below
+    void *const *tab = dm_cpu_lse() ? nvn_thunk : nvn_thunk_v80;
+    { static int said; if (!said++) LOG("[nvn] thunks: %s", tab == nvn_thunk ? "LSE stadd (ARMv8.1+)" : "ARMv8.0 (no LSE: plain counter)"); }
+    { void pc_note(const char *, int, const char *, ...); pc_note("lse-select", tab != nvn_thunk, "%s", tab == nvn_thunk ? "CPU has LSE: the LSE code runs unchanged" : dm_cpu_hw_lse() ? "ARMv8.0 thunks / entry / stubs, forced by DM_CPU_NOLSE" : "no LSE: ARMv8.0 thunks / entry / stubs; APP-04"); }   // [pc]
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) {
 #ifdef DM_GAME_ETERNAL
             if (etr_vkn_mode()) { void **p = nvn_impl_slot(i); etr_vkn_nvn_resolved(i, name, p, *p != (void *)nvn_unimpl_entry);   // route B (DM_VK_NATIVE != 0 only)
                 // [1.1] the game's table cell gets the function itself (a native entry of route B, as its slot holds it now); never an
                 // entry that needs the thunk's x16 (red stub, timing / trace / big-stack wrappers)
-                if (direct && etr_vkn_direct_entry && *p != (void *)nvn_unimpl_entry && *p != (void *)nvn_prof_entry && *p != (void *)nvn_trace_entry
+                if (direct && etr_vkn_direct_entry && *p != (void *)nvn_unimpl_entry && *p != (void *)nvn_prof_entry && *p != (void *)nvn_prof_entry_v80 && *p != (void *)nvn_trace_entry
                     && *p != (void *)nvn_bigstack_entry) { void *d = etr_vkn_direct_entry(i, name, p); if (d) return d; } }
 #endif
-            return nvn_thunk[i];
+            return tab[i];
         }
 #ifdef DM_GAME_ETERNAL
     for (unsigned i = 0; name && i < sizeof k_et_nvn / sizeof k_et_nvn[0]; i++) if (!strcmp(k_et_nvn[i].name, name)) return k_et_nvn[i].fn;
@@ -1583,9 +1593,11 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
     unsigned nnop = sizeof g_nops / sizeof *g_nops;
     // DM_NVN_PROF=1：已实现的函数（未实现桩与出图除外：出图含节拍等待，单独计）套计时包装，用于拆「翻译层录制期」耗时
     // DM_NVN_PROF=1: implemented functions (except unimplemented stubs and present: present includes the display-link wait and is counted separately) get a timing wrapper, used to break down the time spent in the "translation layer recording phase"
-    if (getenv("DM_NVN_PROF"))
+    if (getenv("DM_NVN_PROF")) {
+        void *prof = dm_cpu_lse() ? (void *)nvn_prof_entry : (void *)nvn_prof_entry_v80;   // [DOOM] no stadd on ARMv8.0 cores
         for (unsigned i = 0; i < NVN_NFUNC; i++)
-            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_prof_entry; }
+            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = prof; }
+    }
     LOG("[nvn] 空设备：名字 %u，已实现 %u（语义 %u + 空实现 %u），其余 %u 个接报红桩",
         NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, NVN_NFUNC - g_nsem - nnop);
 }

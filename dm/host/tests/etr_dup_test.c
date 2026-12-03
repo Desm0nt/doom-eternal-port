@@ -37,7 +37,23 @@ static void t_mode(void) {
 
 static void t_build(const char *dir) {
     uint32_t t[ETR_DUP_TC_WORDS], off[ETR_DUP_TC_N];
-    CHECK(etr_dup_tc_build(t, PAGE, BASE, FLAG, CNT, off) == ETR_DUP_TC_WORDS, "words");
+    CHECK(etr_dup_tc_build(t, PAGE, BASE, FLAG, CNT, off, 1) == ETR_DUP_TC_WORDS, "words");
+    {   // [relmods 3.12, APP-04] the ARMv8.0 form: the =2 limit count is ldr x15, [x16] / b 26 / add / str / b 15; every other word the same
+        uint32_t t8[ETR_DUP_TC_WORDS], off8[ETR_DUP_TC_N];
+        CHECK(etr_dup_tc_build(t8, PAGE, BASE, FLAG, CNT, off8, 0) == ETR_DUP_TC_WORDS, "words (ARMv8.0)");
+        for (int i = 0; i < ETR_DUP_TC_N; i++) {
+            const uint32_t *a = t + off[i], *p8 = t8 + off8[i]; int same = off8[i] == off[i], lse = 0;
+            for (int k = 0; k < 32; k++) {
+                if (!(i & 1) && (k == 13 || k == 14 || (k >= 26 && k <= 28))) continue;
+                same &= p8[k] == a[k];
+            }
+            for (int k = 0; k < 32; k++) lse += (p8[k] & 0x3f208c00u) == 0x38200000u;   // any ld<op> / st<op> (LSE)
+            CHECK(same, "ARMv8.0 tramp %d: the other words as the LSE form", i);
+            CHECK(!lse, "ARMv8.0 tramp %d: no LSE instruction", i);
+            if (!(i & 1)) CHECK(p8[13] == 0xf940020fu && tgt26(p8[14], 14) == 26 && p8[26] == 0x910005efu && p8[27] == 0xf900020fu && tgt26(p8[28], 28) == 15,
+                                "ARMv8.0 counter tramp %d: ldr x15 / b 26 / add / str / b 15", i);
+        }
+    }
     for (int i = 0; i < ETR_DUP_TC_N; i++) {
         const uint32_t *p = t + off[i]; const uint64_t site = etr_dup_tc_site[i];
         CHECK(off[i] % 2 == 0, "trampoline %d 8-aligned", i);

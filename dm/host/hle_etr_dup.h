@@ -31,8 +31,9 @@ extern const uint64_t etr_dup_tc_site[ETR_DUP_TC_N];
 extern const uint32_t etr_dup_tc_orig[ETR_DUP_TC_N][4];
 // Build the four trampolines into t (>= ETR_DUP_TC_WORDS words) at address `at`; base = the image's base, flag = the flag byte's address,
 // cnt = the verify counter's address (u64). off[i] = the word offset of trampoline i in t. Returns the words used.
+// lse: the CPU has LSE (dm_cpu_lse()); 0 = ARMv8.0 (Cortex-A53 / A57 / A72 / A73): the =2 limit count without stadd (APP-04, relmods 3.12).
 enum { ETR_DUP_TC_WORDS = 4 * 32 };
-int etr_dup_tc_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t flag, uint64_t cnt, uint32_t off[ETR_DUP_TC_N]);
+int etr_dup_tc_build(uint32_t *t, uint64_t at, uint64_t base, uint64_t flag, uint64_t cnt, uint32_t off[ETR_DUP_TC_N], int lse);
 // The entry words of window i: ldr x16, #8; br x16; .quad tramp
 void etr_dup_tc_entry(uint32_t w[4], uint64_t tramp);
 // The mode from the environment value (NULL = unset) and whether the records are dead: the flag byte to run with; *why says.
