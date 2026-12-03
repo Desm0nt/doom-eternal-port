@@ -37,7 +37,7 @@
 //               live from the gear: PaceVote.setCap -> perf_android.c JNI -> nvn_present_cap_set below (the next acquire / present).
 //   the rate    nvn_pace_limit_hz (gfx/nvn/nvn_pace.h): a whole fraction of the screen's refresh within 2 % of the limit (30 / 60 on
 //               120 Hz, 45 / 90 on the 90 Hz mode the window asks for), else the largest whole fraction below it (45 -> 40 while the panel is
-//               still at 120), DM_PRESENT_UNEVEN=1: the limit itself. The refresh: the presenter's (VK_GOOGLE_display_timing, the panel's own
+//               still at 120) only at DM_PRESENT_UNEVEN=0; default (3.12 s72) the limit itself. The refresh: the presenter's (VK_GOOGLE_display_timing, the panel's own
 //               vsync period) when it agrees with the window's display within 1 %, else the window's display (a mode switch just happened).
 //   the wait    the window's slots of the Switch semantics above (nvn_pace_present: a texture is acquired again at its slot + one period),
 //               but on our own clock (CLOCK_MONOTONIC) and our own sleep (clock_nanosleep to the absolute time): no HLE window, no adaptive
@@ -174,7 +174,9 @@ int etr_vkn_pace_install(void) {
         vkn_mprof_gpu_last ? "the profiler's completed frames" : "none");
     // [fps-limit 3.12] the gear's limit at the start (a live value that came first wins: the gear was saved after the start)
     { const char *ue = getenv("DM_PRESENT_UNEVEN"), *te = getenv("DM_VK_NATIVE_LIMIT_TIMING"), *le = getenv("DM_PRESENT_MAX_HZ");
-      g_uneven = ue && *ue == '1'; g_ltiming = !(te && *te == '0');
+      // [3.12 s72] default 1 (owner 3.12: «45 must show 45 even on 60 Hz»): HyperOS kept the panel at 120 under the 90 Hz request (F45t: 40.0);
+      // the limit itself on any screen (45: 3-3-2 refreshes on 120 Hz, 2-1-1 on 60 Hz, mean 22.2 ms); =0: the old even fallback (45 -> 40)
+      g_uneven = !(ue && *ue == '0'); g_ltiming = !(te && *te == '0');
       if (!atomic_load(&g_lim_live)) { const int v = lim_parse(le), was = atomic_exchange(&g_lim, v); if (v != was) atomic_fetch_add_explicit(&g_lim_gen, 1, memory_order_release); }
       const int lim = atomic_load(&g_lim);
       char lv[32]; if (lim) snprintf(lv, sizeof lv, "%d Hz", lim); else snprintf(lv, sizeof lv, "none (the default)");

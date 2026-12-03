@@ -16,7 +16,8 @@
 //   limit      30 / 60 on 120 Hz, 45 / 90 on 90 Hz, 30 on 60 Hz, recording 1 / 5 / 12 ms and a random 1..(period - 2) ms: the presents a second
 //              are the limit, and the releases (the acquire's return = the start of the next frame) are EVEN: every interval is the period
 //              to the nanosecond (spread 0), the work's jitter does not reach them
-//   fallback   45 / 90 on a 120 Hz screen (the 90 Hz mode not there): 40 / 60, even; DM_PRESENT_UNEVEN=1: 90 itself
+//   fallback   45 / 90 on a 120 Hz screen (the 90 Hz mode not there) and 45 on 60 Hz: the limit itself by default (3.12 s72);
+//              DM_PRESENT_UNEVEN=0: 40 / 60, even
 //   lslow      limit 60, recording 25 ms: 40 a second, no sleeps, every present late, the presenter's period 0 (no desired display
 //              times while the game is slower than the limit); fast again: the period comes back after 12 of 16 on time
 //   live       no limit -> 30 -> 90 (screen 90) -> 0 through nvn_present_cap_set: the rate follows at once, no wait left over from the old
@@ -266,17 +267,27 @@ static void run_limit(void) {
     etr_vkn_pace_census();
 }
 static void run_fallback(void) {
-    lsetup("45", 120); unsigned n = lrate(2 * MS, 10, 25 * MS);
+    // [3.12 s72] default: the limit itself on a screen that is not a whole multiple (owner: 45 even on 60 Hz)
+    lsetup("45", 120); unsigned n = lrate(2 * MS, 10, 22222222ull);
+    printf("limit 45 on 120 Hz (default, uneven): %u presents a second\n", n);
+    CHECK(n >= 44 && n <= 46);
+    lsetup("45", 60); n = lrate(2 * MS, 10, 22222222ull);
+    printf("limit 45 on 60 Hz (default, uneven): %u presents a second\n", n);
+    CHECK(n >= 44 && n <= 46);
+    lsetup("90", 120); n = lrate(2 * MS, 10, 11111111ull);
+    printf("limit 90 on 120 Hz (default, uneven): %u presents a second\n", n);
+    CHECK(n >= 89 && n <= 91);
+    // DM_PRESENT_UNEVEN=0: the even fallback (the largest whole fraction below)
+    lsetup("45", 120); setenv("DM_PRESENT_UNEVEN", "0", 1); etr_vkn_pace_install(); reset();
+    n = lrate(2 * MS, 10, 25 * MS);
     const uint64_t sp = lspread(25 * MS);
-    printf("limit fallback 45 on 120 Hz: %u presents a second, spread %llu ns (40, even)\n", n, (unsigned long long)sp);
+    printf("limit fallback 45 on 120 Hz, DM_PRESENT_UNEVEN=0: %u presents a second, spread %llu ns (40, even)\n", n, (unsigned long long)sp);
     CHECK(n >= 39 && n <= 41 && sp <= 1);
     etr_vkn_pace_census();
-    lsetup("90", 120); n = lrate(2 * MS, 10, 16666667ull);
+    setenv("DM_PRESENT_MAX_HZ", "90", 1); etr_vkn_pace_install(); reset();
+    n = lrate(2 * MS, 10, 16666667ull);
     CHECK(n >= 59 && n <= 61);
-    setenv("DM_PRESENT_UNEVEN", "1", 1); etr_vkn_pace_install(); reset();
-    n = lrate(2 * MS, 10, 11111111ull);
-    printf("limit fallback 90 on 120 Hz: 60; DM_PRESENT_UNEVEN=1: %u presents a second\n", n);
-    CHECK(n >= 89 && n <= 91);
+    unsetenv("DM_PRESENT_UNEVEN");
 }
 static void run_lslow(void) {
     lsetup("60", 120);
@@ -315,13 +326,14 @@ static void run_live(void) {
     etr_vkn_pace_census();
 }
 static void run_lscreen(void) {
-    lsetup("45", 120);
+    lsetup("45", 120); setenv("DM_PRESENT_UNEVEN", "0", 1); etr_vkn_pace_install(); reset();   // the even fallback until the 90 Hz mode
     const unsigned a = lrate(2 * MS, 10, 25 * MS);
     g_scr = 90;   // the 90 Hz mode granted
     const unsigned b = lrate(2 * MS, 10, 22222222ull);
     const uint64_t sp = lspread(22222222ull);
     printf("limit screen: 45 on 120 Hz %u, after the switch to 90 Hz %u presents a second (spread %llu ns)\n", a, b, (unsigned long long)sp);
     CHECK(a >= 39 && a <= 41 && b >= 44 && b <= 46 && sp <= 1);
+    unsetenv("DM_PRESENT_UNEVEN");
 }
 static void run_paced1(void) {
     setenv("DM_PRESENT_MAX_HZ", "30", 1);
