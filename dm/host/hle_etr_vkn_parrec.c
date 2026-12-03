@@ -192,7 +192,7 @@ static int core_cls(int core) { pthread_once(&g_core_once, core_classes); return
 static void aff_check(pr_chunk *c, int core);
 static void run_chunk(pr_chunk *c) {
     c->core0 = sched_getcpu(); const uint64_t c0 = thread_cpu_ns();
-    aff_check(c, c->core0);   // [5.15з] (a worker of the shading found on a little core: its mask again)
+    if (c->by > 0 && c->by == c->idx - (ETR_CTX_CHUNK0 + c->which * ETR_PR_KMAX)) aff_check(c, c->core0);   // [5.15з] (a worker of the shading found on a little core: its mask again); [jobs2] only on its own worker (never a game thread's mask)
     const uint64_t t0 = vkn_now_ns();
     if (etr_vkn_rec_chunk_start && c->rec) etr_vkn_rec_chunk_start(c->rec);   // [5.15з] (DM_VK_NATIVE_PARREC_VISBEGIN: the chunks' feedback at once)
     g_fn[c->which](&c->job, c->arg);
