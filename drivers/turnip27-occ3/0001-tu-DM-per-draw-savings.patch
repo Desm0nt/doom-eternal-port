@@ -1,0 +1,672 @@
+diff -ruN a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-10-29 04:04:50.000000000 +0300
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-11-05 21:58:03.623886500 +0300
+@@ -2401,6 +2401,16 @@
+                      dev->global_bo->iova + gb_offset(vsc_state),
+                      { .cnt = 32 });
+    }
++
++   /* [DM] TU_DM_DESC: descriptor set draw states only invalidate the sets
++    * that changed in their render pass, so drop the bindless state of every
++    * set when another context ran in between.
++    */
++   if (CHIP == A7XX && (dev->dm_opt & TU_DM_DESCMASK)) {
++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++            .cs_bindless = 0xff,
++            .gfx_bindless = 0xff,));
++   }
+ }
+ 
+ VkResult
+@@ -2425,6 +2435,21 @@
+       device->bin_preamble_bv_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+    }
+ 
++   /* [DM] TU_DM_DESC: PREAMBLE amble (executed unconditionally when switching
++    * back to this context) dropping the bindless state of every set, see
++    * tu6_emit_descriptor_sets.
++    */
++   if (device->dm_opt & TU_DM_DESCMASK) {
++      result = tu_cs_begin_sub_stream(&device->sub_cs, 8, &preamble_cs);
++      if (result != VK_SUCCESS)
++         return vk_startup_errorf(device->instance, result, "dm bindless amble");
++
++      tu_cs_emit_regs(&preamble_cs, SP_UPDATE_CNTL(A7XX,
++            .cs_bindless = 0xff,
++            .gfx_bindless = 0xff,));
++      device->dm_bindless_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
++   }
++
+    uint32_t switch_away_size = device->autotune->get_switch_away_amble_size();
+    if (switch_away_size > 0) {
+       result = tu_cs_begin_sub_stream(&device->sub_cs, switch_away_size, &preamble_cs);
+@@ -2575,6 +2600,12 @@
+       tu_cs_emit_qw(cs, dev->switch_back_amble_entry.bo->iova + dev->switch_back_amble_entry.offset);
+       tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->switch_back_amble_entry.size / sizeof(uint32_t)) |
+                         CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
++   } else if (CHIP == A7XX && dev->dm_bindless_amble_entry.size > 0) {
++      /* [DM] TU_DM_DESC: see tu_init_bin_preamble */
++      tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++      tu_cs_emit_qw(cs, dev->dm_bindless_amble_entry.bo->iova + dev->dm_bindless_amble_entry.offset);
++      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->dm_bindless_amble_entry.size / sizeof(uint32_t)) |
++                        CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
+    } else {
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+       tu_cs_emit_qw(cs, 0);
+@@ -4336,6 +4367,7 @@
+       tu_destroy_memory(cmd_buffer->device, *mem);
+    }
+    util_dynarray_fini(&cmd_buffer->msrtss_depth_temporaries);
++   util_dynarray_fini(&cmd_buffer->dm_desc_patch); /* [DM] */
+ 
+    ralloc_free(cmd_buffer->patchpoints_ctx);
+    ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
+@@ -4418,6 +4450,7 @@
+       tu_destroy_memory(cmd_buffer->device, *mem);
+    }
+    util_dynarray_clear(&cmd_buffer->msrtss_depth_temporaries);
++   util_dynarray_clear(&cmd_buffer->dm_desc_patch); /* [DM] */
+ 
+    u_trace_fini(&cmd_buffer->trace);
+    u_trace_init(&cmd_buffer->trace, &cmd_buffer->device->trace_context);
+@@ -4499,6 +4532,8 @@
+    tu_cache_init(&cmd_buffer->state.cache);
+    tu_cache_init(&cmd_buffer->state.renderpass_cache);
+    cmd_buffer->usage_flags = pBeginInfo->flags;
++   /* [DM] TU_DM_DESC: state.dm_desc was zeroed above (valid = false) */
++   util_dynarray_clear(&cmd_buffer->dm_desc_patch);
+ 
+    tu_cs_begin(&cmd_buffer->cs);
+    tu_cs_begin(&cmd_buffer->draw_cs);
+@@ -4768,11 +4803,219 @@
+ }
+ TU_GENX(tu_CmdBindIndexBuffer2KHR);
+ 
++/* [DM] TU_DM_DESC (A7XX, primary command buffers, classic descriptor sets).
++ *
++ * Default (turnip27-occ3): an emission whose bases all equal the ones last
++ * emitted for this bind point (since the command buffer / render pass began
++ * or the last vkCmdExecuteCommands) is dropped; every emission that does
++ * happen is the stock one, bases + SP_UPDATE_CNTL(bindless = 0xff), so each
++ * group stays self-contained.  This only removes re-emissions caused by
++ * vkCmdBindPipeline or by rebinding identical sets.
++ *
++ * TU_DM_DESCMASK (turnip27-occ2's "desc", now experimental and off in
++ * "all"): invalidate only the changed sets, as described below.  On DOOM
++ * Eternal / Adreno 750 it gave white patches on alpha-tested objects, a light
++ * rectangle in the sky and flickering menu text, while the same build with
++ * desc off rendered correctly.  By the Vulkan rules below the descriptor
++ * memory does not change, so the per-set meaning of the SP_UPDATE_CNTL
++ * bindless bits is the likely wrong assumption: no upstream Mesa path ever
++ * writes anything but all ones there (fd6 0x1f, tu 0x1f/0xff), so per-set
++ * invalidation is untested on hardware.
++ *
++ * Original TU_DM_DESCMASK design notes:
++ *
++ * Stock Turnip ends every descriptor set emission with
++ * SP_UPDATE_CNTL(gfx_bindless = 0xff), which drops the bindless descriptor
++ * state of all 8 sets, so a draw that only rebinds dynamic offsets (a new
++ * reserved-set copy) also refetches every texture/sampler/UBO descriptor of
++ * the sets that did not move.  Here only the sets whose base can differ from
++ * what the hardware last used get invalidated:
++ *
++ * - Descriptor memory of a bound set is immutable while the command buffer
++ *   executes: vkUpdateDescriptorSets/vkFreeDescriptorSets on a set used by a
++ *   recorded command buffer invalidate it, UPDATE_AFTER_BIND updates must
++ *   happen before submission, and UPDATE_UNUSED_WHILE_PENDING only touches
++ *   descriptors this command buffer does not use.  Push descriptors and the
++ *   reserved dynamic set get new sub_cs memory (a new base) every time.  So
++ *   inside one command buffer, a set whose base did not change needs no
++ *   invalidation.  Descriptor buffers (GPU-writable) turn this off for the
++ *   rest of the command buffer (tracker->disabled).
++ * - Across command buffers the memory behind an unchanged base may have been
++ *   rewritten (UPDATE_AFTER_BIND between submissions, recycled sub_cs BOs), so
++ *   the first emission of a command buffer, of a render pass and the one
++ *   after vkCmdExecuteCommands invalidate everything (tracker->valid false).
++ * - Graphics sets are draw-state groups, executed lazily at the next draw:
++ *   the CP skips the groups of zero-instance draws and, in GMEM, of draws
++ *   that are not visible in the bin, and draw_cs is replayed for the binning
++ *   pass and every tile.  A group's mask is therefore not "changed since the
++ *   previous group" but the union of every set that changed anywhere in the
++ *   render pass, patched into all of the pass' groups when it ends
++ *   (tu_dm_desc_end_segment).  The first emission of a pass also writes the
++ *   bases and a full invalidation inline into draw_cs, which runs at the
++ *   start of every bin and of the binning pass whatever the CP skips.
++ * - Compute sets are written inline into cmd->cs (no groups, nothing
++ *   skipped): the mask is exactly the sets that changed since the last
++ *   emission.
++ * - Context switches: a PREAMBLE amble and the bin restore preambles
++ *   invalidate every set when another context ran in between
++ *   (tu_init_bin_preamble, tu_emit_bin_preamble).
++ * - An emission whose bases are all unchanged (vkCmdBindPipeline marks the
++ *   sets dirty) emits nothing: the group already set holds the same bases.
++ *
++ * Blits and clears never write the bindless bases (only this function does)
++ * and their own SP_UPDATE_CNTL only drops state, which is always safe.
++ */
++static inline bool
++tu_dm_desc_on(struct tu_cmd_buffer *cmd, VkPipelineBindPoint bind_point)
++{
++   return (cmd->device->dm_opt & TU_DM_DESC) &&
++          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++          !cmd->state.dm_desc[bind_point].disabled;
++}
++
++/* Start of a render pass instance / after vkCmdExecuteCommands. */
++static void
++tu_dm_desc_reset(struct tu_cmd_buffer *cmd)
++{
++   if (!(cmd->device->dm_opt & TU_DM_DESC))
++      return;
++   for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
++      cmd->state.dm_desc[i].valid = false;
++   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_COMPUTE_DESC_SETS;
++}
++
++/* End of a render pass instance (also a suspending one) / command buffer:
++ * give every graphics group of the pass the pass' union mask.
++ */
++template <chip CHIP>
++static void
++tu_dm_desc_end_segment(struct tu_cmd_buffer *cmd)
++{
++   struct tu_dm_desc_track *t =
++      &cmd->state.dm_desc[VK_PIPELINE_BIND_POINT_GRAPHICS];
++   if (cmd->dm_desc_patch.size) {
++      const uint32_t value = (uint32_t)
++         SP_UPDATE_CNTL(CHIP, .gfx_bindless = t->union_mask & 0xff).value;
++      util_dynarray_foreach (&cmd->dm_desc_patch, uint32_t *, p)
++         **p = value;
++      util_dynarray_clear(&cmd->dm_desc_patch);
++   }
++   t->union_mask = 0;
++   t->valid = false;
++}
++
++template <chip CHIP>
++static void
++tu_dm_emit_bindless_bases(struct tu_cs *cs, uint32_t sp_bindless_base_reg,
++                          const struct tu_descriptor_state *ds,
++                          int reserved_set_idx)
++{
++   if (ds->max_sets_bound > 0) {
++      tu_cs_emit_pkt4(cs, sp_bindless_base_reg, 2 * ds->max_sets_bound);
++      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(ds->set_iova),
++                       2 * ds->max_sets_bound);
++   }
++   if (ds->max_dynamic_offset_size) {
++      tu_cs_emit_pkt4(cs, sp_bindless_base_reg + reserved_set_idx * 2, 2);
++      tu_cs_emit_qw(cs, ds->set_iova[reserved_set_idx]);
++   }
++}
++
++template <chip CHIP>
++static void
++tu_dm_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++                           VkPipelineBindPoint bind_point)
++{
++   struct tu_descriptor_state *ds = tu_get_descriptors_state(cmd, bind_point);
++   struct tu_dm_desc_track *t = &cmd->state.dm_desc[bind_point];
++   const bool gfx = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
++   const int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
++
++   uint32_t written = BITFIELD_MASK(ds->max_sets_bound);
++   if (ds->max_dynamic_offset_size) {
++      assert(reserved_set_idx >= 0); /* reserved set must be bound */
++      written |= BIT(reserved_set_idx);
++   }
++
++   uint32_t changed = 0;
++   if (t->valid) {
++      u_foreach_bit (i, written) {
++         if (!(t->written & BIT(i)) || t->iova[i] != ds->set_iova[i])
++            changed |= BIT(i);
++      }
++      if (!changed && written == t->written)
++         return; /* same bases as the group / registers already set */
++   }
++
++   const uint32_t sp_bindless_base_reg = gfx ?
++      __SP_GFX_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg :
++      __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
++   /* TU_DM_DESCMASK (experimental, broken on Eternal): only the changed
++    * sets.  Default TU_DM_DESC: every emission that happens is the stock
++    * one (full invalidation, a self-contained group); only emissions with
++    * nothing changed are dropped. */
++   const bool partial = cmd->device->dm_opt & TU_DM_DESCMASK;
++   const uint32_t mask = (partial && t->valid) ? (changed & 0xff) : 0xff;
++
++   struct tu_cs *cs, state_cs;
++   if (gfx) {
++      if (partial && !t->valid) {
++         /* first emission of the pass: bases + full invalidation inline,
++          * executed at the start of every bin and of the binning pass */
++         tu_dm_emit_bindless_bases<CHIP>(&cmd->draw_cs, sp_bindless_base_reg,
++                                         ds, reserved_set_idx);
++         tu_cs_emit_regs(&cmd->draw_cs, SP_UPDATE_CNTL(CHIP,
++               .gfx_bindless = 0xff,));
++      }
++      unsigned bindless_pkt_size = ds->max_sets_bound ?
++         1 + 2 * ds->max_sets_bound : 0;
++      cmd->state.desc_sets =
++         tu_cs_draw_state(&cmd->sub_cs, &state_cs,
++                          2 + bindless_pkt_size +
++                          (ds->max_dynamic_offset_size ? 3 : 0));
++      cs = &state_cs;
++   } else {
++      cs = &cmd->cs;
++   }
++
++   tu_dm_emit_bindless_bases<CHIP>(cs, sp_bindless_base_reg, ds,
++                                   reserved_set_idx);
++
++   const struct tu_reg_value update = SP_UPDATE_CNTL(CHIP,
++      .cs_bindless = gfx ? 0u : mask,
++      .gfx_bindless = gfx ? mask : 0u,
++   );
++   tu_cs_emit_pkt4(cs, update.reg, 1);
++   uint32_t *update_value = cs->cur;
++   tu_cs_emit(cs, (uint32_t) update.value);
++
++   if (gfx) {
++      if (partial && t->valid) {
++         t->union_mask |= changed;
++         util_dynarray_append(&cmd->dm_desc_patch, update_value);
++      }
++      assert(cs->cur == cs->end); /* validate draw state size */
++      if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++         tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);
++         tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
++      }
++   }
++
++   memcpy(t->iova, ds->set_iova, sizeof(t->iova));
++   t->written = written;
++   t->valid = true;
++}
++
+ template <chip CHIP>
+ static void
+ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+                          VkPipelineBindPoint bind_point)
+ {
++   if (CHIP == A7XX && tu_dm_desc_on(cmd, bind_point)) {
++      tu_dm_emit_descriptor_sets<CHIP>(cmd, bind_point);
++      return;
++   }
++
+    struct tu_descriptor_state *descriptors_state =
+       tu_get_descriptors_state(cmd, bind_point);
+    uint32_t sp_bindless_base_reg, hlsq_bindless_base_reg;
+@@ -5058,6 +5301,10 @@
+    struct tu_descriptor_state *descriptors_state =
+       tu_get_descriptors_state(cmd, bind_point);
+ 
++   /* [DM] TU_DM_DESC: descriptor buffers are GPU-writable, keep the full
++    * invalidation for the rest of this command buffer */
++   cmd->state.dm_desc[bind_point].disabled = true;
++
+    descriptors_state->max_sets_bound = MAX2(descriptors_state->max_sets_bound,
+                                             info->firstSet + info->setCount);
+ 
+@@ -5112,6 +5359,10 @@
+    struct tu_descriptor_state *descriptors_state =
+       tu_get_descriptors_state(cmd, bind_point);
+ 
++   /* [DM] TU_DM_DESC: descriptor buffer path, see
++    * tu_set_descriptor_buffer_offsets */
++   cmd->state.dm_desc[bind_point].disabled = true;
++
+    descriptors_state->max_sets_bound =
+       MAX2(descriptors_state->max_sets_bound, info->set + 1);
+ 
+@@ -5449,6 +5700,10 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+ 
++   /* [DM] TU_DM_DESC: patch the groups of a pass left open (suspending) */
++   if (CHIP == A7XX)
++      tu_dm_desc_end_segment<CHIP>(cmd_buffer);
++
+    /* We currently flush CCU at the end of the command buffer, like
+     * what the blob does. There's implicit synchronization around every
+     * vkQueueSubmit, but the kernel only flushes the UCHE, and we don't
+@@ -6705,6 +6960,9 @@
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
++   /* [DM] TU_DM_DESC: the secondaries wrote bindless bases we do not track */
++   tu_dm_desc_reset(cmd);
++   cmd->state.dm_lrz_shadow_size = 0; /* [DM] TU_DM_LRZ */
+ 
+    if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
+       /* After a secondary command buffer is executed, LRZ is not valid
+@@ -7163,6 +7421,11 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   /* [DM] TU_DM_DESC: a new segment (bases + full invalidation inline);
++    * TU_DM_LRZ: the pass re-emits all draw states */
++   tu_dm_desc_reset(cmd);
++   cmd->state.dm_lrz_shadow_size = 0;
++
+    if (TU_DEBUG(DYNAMIC)) {
+       vk_common_CmdBeginRenderPass2(commandBuffer, pRenderPassBegin,
+                                     pSubpassBeginInfo);
+@@ -7305,6 +7568,10 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   /* [DM] see tu_CmdBeginRenderPass2 */
++   tu_dm_desc_reset(cmd);
++   cmd->state.dm_lrz_shadow_size = 0;
++
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+ 
+@@ -8785,11 +9052,46 @@
+                       (cmd->device->physical_device->info->props.lrz_track_quirk ? 2 : 0) +
+                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
+ 
++      const struct tu_draw_state prev_lrz = cmd->state.lrz_and_depth_plane_state;
+       cmd->state.lrz_and_depth_plane_state =
+          tu_cs_draw_state(&cmd->sub_cs, &cs, size);
+       tu6_update_simplified_stencil_state(cmd);
+       tu6_emit_lrz<CHIP>(cmd, &cs);
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
++
++      /* [DM] TU_DM_LRZ: occlusion query begin/end (and pipeline binds) mark
++       * LRZ dirty for every draw although the registers rarely change.  When
++       * the new group's dwords equal the group the CP already has, keep that
++       * one: re-executing identical register writes is a no-op.  The CPU-side
++       * LRZ tracking above still ran.  The shadow is dropped whenever all
++       * draw states get re-emitted from scratch (render pass start,
++       * vkCmdExecuteCommands).
++       */
++      if (CHIP == A7XX && (cmd->device->dm_opt & TU_DM_LRZ) &&
++          !(dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++         /* the whole group the CP executes (size dwords) */
++         const uint32_t n = cs.end - cs.start;
++         if (n <= ARRAY_SIZE(cmd->state.dm_lrz_shadow)) {
++            if (cmd->state.dm_lrz_shadow_size == n && prev_lrz.size == n &&
++                !memcmp(cmd->state.dm_lrz_shadow, cs.start, n * 4)) {
++               cmd->state.lrz_and_depth_plane_state = prev_lrz;
++               dirty_lrz = false;
++            } else {
++               memcpy(cmd->state.dm_lrz_shadow, cs.start, n * 4);
++               cmd->state.dm_lrz_shadow_size = n;
++            }
++         } else {
++            cmd->state.dm_lrz_shadow_size = 0;
++         }
++      } else if (CHIP == A7XX && (cmd->device->dm_opt & TU_DM_LRZ)) {
++         const uint32_t n = cs.end - cs.start;
++         if (n <= ARRAY_SIZE(cmd->state.dm_lrz_shadow)) {
++            memcpy(cmd->state.dm_lrz_shadow, cs.start, n * 4);
++            cmd->state.dm_lrz_shadow_size = n;
++         } else {
++            cmd->state.dm_lrz_shadow_size = 0;
++         }
++      }
+    }
+ 
+    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+@@ -10400,6 +10702,9 @@
+       return;
+    }
+ 
++   /* [DM] TU_DM_DESC: give the pass' groups its union mask */
++   TU_CALLX(cmd_buffer->device, tu_dm_desc_end_segment)(cmd_buffer);
++
+    const VkRenderPassFragmentDensityMapOffsetEndInfoEXT *fdm_offset_info =
+       vk_find_struct_const(pSubpassEndInfo->pNext,
+                            RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT);
+@@ -10438,6 +10743,10 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+ 
++   /* [DM] TU_DM_DESC: give the pass' groups its union mask (a resuming pass
++    * starts a new segment in tu_CmdBeginRendering) */
++   TU_CALLX(cmd_buffer->device, tu_dm_desc_end_segment)(cmd_buffer);
++
+    if (cmd_buffer->state.suspending) {
+       cmd_buffer->state.suspended_pass.lrz = cmd_buffer->state.lrz;
+       cmd_buffer->state.suspended_pass.lrz_write_disabled = cmd_buffer->state.rp.lrz_write_disabled;
+diff -ruN a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h	2026-10-29 04:04:50.000000000 +0300
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h	2026-11-05 11:13:52.616581000 +0300
+@@ -61,6 +61,24 @@
+    uint32_t max_dynamic_offset_size;
+ };
+ 
++/* [DM] TU_DM_DESC: what the last tu6_emit_descriptor_sets of a bind point
++ * wrote, see tu6_emit_descriptor_sets.  Lives in tu_cmd_state, so it is
++ * zeroed (valid = false) at every vkBeginCommandBuffer.
++ */
++struct tu_dm_desc_track
++{
++   uint64_t iova[MAX_SETS];
++   /* bit i: the last emission wrote the base of set i */
++   uint32_t written;
++   /* graphics: sets whose base changed since the render pass started */
++   uint32_t union_mask;
++   /* false: the next emission is the first of a command buffer / render pass
++    * (or follows vkCmdExecuteCommands) and invalidates every set */
++   bool valid;
++   /* set by the descriptor buffer path: always invalidate every set */
++   bool disabled;
++};
++
+ enum tu_cmd_dirty_bits
+ {
+    TU_CMD_DIRTY_VERTEX_BUFFERS = BIT(0),
+@@ -323,6 +341,10 @@
+    bool has_prim_generated_query_in_rp;
+    bool has_vtx_stats_query_in_rp;
+    bool has_zpass_done_sample_count_write_in_rp;
++   /* [DM] TU_DM_OCC / TU_DM_CCU: the render pass epilogue already got its
++    * single WFI / FD_CCU_INVALIDATE_DEPTH for the occlusion query ends */
++   bool dm_occ_epilogue_wfi;
++   bool dm_occ_epilogue_ccu;
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
+    bool lrz_disable_for_next_rp;
+@@ -650,6 +672,14 @@
+ 
+    bool occlusion_query_may_be_running;
+ 
++   /* [DM] TU_DM_DESC trackers, indexed by VkPipelineBindPoint (0 graphics,
++    * 1 compute) */
++   struct tu_dm_desc_track dm_desc[MAX_BIND_POINTS];
++
++   /* [DM] TU_DM_LRZ: dwords of the last emitted LRZ + depth plane group */
++   uint32_t dm_lrz_shadow[16];
++   uint32_t dm_lrz_shadow_size;
++
+    bool trace_draws_enabled;
+    enum tu_pipeline_type trace_draws_pipeline_type;
+ 
+@@ -716,6 +746,11 @@
+    void *patchpoints_ctx;
+    struct util_dynarray fdm_bin_patchpoints;
+ 
++   /* [DM] TU_DM_DESC: uint32_t * to the SP_UPDATE_CNTL value dwords of the
++    * graphics descriptor set draw states of the current render pass,
++    * rewritten with the pass' union mask when it ends */
++   struct util_dynarray dm_desc_patch;
++
+    struct tu_vis_stream_patchpoint vis_stream_count_patchpoint;
+    struct util_dynarray vis_stream_patchpoints;
+    struct util_dynarray vis_stream_bos;
+diff -ruN a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc	2026-10-29 04:04:50.000000000 +0300
++++ b/src/freedreno/vulkan/tu_device.cc	2026-11-05 21:57:35.161982700 +0300
+@@ -2821,6 +2821,38 @@
+    }
+ }
+ 
++/* [DM] TU_DM_OPT: getenv() first, then the Android property
++ * debug.mesa.tu.dm.opt (os_get_option).  Unset/empty = TU_DM_OPT_DEFAULT.
++ */
++uint32_t
++tu_dm_opt_parse(void)
++{
++   const char *s = os_get_option("TU_DM_OPT");
++   if (!s || !*s)
++      return TU_DM_OPT_DEFAULT;
++   if (s[0] >= '0' && s[0] <= '9')
++      return (uint32_t) strtoul(s, NULL, 0) & TU_DM_VALID;
++
++   static const struct { const char *name; uint32_t bits; } names[] = {
++      { "desc", TU_DM_DESC }, { "occ", TU_DM_OCC }, { "ccu", TU_DM_CCU },
++      { "lrz", TU_DM_LRZ }, { "descmask", TU_DM_DESC | TU_DM_DESCMASK },
++      { "all", TU_DM_ALL }, { "none", 0 },
++   };
++   uint32_t bits = 0;
++   const char *p = s;
++   while (*p) {
++      size_t n = strcspn(p, ",:; ");
++      for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
++         if (strlen(names[i].name) == n && !strncmp(p, names[i].name, n))
++            bits |= names[i].bits;
++      }
++      p += n;
++      if (*p)
++         p++;
++   }
++   return bits;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+@@ -2851,6 +2883,18 @@
+    if (!device)
+       return vk_startup_errorf(physical_device->instance, VK_ERROR_OUT_OF_HOST_MEMORY, "OOM");
+ 
++   device->dm_opt = tu_dm_opt_parse();
++   /* The [DM] paths are written and checked for A7XX only. */
++   if (fd_dev_gen(&physical_device->dev_id) != 7)
++      device->dm_opt = 0;
++   if (!(device->dm_opt & TU_DM_DESC))
++      device->dm_opt &= ~TU_DM_DESCMASK;
++   mesa_logi("tu: [DM] TU_DM_OPT=0x%x (desc=%u occ=%u ccu=%u lrz=%u descmask=%u; build default 0x%x)",
++             device->dm_opt, !!(device->dm_opt & TU_DM_DESC),
++             !!(device->dm_opt & TU_DM_OCC), !!(device->dm_opt & TU_DM_CCU),
++             !!(device->dm_opt & TU_DM_LRZ), !!(device->dm_opt & TU_DM_DESCMASK),
++             (unsigned) TU_DM_OPT_DEFAULT);
++
+    struct vk_device_dispatch_table dispatch_table;
+    bool override_initial_entrypoints = true;
+ 
+diff -ruN a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h	2026-10-29 04:04:50.000000000 +0300
++++ b/src/freedreno/vulkan/tu_device.h	2026-11-05 21:57:35.160908100 +0300
+@@ -309,6 +309,39 @@
+ 
+ struct tu_virtio_device;
+ 
++/* [DM] TU_DM_OPT bits (comma list: desc,occ,ccu,lrz | all | none | number) */
++enum tu_dm_opt_bits {
++   /* descriptor sets: an emission whose bindless bases all equal the last
++    * emitted ones (vkCmdBindPipeline, rebinding the same sets) emits nothing;
++    * any change still ends with the stock full SP_UPDATE_CNTL invalidation
++    * (A7XX, primary command buffers, classic sets) */
++   TU_DM_DESC = 1u << 0,
++   /* occlusion query end inside a render pass: no CP_WAIT_FOR_IDLE per
++    * query, one WFI per render pass epilogue before the availability writes */
++   TU_DM_OCC = 1u << 1,
++   /* one FD_CCU_INVALIDATE_DEPTH per render pass epilogue instead of one per
++    * occlusion query end */
++   TU_DM_CCU = 1u << 2,
++   /* LRZ + depth plane draw state: not re-emitted when its dwords equal the
++    * last emitted group's (occlusion query begin/end dirty it every draw) */
++   TU_DM_LRZ = 1u << 3,
++   /* EXPERIMENTAL, BROKEN on DOOM Eternal (Adreno 750, 2026-11-05: white
++    * alpha-tested patches, sky rectangle, flickering menu text): with
++    * TU_DM_DESC, invalidate only the bindless sets whose base changed
++    * (union per render pass, inline prologue, preemption amble).  Kept for
++    * diagnosis only; not part of "all". */
++   TU_DM_DESCMASK = 1u << 4,
++   TU_DM_ALL = 0xfu,
++   TU_DM_VALID = 0x1fu,
++};
++
++#ifndef TU_DM_OPT_DEFAULT
++#define TU_DM_OPT_DEFAULT TU_DM_ALL
++#endif
++
++uint32_t
++tu_dm_opt_parse(void);
++
+ struct tu_device
+ {
+    struct vk_device vk;
+@@ -445,6 +478,14 @@
+ 
+    struct tu_cs_entry switch_away_amble_entry, switch_back_amble_entry;
+ 
++   /* [DM] DOOM Eternal port per-draw savings (TU_DM_OPT, see tu_dm_opt_parse).
++    * dm_opt is fixed at device creation; dm_bindless_amble_entry is the
++    * PREAMBLE amble (run on every switch back to this context) that drops the
++    * bindless descriptor state of every set when TU_DM_DESC is on.
++    */
++   uint32_t dm_opt;
++   struct tu_cs_entry dm_bindless_amble_entry;
++
+    struct tu_bo *vis_stream_bo;
+    mtx_t vis_stream_mtx;
+ 
+diff -ruN a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+--- a/src/freedreno/vulkan/tu_query_pool.cc	2026-10-29 04:04:50.000000000 +0300
++++ b/src/freedreno/vulkan/tu_query_pool.cc	2026-11-05 11:16:42.961527600 +0300
+@@ -1586,7 +1586,26 @@
+                                        .write_accum_sample_count_diff = true).value);
+       tu_cs_emit_qw(cs, begin_iova);
+ 
+-      emit_counter_barrier<CHIP>(cs);
++      /* [DM] TU_DM_OCC: inside a render pass the accumulation above is done
++       * by the RB in order with the rest of the pipeline (the next begin of
++       * the same slot in the next bin comes after it); the WFI per query
++       * end only orders it before CP reads.  The only CP reads of the slot
++       * (vkCmdCopyQueryPoolResults, vkCmdResetQueryPool) and the host's
++       * availability polling all follow the availability write, which for a
++       * query ended in a render pass is in the pass epilogue, run once after
++       * every bin.  So one WFI at the head of the epilogue, before the first
++       * availability write, gives the same ordering as one per query.
++       * Outside a render pass the per-query WFI stays.
++       */
++      const bool dm_occ = CHIP == A7XX && pass &&
++         (cmdbuf->device->dm_opt & TU_DM_OCC) &&
++         cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      if (!dm_occ) {
++         emit_counter_barrier<CHIP>(cs);
++      } else if (!cmdbuf->state.rp.dm_occ_epilogue_wfi) {
++         tu_cs_emit_wfi(epilogue_cs);
++         cmdbuf->state.rp.dm_occ_epilogue_wfi = true;
++      }
+ 
+       if (cmdbuf->device->physical_device->info->props.has_generic_clear) {
+          /* If the next renderpass uses the same depth attachment, clears it
+@@ -1594,8 +1613,19 @@
+           * are apparently invalidated by CCU_INVALIDATE_DEPTH.
+           * See dEQP-VK.fragment_operations.early_fragment.sample_count_early_fragment_tests_depth_*
+           */
+-         tu_emit_event_write<CHIP>(cmdbuf, epilogue_cs,
+-                                   FD_CCU_INVALIDATE_DEPTH);
++         /* [DM] TU_DM_CCU: in a render pass this goes to the epilogue, after
++          * every bin; one invalidation there covers all of the pass' query
++          * ends (nothing between them in the epilogue touches depth).
++          */
++         const bool dm_ccu = CHIP == A7XX && pass &&
++            (cmdbuf->device->dm_opt & TU_DM_CCU) &&
++            cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++         if (!dm_ccu || !cmdbuf->state.rp.dm_occ_epilogue_ccu) {
++            tu_emit_event_write<CHIP>(cmdbuf, epilogue_cs,
++                                      FD_CCU_INVALIDATE_DEPTH);
++            if (dm_ccu)
++               cmdbuf->state.rp.dm_occ_epilogue_ccu = true;
++         }
+       }
+    }
+ 

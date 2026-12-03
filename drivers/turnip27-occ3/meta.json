@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "Mesa Turnip v27.0.0-20261029 dm occ3",
+  "description": "Own build of Mesa main git 1c3a936 + tools/turnip_build/patches/0001 (A7XX): descriptor set re-emissions with unchanged bases dropped (changed ones keep the full bindless invalidation), occlusion query ends without a WFI each (one per render pass epilogue), one CCU depth invalidate per pass, LRZ group not re-emitted when unchanged. TU_DM_OPT=none|desc,occ,ccu,lrz (default all = 0xf); descmask (0x10) = the per-set invalidation of occ2, broken on Eternal, diagnosis only.",
+  "author": "The412Banner recipe; built by tools/turnip_build",
+  "packageVersion": "1",
+  "vendor": "Mesa",
+  "driverVersion": "Vulkan 1.4.366",
+  "minApi": 28,
+  "libraryName": "libvulkan_freedreno.so"
+}

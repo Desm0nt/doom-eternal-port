@@ -64,6 +64,9 @@ if(DM_GAME STREQUAL "doom" OR DM_GAME STREQUAL "eternal")
   endif()
   message(STATUS "DM_WITH_HLE_NVN=${DM_WITH_HLE_NVN} (DM_GAME=${DM_GAME})")
   # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
+  if(NOT DM_GEN_DIR AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/libadrenotools/CMakeLists.txt)
+    get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../work/gen ABSOLUTE)   # public repository: <repository>/work/gen
+  endif()
   if(NOT DM_GEN_DIR)
     get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../work/gen-doom ABSOLUTE)
   endif()
@@ -216,7 +219,13 @@ target_compile_options(dmcore PUBLIC $<$<COMPILE_LANGUAGE:C>:${DM_CFLAGS} -std=g
 # libadrenotools (BSD-2, third_party/libadrenotools); its hook libraries are packaged next to libdm.so (tools/build_apk.ps1).
 set(BUILD_SHARED_LIBS_SAVED ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
-add_subdirectory(${DM_PATH_ROOT}/../third_party/libadrenotools ${CMAKE_CURRENT_BINARY_DIR}/adrenotools)
+# the public repository keeps it at <repository>/third_party (git submodule); the development tree one folder up
+if(EXISTS ${DM_PATH_ROOT}/third_party/libadrenotools/CMakeLists.txt)
+  set(DM_ADRENOTOOLS_DIR ${DM_PATH_ROOT}/third_party/libadrenotools)
+else()
+  set(DM_ADRENOTOOLS_DIR ${DM_PATH_ROOT}/../third_party/libadrenotools)
+endif()
+add_subdirectory(${DM_ADRENOTOOLS_DIR} ${CMAKE_CURRENT_BINARY_DIR}/adrenotools)
 if(DM_GAME_DOOM)
   # [DOOM] zlib-ng 2.3.3 (zlib license, third_party/zlib-ng, third_party/README.md): NEON inflate for the game's zlib 1.2.3
   # (host/hle_zlib.c, DM_ZLIB_FAST; DOOM and DOOM Eternal). Native zng_* API (ZLIB_COMPAT OFF), so nothing clashes with the system

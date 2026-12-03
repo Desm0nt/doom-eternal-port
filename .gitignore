@@ -1,0 +1,56 @@
+# DOOM Eternal Mobile: everything local stays out of Git -- build trees, logs, the player's game files and everything made from them
+# (ExeFS, patched modules, RomFS, shaders, the prepared phone folder), console keys, drivers, validation layers, the private
+# Python / .NET / NuGet runtime that setup installs, and the built APKs (dist/).
+/work/
+/dist/
+/tools/.runtime/
+/put-game-files-here/*
+!/put-game-files-here/README.txt
+__pycache__/
+*.pyc
+.DS_Store
+# Android build outputs and local configuration
+dm/android/local.properties
+dm/android/local.env
+dm/android/.gradle/
+dm/android/build/
+dm/android/app/build/
+dm/android/.kotlin/
+dm/android/app/.cxx/
+dm/android/.cxx/
+local.properties
+dm/gfx/tools/dmsh_xlate_*/bin/
+dm/gfx/tools/dmsh_xlate_*/obj/
+# signing material
+*.keystore
+*.jks
+*.p12
+*.pfx
+# packages, game files and anything derived from them
+*.apk
+*.aab
+*.idsig
+*.so
+*.nsp
+*.nsz
+*.nca
+*.ncz
+*.xci
+*.xcz
+*.nso
+*.npdm
+*.xgs
+*.spv
+*.patched.bin
+*.raw
+*.resources
+*.streamdb
+*.pindex
+*.bik
+*.keys
+prod.keys
+title.keys
+dev.keys
+*.tik
+*.log
+*.pftrace
