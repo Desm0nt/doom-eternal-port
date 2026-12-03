@@ -259,16 +259,21 @@ static void register_gates(module_t *m, const char *dir) {
     int ng = 0;
     // [6.3] the counter-read blocks (cntpct / cntvct) of this module, for DM_NATIVE_TIME (hle_ntime.c)
     static uint64_t tret[1024]; static int treg[1024]; int nt = 0;
+    // [6.2] the svc blocks of this module, for DM_NATIVE_SVC (hle_nsvc.c): return point, svc address, number
+    static uint64_t sret[1024], sorig[1024]; static int snum[1024]; int ns = 0;
     if (f) {
         unsigned long ret, orig; char kind[16]; int arg;
         while (fgets(line, sizeof line, f))
             if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) {
                 gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++;
                 if ((!strcmp(kind, "cntpct") || !strcmp(kind, "cntvct")) && nt < 1024) { tret[nt] = (uint64_t)m->base + ret; treg[nt++] = arg; }
+                if (!strcmp(kind, "svc") && ns < 1024) { sret[ns] = (uint64_t)m->base + ret; sorig[ns] = (uint64_t)m->base + orig; snum[ns++] = arg; }
             }
         fclose(f);
     }
     { void dm_ntime_patch_gates(const char *mod, const uint64_t *ret, const int *reg, int n); dm_ntime_patch_gates(m->name, tret, treg, nt); }
+    { void dm_nsvc_patch_gates(const char *mod, const uint64_t *ret, const uint64_t *orig, const int *num, int n) __attribute__((weak));   // (weak: t_loader_weak)
+      if (dm_nsvc_patch_gates) dm_nsvc_patch_gates(m->name, sret, sorig, snum, ns); }
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, (unsigned long)(unsigned)g_key18, (unsigned long)(unsigned)g_keytls, (unsigned long)(unsigned)g_keytlr, (unsigned long)(unsigned)g_keygate);   // 同上：bionic 的 pthread_key_t 是 int | as above: bionic pthread_key_t is int
 }
 

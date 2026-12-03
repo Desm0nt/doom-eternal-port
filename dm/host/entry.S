@@ -189,6 +189,82 @@ _dm_tick_bench_ret:
     ldp x29, x30, [sp], #32
     ret
 
+// 6) [ETERNAL 6.2, 3.12] dm_svcd_plain / dm_svcd_out32 + 8 * N (N = the SVC number 0..127): DM_NATIVE_SVC (hle_nsvc.c). An SDK svc
+//    wrapper whose gate block was rewritten to "movz / movk x16 = here; br x16" arrives here exactly as if the wrapper itself had been
+//    called: x0..x7 = its arguments, lr = its caller, sp = the caller's sp. These are AAPCS functions (the wrappers are, to their
+//    callers): a regs[32] frame gets x0..x8, zeros for x9..x18, x19..x28 (read only: thr_yield signs them), the guest's x29 and the
+//    caller's lr (regs[30]: last_lr, the timeline's site); dm_svc_direct(n, regs) runs the gate's handler; x0..x7 come back from
+//    regs[0..7]. plain = "svc #n; ret". out32 = "str x0, [sp, #-16]!; svc #n; ldr x2, [sp]; str w1, [x2]; add sp, sp, #16; ret": the
+//    pointer in x0 is kept in regs[31] and the SVC's w1 stored through it, x0 = the result. Callee-saved registers are the C function's
+//    to keep; nothing else is restored (no vector / flag / FPCR state: an AAPCS call does not keep it either). Frame record at [sp].
+.macro DM_SVCD_SAVE
+    sub sp, sp, #272
+    stp x29, x30, [sp, #248]           // regs[29] = the guest's x29, regs[30] = the caller's lr
+    stp x29, x30, [sp]                 // frame record
+    mov x29, sp
+    stp x0, x1, [sp, #16]
+    stp x2, x3, [sp, #32]
+    stp x4, x5, [sp, #48]
+    stp x6, x7, [sp, #64]
+    stp x8, xzr, [sp, #80]
+    stp xzr, xzr, [sp, #96]
+    stp xzr, xzr, [sp, #112]
+    stp xzr, xzr, [sp, #128]
+    stp xzr, xzr, [sp, #144]
+    stp xzr, x19, [sp, #160]
+    stp x20, x21, [sp, #176]
+    stp x22, x23, [sp, #192]
+    stp x24, x25, [sp, #208]
+    stp x26, x27, [sp, #224]
+    str x28, [sp, #240]
+.endm
+    .globl _dm_svcd_plain
+    .p2align 3
+_dm_svcd_plain:
+    .set k, 0
+    .rept 128
+    movz w9, #k
+    b _dm_svcd_common_plain
+    .set k, k + 1
+    .endr
+    .globl _dm_svcd_out32
+    .p2align 3
+_dm_svcd_out32:
+    .set k, 0
+    .rept 128
+    movz w9, #k
+    b _dm_svcd_common_out32
+    .set k, k + 1
+    .endr
+    .p2align 2
+_dm_svcd_common_plain:
+    DM_SVCD_SAVE
+    str xzr, [sp, #264]
+    mov w0, w9
+    add x1, sp, #16
+    bl _dm_svc_direct
+    ldp x0, x1, [sp, #16]
+    ldp x2, x3, [sp, #32]
+    ldp x4, x5, [sp, #48]
+    ldp x6, x7, [sp, #64]
+    ldp x29, x30, [sp]
+    add sp, sp, #272
+    ret
+    .p2align 2
+_dm_svcd_common_out32:
+    DM_SVCD_SAVE
+    str x0, [sp, #264]                 // regs[31] = the out pointer
+    mov w0, w9
+    add x1, sp, #16
+    bl _dm_svc_direct
+    ldr x2, [sp, #264]
+    ldr w1, [sp, #24]                  // the SVC's w1
+    str w1, [x2]
+    ldr x0, [sp, #16]
+    ldp x29, x30, [sp]
+    add sp, sp, #272
+    ret
+
 // 3) dm_thread_enter(entry, arg, sp)：客体线程起点。切到 SDK 给的客体栈，x0 = 参数调入口；
 //    Horizon 线程须经 ExitThread 退出，入口返回即报错。
 // 3) dm_thread_enter(entry, arg, sp): guest thread start. Switch to the guest stack given by the SDK and call entry with x0 = argument;

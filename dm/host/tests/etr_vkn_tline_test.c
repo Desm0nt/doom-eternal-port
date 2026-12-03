@@ -5,6 +5,10 @@
 //   overlap   (the audit's model) recording 0.5..35, GPU 35..62, the present returns at once, next frame at 40: overlap ~21.5, verdict
 //             "overlap", period 40;
 //   off       DM_VK_NATIVE_TIMELINE=0: every hook does nothing.
+//   gidle     [gidle 3.12] DM_VK_NATIVE_GPUIDLE: the GPU between frames cut into its parts - the present reaching the GPU 0.2 ms after the
+//             frame's end, waiting 0.1, working 0.4, the next head reached 0.5 later (submitted in time: the driver), its drain 0.4 = gap 1.6;
+//             then the head submitted 0.3 ms after the GPU was free (0.3 of the 0.5 the CPU's, 0.2 the submit -> CP latency); a calibrated
+//             clock and, without it, the submits' bound (the shortest submit -> CP counts as 0: the CPU's share grows by it).
 // The GPU clock runs 1 s behind the CPU clock (the offset bound must find it). Plain, ASan and TSan (etr_vkn_test.sh).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -59,7 +63,7 @@ static void run_frame(void) {
     etr_tl_present_at(ser[12], tf + 120000, t0 + (uint64_t)(g_m.pres_ret * MS));
     // the GPU: submit 1 runs gpu_ms - 0.3, submit 2 0.3 right after it (on the GPU's clock, 1 s behind)
     const uint64_t gb = t0 + (uint64_t)(g_m.gpu_start * MS) - GPU_BEHIND, ge1 = gb + (uint64_t)((g_m.gpu_ms - 0.3) * MS);
-    const vkn_mtf_stamp s1 = {ser[11], tf, gb, ge1, 12, 0}, s2 = {ser[12], tf + 100000, ge1, ge1 + 300000, 1, 1};
+    const vkn_mtf_stamp s1 = {ser[11], tf, gb, ge1, 12, 0, 0}, s2 = {ser[12], tf + 100000, ge1, ge1 + 300000, 1, 1, 0};
     etr_tl_feed_stamp(&s1); etr_tl_feed_stamp(&s2);
     if (g_gapw) {   // [Р7] the frame thread after its flush: an nn::os event 12..15, a SyncWait 15..16, a sleep 16..16.5 (ms from the frame start)
         etr_tl_guest_wait(ETR_TL_W_OS, 4, 1ull << 56 | 0x1234, t0 + 12 * MS, t0 + 15 * MS);
@@ -69,6 +73,29 @@ static void run_frame(void) {
     g_t0 += (uint64_t)(g_m.period * MS);
 }
 static void run(const model *m, int frames) { g_m = *m; for (int f = 0; f < frames; f++) run_frame(); }
+// [gidle 3.12] a frame of the GPU-idle model on the engine thread only (ms from its start; the GPU clock 1 s behind): head submitted at hsub,
+// its CP at 20.2, begin 20.6, end 41.4; the tail 41.4..41.7 (no CP stamp); this frame's present submitted at 20.3, CP 41.9, begin 42.0, end 42.4
+static uint64_t g_pn;
+static void gidle_frame(double hsub, int with_present) {
+    const uint64_t t0 = g_t0;
+    t_now = t0;
+    for (int c = 0; c < ETR_TL_CTX; c++) etr_tl_begin_at(c, t0 + (uint64_t)c * 1000, t0 + (uint64_t)c * 1000 + 500);
+    uint64_t ser[ETR_TL_CTX];
+    const uint64_t te = t0 + 18 * MS;
+    for (int c = 0; c < ETR_TL_CTX; c++) { etr_tl_end_at(c, te); ser[c] = ++g_serial; etr_tl_queue_at(c, ser[c], te + 1000); }
+    const uint64_t ts = t0 + (uint64_t)(hsub * MS);
+    etr_tl_wait_at(ETR_TL_W_FLUSH, ts, ts + 10000);
+    etr_tl_mtf(VKN_MTF_TL_SUBMIT, ser[11], 12, ts);
+    etr_tl_mtf(VKN_MTF_TL_SUBMIT, ser[12], 1, ts + 100000);
+    const uint64_t G = t0 - GPU_BEHIND;
+    const vkn_mtf_stamp s1 = {ser[11], ts, G + (uint64_t)(20.6 * MS), G + (uint64_t)(41.4 * MS), 12, 0, G + (uint64_t)(20.2 * MS)};
+    const vkn_mtf_stamp s2 = {ser[12], ts + 100000, G + (uint64_t)(41.4 * MS), G + (uint64_t)(41.7 * MS), 1, 1, 0};
+    etr_tl_feed_stamp(&s1); etr_tl_feed_stamp(&s2);
+    etr_tl_present_at(ser[12], t0 + (uint64_t)(20.3 * MS), t0 + (uint64_t)(21.6 * MS));   // the present returns at 21.6
+    etr_tl_wait_at(ETR_TL_W_SYNC, t0 + 21 * MS, t0 + 22 * MS);                               // a SyncWait ends at 22.0
+    if (with_present) etr_tl_feed_present(++g_pn, t0 + (uint64_t)(20.3 * MS), G + (uint64_t)(41.9 * MS), G + 42 * MS, G + (uint64_t)(42.4 * MS));
+    g_t0 += (uint64_t)(22.7 * MS);
+}
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -117,6 +144,50 @@ int main(void) {
     CHECK(s.mth[0] != 0);
     g_gapw = 0;
     etr_tl_census();   // (prints the lines: the gap, the guest waits by site, the threads)
+    // [gidle 3.12] off: no gidle numbers; on, a calibrated clock (CPU = GPU + 1 s): the head in time (18.8), then late (20.0)
+    for (int f = 0; f < 4; f++) gidle_frame(18.8, 1);
+    etr_tl_window(&s, 1); CHECK(s.gi_frames == 0 && !s.gi_on);
+    etr_tl_gidle_install(1); etr_tl_set_clock_offset((int64_t)GPU_BEHIND);
+    for (int f = 0; f < 4; f++) gidle_frame(18.8, 1);
+    etr_tl_window(&s, 1);
+    for (int f = 0; f < 20; f++) gidle_frame(18.8, 1);
+    etr_tl_window(&s, 0);
+    printf("gidle: frames %llu gap %.3f = pwait %.3f (cpu %.3f) + pdrain %.3f + pwork %.3f + hwait %.3f (cpu %.3f, kern %.3f) + hdrain %.3f + other %.3f; late %llu nopres %llu\n",
+           (unsigned long long)s.gi_frames, s.gi_gap.avg, s.gi_pwait.avg, s.gi_pwait_cpu.avg, s.gi_pdrain.avg, s.gi_pwork.avg, s.gi_hwait.avg, s.gi_hwait_cpu.avg,
+           s.gi_hwait_kern.avg, s.gi_hdrain.avg, s.gi_other.avg, (unsigned long long)s.gi_late, (unsigned long long)s.gi_nopres);
+    CHECK(s.gi_on && s.gi_calib); CHECK(s.gi_frames >= 16);
+    NEAR(s.gi_gap.avg, 1.6, 0.001); NEAR(s.gi_pwait.avg, 0.2, 0.001); NEAR(s.gi_pwait_cpu.avg, 0.0, 0.001); NEAR(s.gi_pdrain.avg, 0.1, 0.001); NEAR(s.gi_pwork.avg, 0.4, 0.001);
+    NEAR(s.gi_hwait.avg, 0.5, 0.001); NEAR(s.gi_hwait_cpu.avg, 0.0, 0.001); NEAR(s.gi_hwait_kern.avg, 0.5, 0.001); NEAR(s.gi_hdrain.avg, 0.4, 0.001); NEAR(s.gi_other.avg, 0.0, 0.001);
+    CHECK(s.gi_late == 0 && s.gi_nopres == 0 && s.gi_nocp == 0 && s.gi_hlat.n == 0 && s.gi_hist[4] == s.gi_frames);   // (1.6 ms: the "< 2" bucket)
+    NEAR(s.gpu_busy.avg, 21.1, 0.001);
+    // the next MAIN begin (22.7) after: the present's return 21.6, the SyncWait 22.0, the GPU start 20.6, QueueFlush 18.8 - each exact (sd 0)
+    NEAR(s.gi_trig[0].avg, 1.1, 0.001); NEAR(s.gi_trig[1].avg, 0.7, 0.001); NEAR(s.gi_trig[2].avg, 2.1, 0.001); NEAR(s.gi_trig[3].avg, 3.9, 0.001);
+    for (int k = 0; k < ETR_TL_GI_TRIG; k++) { NEAR(s.gi_trig[k].sd, 0.0, 0.001); CHECK(s.gi_trig[k].n >= 16); }
+    etr_tl_gidle_line(&s);
+    for (int f = 0; f < 4; f++) gidle_frame(20.0, 1);   // (a frame is finalised 3 frames later: the window starts on this model's frames)
+    etr_tl_window(&s, 1);
+    for (int f = 0; f < 20; f++) gidle_frame(20.0, 1);   // the head 0.3 ms after the GPU was free (19.7): 0.3 the CPU's, 0.2 the submit -> CP
+    etr_tl_window(&s, 0);
+    printf("gidle late: frames %llu gap %.3f hwait %.3f (cpu %.3f, kern %.3f) hlat %.3f (%llu) late %llu\n", (unsigned long long)s.gi_frames, s.gi_gap.avg, s.gi_hwait.avg,
+           s.gi_hwait_cpu.avg, s.gi_hwait_kern.avg, s.gi_hlat.avg, (unsigned long long)s.gi_hlat.n, (unsigned long long)s.gi_late);
+    NEAR(s.gi_gap.avg, 1.6, 0.001); NEAR(s.gi_hwait_cpu.avg, 0.3, 0.001); NEAR(s.gi_hwait_kern.avg, 0.2, 0.001); NEAR(s.gi_hlat.avg, 0.2, 0.001);
+    CHECK(s.gi_late == s.gi_frames && s.gi_hlat.n == s.gi_frames);
+    // no present between two frames (a frame without one): the whole gap is the head's
+    for (int f = 0; f < 4; f++) gidle_frame(18.8, 0);
+    etr_tl_window(&s, 1);
+    for (int f = 0; f < 20; f++) gidle_frame(18.8, 0);
+    etr_tl_window(&s, 0);
+    NEAR(s.gi_pwork.avg, 0.0, 0.001); NEAR(s.gi_hwait.avg, 20.2 - 19.0, 0.001); NEAR(s.gi_hdrain.avg, 0.4, 0.001); CHECK(s.gi_nopres == s.gi_frames);
+    // the bound instead of the calibrated clock: the late heads' 0.2 ms submit -> CP is the window's shortest: it counts as 0 (all the CPU's)
+    etr_tl_set_clock_offset(INT64_MIN);
+    for (int f = 0; f < 4; f++) gidle_frame(20.0, 1);
+    etr_tl_window(&s, 1); etr_tl_window(&s, 1);   // (twice: the bound of the no-present frames is gone too)
+    for (int f = 0; f < 20; f++) gidle_frame(20.0, 1);
+    etr_tl_window(&s, 0);
+    printf("gidle bound: frames %llu hwait %.3f (cpu %.3f, kern %.3f) calib %d\n", (unsigned long long)s.gi_frames, s.gi_hwait.avg, s.gi_hwait_cpu.avg, s.gi_hwait_kern.avg, s.gi_calib);
+    CHECK(!s.gi_calib); NEAR(s.gi_hwait_cpu.avg, 0.5, 0.001); NEAR(s.gi_hwait_kern.avg, 0.0, 0.001);
+    etr_tl_gidle_line(&s);
+    etr_tl_gidle_install(0);
     atomic_store(&g_stop, 1); pthread_barrier_wait(&g_bar);
     for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
     if (g_fails) { printf("etr_vkn_tline_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }

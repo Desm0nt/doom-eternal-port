@@ -5,7 +5,7 @@
 //     1 PHYS      the physical pools of the virtual heaps (8 MB pools the sparse heap 0x3396974 makes itself, the pages of virtual pools) go
 //                 on OUR memory: Vulkan memory allocated exportable as a dma-buf (KB ADR-09: the kind of memory KGSL treats like an
 //                 AHardwareBuffer import), mapped over the pool's storage with its bytes carried over (vkn_pool_create_shared) - the CPU
-//                 keeps the engine's address, MapVirtual aliases the same dma-buf into the virtual window (gfx/nvn/hle_nvn.c phys_share /
+//                 keeps the engine's address, MapVirtual aliases the same dma-buf into the virtual window (gfx/nvn/nvn_sparse.c phys_share /
 //                 vpool_map, as for the translator's chunks), and our VkBuffer over that memory is what draws from virtual pools bind
 //                 (hle_etr_vkn_pool.c 2.13 takes it, no import). Until 3.4 these pools lay on the translator's AHardwareBuffer chunks
 //                 (xbg_zcv_phys_map, DM_GFX_ZC_VIRTUAL). Needs the device's VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
@@ -63,10 +63,10 @@ extern int dm_nvn_x_nothread __attribute__((weak)), dm_nvn_x_started __attribute
 extern _Atomic uint64_t dm_nvn_x_jobs_inline __attribute__((weak));
 extern int dm_nvn_dirty_off __attribute__((weak)), dm_nvn_dirty_started __attribute__((weak));   // gfx/nvn/nvn_dirty.c
 extern _Atomic uint64_t dm_nvn_dirty_refused __attribute__((weak));
-extern int (*dm_nvn_phys_map_hook)(const void *, void *, size_t, int *, uint64_t *) __attribute__((weak));   // gfx/nvn/hle_nvn.c phys_share
+extern int (*dm_nvn_phys_map_hook)(const void *, void *, size_t, int *, uint64_t *) __attribute__((weak));   // gfx/nvn/nvn_sparse.c phys_share (7.3б)
 extern void (*dm_nvn_phys_unmap_hook)(const void *) __attribute__((weak));
-extern int dm_nvn_window_origin __attribute__((weak)), dm_nvn_queue_origin __attribute__((weak)), dm_nvn_depth_mode __attribute__((weak));   // gfx/nvn/hle_nvn.c
-NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq) __attribute__((weak));   // gfx/nvn/hle_nvn.c (3.4)
+extern int dm_nvn_window_origin __attribute__((weak)), dm_nvn_queue_origin __attribute__((weak)), dm_nvn_depth_mode __attribute__((weak));   // gfx/nvn/nvn_host.c (7.3б)
+NVNboolean nvn_sparse_mapv(NVNmemoryPool *p, int n, const NVNmappingRequest *rq) __attribute__((weak));   // gfx/nvn/nvn_sparse.c (3.4; 7.3б)
 extern int dm_vk_pool_export __attribute__((weak));                                        // android/vulkan_present.cpp: the dma-buf extensions
 // hle_etr_vkn.c (3.4): the entry table
 int etr_vkn_entry_info(int k, const char **name, int *hle, int *native);
@@ -462,7 +462,7 @@ int etr_vkn_nonvn_install(void) {
         const int want = etr_vkn_pol_int(VKN_RB_NONVN_KIND, "DM_VK_NATIVE_NONVN_KIND", 0);   /* [4.1] */ char ewhy[160] = "", awhy[160] = "";
         const uint64_t arena = (uint64_t)env_int("DM_VK_NATIVE_NONVN_ARENA_MB", 128) << 20; const int join = env_int("DM_VK_NATIVE_NONVN_JOIN", 1) != 0;
         int kind = 0;
-        if (!&dm_nvn_phys_map_hook || !&dm_nvn_phys_unmap_hook) snprintf(ewhy, sizeof ewhy, "no hook in gfx/nvn/hle_nvn.c");
+        if (!&dm_nvn_phys_map_hook || !&dm_nvn_phys_unmap_hook) snprintf(ewhy, sizeof ewhy, "no hook in gfx/nvn/nvn_sparse.c");
         else {
             if (want != 2) { if (!(&dm_vk_pool_export && dm_vk_pool_export > 0)) snprintf(ewhy, sizeof ewhy, "no VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf on the device");
                              else if (vkn_pool_shared_selftest(VKN_SHARED_EXPORT, &why)) snprintf(ewhy, sizeof ewhy, "boot test: %s", why); else kind = VKN_SHARED_EXPORT; }

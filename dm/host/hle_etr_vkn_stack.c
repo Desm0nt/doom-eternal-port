@@ -27,13 +27,13 @@
 #include "hle_etr_vkn_stack.h"
 #include "hle_etr_vkn_nvnd.h"   // [7.3 3.12] ETR_NU: the census of route B's calls into the HLE NVN code
 
-void *nvn_bigstack_top(uintptr_t sp) __attribute__((weak));   // [7.3: weak - a build without the HLE NVN: every call runs in place] gfx/nvn/hle_nvn.c (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
-int nvn_bigstack_on(uintptr_t sp) __attribute__((weak));   // [1.1 27.11] gfx/nvn/hle_nvn.c: 1 = sp is on this thread's host stack (own or made)
+void *nvn_bigstack_top(uintptr_t sp) __attribute__((weak));   // [7.3б: gfx/nvn/nvn_host.c, every build has it] (DM_GAME_ETERNAL): top of this thread's 1 MiB host stack, NULL = on it already
+int nvn_bigstack_on(uintptr_t sp) __attribute__((weak));   // [1.1 27.11] gfx/nvn/nvn_host.c (7.3б): 1 = sp is on this thread's host stack (own or made)
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 
 static __thread uint64_t t_caller;
 static uint64_t g_hs[3];
-int nvn_bigstack_owned(void) __attribute__((weak));   // [1.1b 27.11] gfx/nvn/hle_nvn.c: 1 = this thread registered its own host stack
+int nvn_bigstack_owned(void) __attribute__((weak));   // [1.1b 27.11] gfx/nvn/nvn_host.c (7.3б): 1 = this thread registered its own host stack
 
 // [1.1b 27.11] who switched: the census names each source of a switch (the hook, the game's call site, the thread). Switch path only.
 enum { SRC_N = 8 };

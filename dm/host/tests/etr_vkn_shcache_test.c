@@ -436,6 +436,42 @@ static void test_gpuw_census(void) {
     CHECK_EQ(etr_vkn_shc_stat("lag_kept"), 5);   // (A's bytes changed: B only)
 }
 
+// [shad 3.12] =2, each draw alone: equal inputs (GPU-written bytes trusted) are counted even when every reference is dirty (the page
+// restores outside the cache), in any order; a changed GPU-written block makes its draw (and its page) differ; the read size is counted
+static void test_pd_census(void) {
+    reset(ETR_SHC_VERIFY);
+    uint64_t f = 0;
+    for (int k = 0; k < 3; k++) {
+        frame_begin();
+        etr_vkn_shc_dirty(ETR_SHC_CTX, ETR_SHC_B_COPYSRC);   // (a restore the cache could not hold: every reference dirty)
+        etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_DISPATCH);
+        scene(100, 200, 0); frame_close(++f);
+    }
+    CHECK_EQ(etr_vkn_shc_stat("pd_draws"), 12); CHECK_EQ(etr_vkn_shc_stat("pd_eq"), 8);   // (frame 1 has no previous recording)
+    CHECK_EQ(etr_vkn_shc_stat("pd_gw"), 3); CHECK_EQ(etr_vkn_shc_stat("pd_gw_eq"), 2);
+    CHECK_EQ(etr_vkn_shc_stat("pd_pages"), 6); CHECK_EQ(etr_vkn_shc_stat("pd_pages_eq"), 4);
+    CHECK_EQ(etr_vkn_shc_stat("lag_kept"), 0); CHECK_EQ(etr_vkn_shc_stat("b_copysrc"), 3); CHECK_EQ(etr_vkn_shc_stat("gr_small"), 3);
+    // the GPU-written block changes: its draw and its page differ, the other page is equal
+    frame_begin(); etr_vkn_shc_dirty(ETR_SHC_CTX, ETR_SHC_B_COPYSRC);
+    memcpy(g_mem[1], "moved", 5); etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_DISPATCH);
+    scene(100, 200, 0); frame_close(++f);
+    CHECK_EQ(etr_vkn_shc_stat("pd_eq"), 11); CHECK_EQ(etr_vkn_shc_stat("pd_gw_eq"), 2); CHECK_EQ(etr_vkn_shc_stat("pd_pages_eq"), 5);
+    // the same draws in another order: all equal
+    frame_begin(); etr_vkn_shc_dirty(ETR_SHC_CTX, ETR_SHC_B_COPYSRC); etr_vkn_shc_gpu_wrote_k((uint64_t)(uintptr_t)g_mem[1], 256, ETR_SHC_W_DISPATCH);
+    {
+        const dr ra = {1, 900, 0, 0, 32, 32, 0, 0}, rb = {1, 900, 32, 0, 32, 32, 0, 0}, ca = {2, 100, 0, 0, 32, 32, 1, 0}, cb = {2, 200, 32, 0, 32, 32, 2, 0};
+        draw(&rb); draw(&cb); draw(&ra); draw(&ca);
+    }
+    frame_close(++f);
+    CHECK_EQ(etr_vkn_shc_stat("pd_draws"), 20); CHECK_EQ(etr_vkn_shc_stat("pd_eq"), 15); CHECK_EQ(etr_vkn_shc_stat("pd_pages_eq"), 7);
+    CHECK_EQ(etr_vkn_shc_stat("gr_small"), 5);
+    etr_vkn_shc_census();   // (the line prints)
+    // =1: not counted
+    reset(ETR_SHC_ON);
+    for (int k = 0; k < 2; k++) { frame_begin(); scene(100, 200, 0); frame_close(++f); }
+    CHECK_EQ(etr_vkn_shc_stat("pd_draws"), 0);
+}
+
 static void test_verify(void) {
     reset(ETR_SHC_VERIFY);
     uint64_t f = 0;
@@ -505,6 +541,7 @@ int main(void) {
     test_clear();   // [Р10 2.12]
     test_sample();       // [Р10 3.12]
     test_gpuw_census();  // [Р10 3.12]
+    test_pd_census();    // [shad 3.12]
     test_random_s();     // [Р10 3.12]
     reset(ETR_SHC_ON);
     pthread_t t1, t2; atomic_store(&g_stop, 0);

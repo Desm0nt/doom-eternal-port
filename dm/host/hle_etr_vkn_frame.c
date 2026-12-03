@@ -55,7 +55,11 @@
 //                         order, same images; prologue entries recorded between the flush and the signal now run after the tail (census
 //                         "behind a closed gate"; the StreamUpload job's own fills already did: they are made when it returns). 0 = the CPU gate
 //                         (the present loops in 0.2 ms sleeps until the signal, the tail is a second vkQueueSubmit at the signal).
-//   DM_VK_NATIVE_HOLD [Р27 3.12] 1 (default): the pause menu / the background / the exit (gfx/nvn/hle_nvn.c dm_gfx_suspend -> etr_vkn_gfx_suspend
+//   DM_VK_NATIVE_GPUIDLE [gidle 3.12] 0 (default; a diagnostic, switches the timeline on): "[vkn] timeline/10s gpu idle [gidle]" - the GPU between the
+//                         end of a frame and the begin of the next one cut into the present's arrival / its own work (RCAS + blit) / the next head late by
+//                         the CPU / in time but reached by the command processor later / drains, plus kgsl's whole-GPU busy share (hle_etr_vkn_tline.c;
+//                         the presenter's stamps: android/vulkan_present.cpp; the CP stamps: vkn_mtf's stamp pairs)
+//   DM_VK_NATIVE_HOLD [Р27 3.12] 1 (default): the pause menu / the background / the exit (gfx/nvn/nvn_host.c dm_gfx_suspend -> etr_vkn_gfx_suspend
 //                         below -> vkn_mtf_suspend) stop route B's frame "as the Switch does": presents wait at their start until the release (the
 //                         frame boundary; the HLE's gfx_enter never saw route B's entries), no closed gate goes to the GPU as a GPU wait while
 //                         held, END_FRAME's GPU-waited gate already submitted waits for its signal (the game still runs: the clock freezes after
@@ -90,7 +94,7 @@
 #define RLX memory_order_relaxed
 enum { CTX_N = 13, CTX_GLOBALS = 0x788ab20, CB_SLOT0 = 0x738, CB_SLOT1 = 0x868, SYNC_OURS = 2, FS_MAX = 16 };
 static const uint64_t SERIAL_PENDING = 0x7fffffffffffffffull;
-// the HLE's frame boundary (gfx/nvn/hle_nvn.c: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
+// the frame boundary of the present service (gfx/nvn/nvn_present.c since 7.3б: frame counter, per-frame dumps, host command segments reclaimed by frame); weak: tests
 extern void dm_nvn_frame_mark(void) __attribute__((weak));
 // [2.6] package 2.6 (hle_etr_vkn_vis.c, hle_etr_vkn_vis.h); weak: host tests without it
 void etr_vkn_vis_rec_begin(etr_vkn_rec *r, VkCommandBuffer cb, uint32_t slot) __attribute__((weak));
@@ -514,7 +518,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     if (f == 1 || f % 600 == 0) LOG("[vkn] frame: present #%llu (window texture %d, serial %llu)", (unsigned long long)f, idx, (unsigned long long)s);
 }
 
-// ---- [Р27 3.12] the suspend of route B's frame (gfx/nvn/hle_nvn.c dm_gfx_suspend: hle_hold.c's pause menu and background, hle_lifecycle.c's
+// ---- [Р27 3.12] the suspend of route B's frame (gfx/nvn/nvn_host.c dm_gfx_suspend: hle_hold.c's pause menu and background, hle_lifecycle.c's
 // exit). 1 = done here (the HLE skips the translator's drain), 0 = not route B's (not installed / DM_VK_NATIVE_HOLD=0): the HLE's way.
 int etr_vkn_gfx_suspend(int on);
 int etr_vkn_gfx_suspend(int on) {
@@ -542,7 +546,8 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_gate_ms = env_int("DM_VK_NATIVE_GATE_MS", 50); if (g_gate_ms <= 0) g_gate_ms = 50;
     g_fmark = env_int("DM_VK_NATIVE_FENCEMARK", 1) != 0; g_prest = env_int("DM_VK_NATIVE_PRESENT_REST", 1) != 0;   // [2.13]
     g_recid = env_int("DM_VK_NATIVE_RECID", 1) != 0;   // [С4/1 26.11]
-    const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
+    const int gidle = env_int("DM_VK_NATIVE_GPUIDLE", 0) != 0;   // [gidle 3.12] the GPU between frames (a diagnostic: default off; needs the timeline)
+    const int tl = env_int("DM_VK_NATIVE_TIMELINE", 0) != 0 || gidle;   // [ovl 27.11] the frame timeline (a diagnostic: default off)
     g_nowait = env_int("DM_VK_NATIVE_PRESENT_NOWAIT", 1) != 0;   // [pres 27.11]
     g_chunk_vis = env_int("DM_VK_NATIVE_PARREC_VISBEGIN", 1) != 0;   // [5.15з 2.12]
     g_cbh_on = env_int("DM_VK_NATIVE_RECCUR", 1) != 0;                // [5.15з 2.12]
@@ -552,6 +557,9 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
                              .gpu_gate = g_nowait};
     if (vkn_mtf_init(&cfg)) return -1;
     etr_tl_install(tl);
+    etr_tl_gidle_install(gidle);   // [gidle 3.12]
+    if (gidle) LOG("[vkn] frame: DM_VK_NATIVE_GPUIDLE=1: \"[vkn] timeline/10s gpu idle [gidle]\" (the GPU between frames: the present's arrival and work, the next "
+                   "frame's head late by the CPU / by the driver, the whole GPU's busy share); the timeline is on with it");
     if (tl) { vkn_mtf_set_tl(etr_tl_mtf); LOG("[vkn] frame: DM_VK_NATIVE_TIMELINE=1: \"[vkn] timeline/10s\" (threads, contexts, submits with GPU stamps, waits, present; ms from MAIN's begin)"); }
     etr_vkn_pace_install();   // [pace 26.11] DM_VK_NATIVE_PACE
     etr_vkn_tick_install(main_base, main_size);   // [owner 26.11] the game speed census (refused on another build: the frame goes on)

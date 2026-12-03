@@ -1,5 +1,5 @@
 // [ETERNAL route B 1.1 27.11] NVN calls straight into our driver: the switch, the thread stacks, what the game's NVN table gets, the
-// census. What and why: hle_etr_vkn_direct.h. The callers: hle_etr_vkn.c (boot, census), hle_thread.c (stacks), gfx/nvn/hle_nvn.c
+// census. What and why: hle_etr_vkn_direct.h. The callers: hle_etr_vkn.c (boot, census), hle_thread.c (stacks), gfx/nvn/hle_nvn.c / nvn_host.c
 // (nvn_lookup, nvn_bigstack_adopt), hle_etr_vkn_state.c (hooks).
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
@@ -12,7 +12,7 @@
 #include "hle_etr_vkn_stack.h"
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
-void nvn_bigstack_adopt(uintptr_t lo, uintptr_t hi) __attribute__((weak));        // gfx/nvn/hle_nvn.c
+void nvn_bigstack_adopt(uintptr_t lo, uintptr_t hi) __attribute__((weak));        // gfx/nvn/nvn_host.c (7.3б)
 int etr_vkn_entry_native_slot(const char *name, void **impl) __attribute__((weak));   // hle_etr_vkn.c
 
 static int g_val = -1, g_threads, g_calls;   // written once by etr_vkn_direct_boot, before any other thread exists
@@ -33,6 +33,12 @@ void etr_vkn_direct_boot(int mode) {
     if (g_val != 0 && g_val != 1) { LOG(RED "[vkn] DM_VK_NATIVE_DIRECT=%s: not 0 / 1, running 1", e); g_val = 1; }
     g_threads = g_val == 1;
     g_dbg = getenv("DM_NVN_COUNT") ? "DM_NVN_COUNT" : getenv("DM_NVN_PROF") ? "DM_NVN_PROF" : getenv("DM_NVN_TRACE") ? "DM_NVN_TRACE" : NULL;
+#ifdef DM_NO_HLE_NVN
+    // [7.3б 3.12] no HLE NVN in this build: no counting thunks, no big-stack wrapper - DIRECT=0 (the safe-mode ladder's step 3 in a build with
+    // the HLE) has nothing to run on, the NVN debug switches nothing to count / time / trace: the guest threads keep their own host stacks
+    if (!g_val) { LOG(RED "[vkn] direct (1.1): DM_VK_NATIVE_DIRECT=0 needs the HLE NVN's thunks, not in this build: running 1"); g_val = 1; g_threads = 1; }
+    if (g_dbg) { LOG(RED "[vkn] direct (1.1): %s needs the HLE NVN's thunks, not in this build: ignored", g_dbg); g_dbg = NULL; }
+#endif
     g_calls = g_threads && !g_dbg;
     if (!g_val) LOG("[vkn] direct (1.1): DM_VK_NATIVE_DIRECT=0: guest threads on the game's stacks, NVN through the counting thunks and the big-stack wrapper (as before)");
     else LOG("[vkn] direct (1.1): DM_VK_NATIVE_DIRECT=1: guest threads on their own host stack (the game's stack + 1 MiB), %s, state hooks without the host-stack stub",

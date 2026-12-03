@@ -172,7 +172,10 @@ enum { VKN_MTF_TL_CAUSE_GPU_TAIL = 0x10000 };
 typedef void (*vkn_mtf_tl_fn)(int ev, uint64_t a, uint64_t b, uint64_t t_ns);
 void vkn_mtf_set_tl(vkn_mtf_tl_fn fn);
 // [ovl 27.11] GPU times of finished submits (cfg.stamps): each one once, oldest first. gpu_* are GPU ns (ticks x timestampPeriod, the GPU's own clock).
-typedef struct vkn_mtf_stamp { uint64_t last, cpu_ns, gpu_begin_ns, gpu_end_ns; uint32_t nbuf, cause; } vkn_mtf_stamp;
+// [gidle 3.12] gpu_cp_ns: a TOP_OF_PIPE stamp right before the begin stamp: when the GPU's command processor reached this submit (no wait for the
+// work before it; Turnip: the always-on counter read by the CP, no WFI), so "the submit reached the GPU late" and "the GPU was still busy with the
+// work before it" tell apart (gpu_begin_ns is BOTTOM_OF_PIPE: everything before has finished). 0 = not stamped.
+typedef struct vkn_mtf_stamp { uint64_t last, cpu_ns, gpu_begin_ns, gpu_end_ns; uint32_t nbuf, cause; uint64_t gpu_cp_ns; } vkn_mtf_stamp;
 int vkn_mtf_stamps_take(vkn_mtf_stamp *out, int cap);
 // [С4/1 fast28 26.11] The first failing vkQueueSubmit (or present) calls fn ONCE (under the queue state's mutex: fn must not call vkn_mtf;
 // it logs): the VkResult, the contexts whose buffers that submit carried (bit mask; 0 = a submit of no context: prologue / present),

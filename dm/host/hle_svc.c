@@ -502,6 +502,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     atomic_fetch_add_explicit(&sh->svc_ns[i], now_ns() - t0, memory_order_relaxed);
     return r;
 }
+// [6.2 3.12] DM_NATIVE_SVC (hle_nsvc.c dm_svc_direct, which counts it itself): the same handler, entered from an SDK wrapper without the gate
+uint64_t svc_dispatch_direct(int num, uint64_t *regs);
+uint64_t svc_dispatch_direct(int num, uint64_t *regs) { return svc_dispatch_body(num, regs, 0); }
 static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT：svc 按号计数 | DM_HLECOUNT: svc counts by number
     mem_init();
@@ -1445,7 +1448,7 @@ static void jobhang_report(int i, uint8_t *mg, uint64_t *pool, uint64_t frq) {
 static void runend_check(const jt_ev_t *x) {
     (void)x;
 }
-static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t frq) {
+static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t frq, int check) {
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), j = *seen; if (n - j > JT_N / 2) j = n - JT_N / 2;
     for (; j < n; j++) { const jt_ev_t *x = &g_jt.ev[j & (JT_N - 1)]; const uint64_t tp = x->tp; int k = 0;
         if (x->fn == 6 || x->fn == 9) runend_check(x);
@@ -1459,6 +1462,7 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
             g_jww[k].tp = tp; g_jww[k].tick = x->tick; g_jww[k].sem = x->sem; g_jww[k].x24 = x->x24; g_jww[k].x19 = x->x19; g_jww[k].caller = x->lr - g_jt_main_base; g_jww[k].done = dn & 2; } }
         else if (g_jww[k].tp == tp) g_jww[k].tick = 0; }
     *seen = n;
+    if (!check) return;   // [Р28] held: follow the trace, report nothing
     uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
     for (int k = 0; k < JWW_N && g_jww[k].tp; k++) if (g_jww[k].tick && !(g_jww[k].done & 1) && now - g_jww[k].tick > frq * 3 / 2) {
         static unsigned job_reports, counter_reports; g_jww[k].done |= 1;
@@ -1467,12 +1471,45 @@ static void jobhang_follow(uint64_t *seen, uint8_t *mg, uint64_t *pool, uint64_t
         if ((*reports)++ < cap) jobhang_report(k, mg, pool, frq); }
 }
 uint64_t dm_jobwatch_kicks(void) { return atomic_load(&g_jw_kicks); }
+// [Р28 3.12] The watch is quiet while the game is held: the pause menu (hle_hold.c dm_hold_active), any guest clock freeze (hle_os.c:
+// background, keyboard, tests) or the app in the background (hle_oe.c focus 3). Its queues and job waits stand still then by design (the
+// owner's fast73 game: "[jobwatch] queue 3 ... not taken" on every gear open, and the mode-2 kick woke a worker of a held game), and the
+// held span does not count toward its thresholds afterwards (150 ms / 1 s for a queue, 1.5 s for a job wait). Weak: the host tests link
+// this file alone
+int dm_hold_active(void) __attribute__((weak));
+int dm_guest_clock_frozen(void) __attribute__((weak));
+int dm_focus_now(void) __attribute__((weak));
+static int jw_held(void) {
+    return (dm_hold_active && dm_hold_active()) || (dm_guest_clock_frozen && dm_guest_clock_frozen()) || (dm_focus_now && dm_focus_now() == 3);
+}
+// A job wait that began at tick (0 = none), seen across a hold from h0 to h1: the held part taken out (began before: moved on by the
+// hold; began during it: counted from its end)
+uint64_t dm_jw_unhold(uint64_t tick, uint64_t h0, uint64_t h1);
+uint64_t dm_jw_unhold(uint64_t tick, uint64_t h0, uint64_t h1) {
+    if (!tick || h1 <= h0) return tick;
+    if (tick < h0) return tick + (h1 - h0);
+    return tick < h1 ? h1 : tick;
+}
 static void *jobwatch_thread(void *arg) {
     const int mode = (int)(intptr_t)arg; uint8_t *mg = NULL; uint64_t *pool = NULL;
     uint64_t lastw[6] = {0}; int same[6] = {0}; unsigned told = 0; uint64_t last_sum = 0, frq, seen = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    uint64_t held0 = 0, held_n = 0, held_ticks = 0;   // [Р28] the hold in progress (its start tick), holds and their ticks so far
     for (;;) {
         usleep(50000);
-        jobhang_follow(&seen, mg, pool, frq);
+        if (jw_held()) {   // [Р28] quiet while held: the trace is followed, nothing is reported or kicked, the queues' counts restart
+            if (!held0) { uint64_t t; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t)); held0 = t ? t : 1; }
+            jobhang_follow(&seen, mg, pool, frq, 0);
+            memset(same, 0, sizeof same); memset(lastw, 0, sizeof lastw);
+            continue;
+        }
+        if (held0) {   // released: the job waits seen across the hold do not count it
+            uint64_t t; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+            for (int k = 0; k < JWW_N; k++) g_jww[k].tick = dm_jw_unhold(g_jww[k].tick, held0, t);
+            held_n++; held_ticks += t > held0 ? t - held0 : 0; held0 = 0;
+            if (held_n <= 8 || !(held_n & 63)) LOG("[jobwatch] the game was held (pause menu / frozen clock / background) %llu time(s), %.1f s in all: the watch was quiet, the held time not counted",
+                (unsigned long long)held_n, frq ? (double)held_ticks / (double)frq : 0.0);
+        }
+        jobhang_follow(&seen, mg, pool, frq, 1);
         { static uint64_t last_sk; extern uint64_t dm_jobslot_skips(void); const uint64_t sk = dm_jobslot_skips();   // job-slot worker: empty slot after its event, slept 1 ms
           static uint64_t t_sk; uint64_t t_now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t_now));
           if (sk != last_sk && t_now - t_sk > frq * 5) { t_sk = t_now; LOG("[jobwatch] job-slot worker found its slot still empty after the event %llu time(s) in all (waited for the late job instead of dropping it)", (unsigned long long)sk); last_sk = sk; } }
