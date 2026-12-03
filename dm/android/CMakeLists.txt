@@ -43,6 +43,26 @@ if(DM_GAME STREQUAL "doom" OR DM_GAME STREQUAL "eternal")
     set(DM_NO_TRANSLATOR ON)
   endif()
   message(STATUS "DM_WITH_TRANSLATOR=${DM_WITH_TRANSLATOR} (DM_GAME=${DM_GAME})")
+  # [ETERNAL 7.3б 3.12, owner: "NVN fully native, no old HLE NVN in the build"] DM_WITH_HLE_NVN: the old HLE NVN (gfx/nvn/hle_nvn.c: the
+  # game's NVN loader and its 523 counting thunks gfx/nvn/nvn_thunks.S + nvn_entry.S, the NVN objects and the command recording the
+  # translator replays). OFF by default for eternal without the translator: route B answers the loader itself (host/hle_etr_vkn_nvnd.c
+  # takes the nvnBootstrapLoader import at DM_NO_HLE_NVN) and calls only what moved out of it - the present service gfx/nvn/nvn_present.c,
+  # the sparse pools gfx/nvn/nvn_sparse.c, the host stacks / serials / graphics hold gfx/nvn/nvn_host.c (every game builds those).
+  # The translator records through the HLE: DM_WITH_TRANSLATOR=ON needs DM_WITH_HLE_NVN=ON. Other games: ON (their only path).
+  if(DM_GAME STREQUAL "eternal" AND NOT DM_WITH_TRANSLATOR)
+    set(DM_WITH_HLE_NVN_DEFAULT OFF)
+  else()
+    set(DM_WITH_HLE_NVN_DEFAULT ON)
+  endif()
+  set(DM_WITH_HLE_NVN ${DM_WITH_HLE_NVN_DEFAULT} CACHE BOOL "Build the old HLE NVN (gfx/nvn/hle_nvn.c + its thunks); eternal without the translator: OFF")
+  if(DM_WITH_TRANSLATOR AND NOT DM_WITH_HLE_NVN)
+    message(FATAL_ERROR "DM_WITH_TRANSLATOR=ON needs DM_WITH_HLE_NVN=ON (the translator replays the HLE's command records)")
+  endif()
+  if(NOT DM_WITH_HLE_NVN)
+    add_compile_definitions(DM_NO_HLE_NVN=1)
+    set(DM_NO_HLE_NVN ON)
+  endif()
+  message(STATUS "DM_WITH_HLE_NVN=${DM_WITH_HLE_NVN} (DM_GAME=${DM_GAME})")
   # Empty stand-in gen dir (no game content); only needed so the include path / prefix map stay valid.
   if(NOT DM_GEN_DIR)
     get_filename_component(DM_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../work/gen-doom ABSOLUTE)
@@ -99,6 +119,9 @@ endif()
 include(${CMAKE_CURRENT_BINARY_DIR}/host_sources.cmake)
 file(GLOB HLE_SRCS CONFIGURE_DEPENDS ${HOST}/hle_*.c)
 file(GLOB GFX_SRCS CONFIGURE_DEPENDS ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c ${DM}/gfx/vkn/*.c)
+if(DM_NO_HLE_NVN)   # [ETERNAL 7.3б] no old HLE NVN: its file and its thunks (below) stay out
+  list(REMOVE_ITEM GFX_SRCS ${DM}/gfx/nvn/hle_nvn.c)
+endif()
 if(DM_GAME_DOOM)
   # [DOOM] Lean core: explicit allowlist instead of the Makefile list (diag.c, dm_*.c game features, ios touch-game bridge are D2R-only).
   set(HOST_SRCS
@@ -129,7 +152,11 @@ endif()
 
 # ---- 汇编：Mach-O → ELF | Assembly: Mach-O → ELF ----
 set(ASM_SRCS)
-foreach(s ${HOST}/entry.S ${DM}/gfx/nvn/nvn_entry.S ${DM}/gfx/nvn/nvn_thunks.S)
+set(NVN_ASM ${DM}/gfx/nvn/nvn_entry.S ${DM}/gfx/nvn/nvn_thunks.S)   # the HLE NVN's thunks (they jump into hle_nvn.c's slot table)
+if(DM_NO_HLE_NVN)
+  set(NVN_ASM)
+endif()
+foreach(s ${HOST}/entry.S ${NVN_ASM})
   get_filename_component(n ${s} NAME)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/asm/${n})
   add_custom_command(OUTPUT ${out} COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/asm_elf.py ${s} ${out}

@@ -351,7 +351,7 @@ void etr_vkn_pool_storage_free_hook(void *x0_unused, void *storage) {
 }
 
 // ---- [2.13] virtual ranges, physical imports, the resolver ----
-int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/hle_nvn.c
+int nvn_phys_pool_dmabuf(const void *pool, const void *mem, uint64_t size) __attribute__((weak));   // gfx/nvn/nvn_sparse.c (7.3б)
 static int g_virt = 1;   // DM_VK_NATIVE_POOL_VIRT (install: 1 at =1 with the dma-buf extensions, else 0)
 enum { VR_N = 64, VG_N = 64 };
 static struct { _Atomic uint64_t base; uint64_t len; vkn_vpool *_Atomic vv; _Atomic uint32_t *_Atomic stamp; uint64_t stamp_n; } g_vr[VR_N];   // [3.4] stamp: below

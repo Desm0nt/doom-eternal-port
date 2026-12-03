@@ -1,6 +1,7 @@
 // [jobs2 3.12] The game's job system from the worker loop: the spin before a worker sleeps (DM_JOB_PARK_US, live A/B DM_JOB_PARK_AB),
-// its sleeps counted per worker, the census of the jobs a frame from the job trace ring (DM_JOB_PROF), the priority of listed job
-// functions at creation (DM_JOB_PRIO_LIST, live A/B DM_JOB_PRIO_AB), and the door for the recording pieces on idle workers (parrec ONJOBS).
+// its sleeps counted per worker, the chain of a frame's jobs from the job trace ring (with DM_ETR_JOBPROF), the priority of listed job
+// functions at creation (DM_JOB_PRIO_LIST, live A/B DM_JOB_PRIO_AB), the door for the recording pieces on idle workers (parrec ONJOBS),
+// and, with dup's job census DM_ETR_JOBPROF=1 (hle_etr_jobprof.c: what takes the workers' time), the chain of a frame's jobs before the recording.
 // The study: docs/JOBS_STUDY_2026-12-03.md. main = main.raw of update v983040 (main+X below).
 //
 // The worker loop main+0x2d1be78 (study 1.3): an idle worker spins reading the pool state; the limit is x21 = jobs_parkAfterUs * freq /
@@ -17,11 +18,12 @@
 // no pc-relative) jumps to a trampoline that looks decl.fn up in a host table and, on a hit, sets w2 to the listed priority (counted).
 // Jobs added to a job list later take the list's priority instead (0x2d19adc, often inlined): those are not moved (the census shows the
 // priority each function was PUSHED with, so a miss is visible).
-// The census (DM_JOB_PROF=1): the trace ring of hle_svc.c (DM_JOBTRACE=1: Push / Pop / Run (fn at run) / RunEnd / Done / semaphores) plus
-// one more hook of ours, the wrapper's entry (0x2d173b0, event 14 "Inner" = decl.fn on the thread that just started the job); every
-// 2 ms the new entries are folded: per job function ms a frame and count, push -> pop by priority (the popper awake / just woken), and
-// per frame the chain that ends at the pre-pass recording job (0x326c610): who pushed it while running what, back to a job pushed by a
-// thread outside the pool (the frame's start). One line every 10 s ("[jobs] prof/10s [jobs2]").
+// The chain census (with DM_ETR_JOBPROF=1, dup's census; both read the trace ring of hle_svc.c, DM_JOBTRACE=1: Push / Pop / Run (the
+// function at run, x24) / RunEnd / semaphores) plus one more hook of ours, the wrapper's entry (0x2d173b0, event 14 "Inner" = decl.fn
+// on the thread that just started the job; dup's census names those jobs by it too); every 2 ms the new entries are folded: push -> pop
+// by priority (the popper awake / just woken), and per frame the chain that ends at the pre-pass recording job (0x326c610): who pushed
+// it while running what, back to a job pushed by a thread outside the pool (the frame's start). The functions on the chain = the list
+// for DM_JOB_PRIO_LIST (variant Г). One line every 10 s ("[jobs] chain/10s [jobs2]").
 #include "hle_etr_jobs2.h"
 #include <stdlib.h>
 #include <string.h>
@@ -237,14 +239,13 @@ void etr_j2_prof_feed(etr_j2_prof *p, const etr_jt_ev *e) {
     default: return;
     }
 }
-static int cmp_ticks(const void *a, const void *b) { const etr_j2_fnrow *x = a, *y = b; return x->ticks < y->ticks ? 1 : x->ticks > y->ticks ? -1 : 0; }
 static int cmp_chain(const void *a, const void *b) { const etr_j2_fnrow *x = a, *y = b; const uint64_t u = x->chain_exec + x->chain_queue, v = y->chain_exec + y->chain_queue; return u < v ? 1 : u > v ? -1 : 0; }
 int etr_j2_prof_line(etr_j2_prof *p, uint64_t hz, char *b, size_t n) {
     if (!hz) hz = 19200000;
     const double f = p->frames ? (double)p->frames : 1.0, ms = 1000.0 / (double)hz;
     size_t o = 0;
 #define OUT(...) do { if (o < n) o += (size_t)snprintf(b + o, n - o, __VA_ARGS__); } while (0)
-    OUT("[jobs] prof/10s [jobs2]: %llu frames (pre-pass jobs); trace events %.0f a frame, jobs run %.0f a frame (no function %llu); push->pop ms by priority awake/woken:",
+    OUT("[jobs] chain/10s [jobs2]: %llu frames (pre-pass jobs); trace events %.0f a frame, jobs run %.0f a frame (no function %llu); push->pop ms by priority awake/woken:",
         (unsigned long long)p->frames, (double)p->events / f, (double)p->runs / f, (unsigned long long)p->lost_fn);
     for (int q = 0; q < 6; q++) if (p->qwait_n[q][0] || p->qwait_n[q][1])
         OUT(" p%d %.3f/%.3f (%.1f/%.1f a frame)", q, p->qwait_n[q][0] ? (double)p->qwait[q][0] * ms / (double)p->qwait_n[q][0] : 0.0,
@@ -259,12 +260,6 @@ int etr_j2_prof_line(etr_j2_prof *p, uint64_t hz, char *b, size_t n) {
     for (int k = 0; k < 10 && s[k].fn && (s[k].chain_exec || s[k].chain_queue); k++) {
         int pp = 0; for (int q = 1; q < 6; q++) if (s[k].push_prio[q] > s[k].push_prio[pp]) pp = q;
         OUT(" main+%#llx %.2f/%.2f p%d", (unsigned long long)(s[k].fn - p->main_base), (double)s[k].chain_exec * ms / cn, (double)s[k].chain_queue * ms / cn, pp);
-    }
-    qsort(s, ETR_J2_FN_TOP, sizeof *s, cmp_ticks);
-    OUT("; top jobs ms a frame (runs a frame, prio):");
-    for (int k = 0; k < 12 && s[k].fn && s[k].n; k++) {
-        int pp = 0; for (int q = 1; q < 6; q++) if (s[k].push_prio[q] > s[k].push_prio[pp]) pp = q;
-        OUT(" main+%#llx %.2f (%.1f, p%d)", (unsigned long long)(s[k].fn > p->main_base ? s[k].fn - p->main_base : s[k].fn), (double)s[k].ticks * ms / f, (double)s[k].n / f, pp);
     }
     if (p->fns_over) OUT("; functions over the table %llu", (unsigned long long)p->fns_over);
 #undef OUT
@@ -292,7 +287,7 @@ static uint64_t g_sleeps[8][8] __attribute__((aligned(64)));
 static etr_j2_prio_tab g_prio __attribute__((aligned(64)));
 static uint8_t *g_mb; static int g_park_on, g_prio_n; static int64_t g_park_us = -1, g_park_ab, g_prio_ab;
 static uint64_t g_prio_fn[ETR_J2_PRIO_MAX], g_prio_p[ETR_J2_PRIO_MAX];
-uint64_t dm_jobtrace_ring(const etr_jt_ev **ev, uint64_t *mask) __attribute__((weak));   // hle_svc.c
+const void *dm_jobtrace_ring(uint64_t *entries) __attribute__((weak));   // hle_svc.c: {u64 idx; u64 pad[7]; entries}
 int dm_jobtrace_mode(void) __attribute__((weak));
 uint64_t dm_nvn_frame_count(void) __attribute__((weak));
 int dm_nativeos_sem_release(void *s, int n);
@@ -341,7 +336,7 @@ static void prio_apply(int on) {
 }
 static uint64_t cntfrq(void) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f ? f : 19200000; }
 
-// the thread: the park line every 10 s (and at each A/B change), the census of the ring every 2 ms (DM_JOB_PROF)
+// the thread: the park line every 10 s (and at each A/B change), the chain census of the ring every 2 ms (with DM_ETR_JOBPROF)
 static etr_j2_prof g_prof; static int g_prof_on;
 static void *j2_thread(void *arg) {
     (void)arg;
@@ -361,7 +356,8 @@ static void *j2_thread(void *arg) {
             if (ph != ph_prio) { if (ph_prio >= 0) changed = 1; ph_prio = ph; prio_apply(ph); }
         }
         if (g_prof_on && dm_jobtrace_ring) {
-            const etr_jt_ev *ev; uint64_t mask; const uint64_t n = dm_jobtrace_ring(&ev, &mask);
+            uint64_t ne = 0; const uint8_t *rg = (const uint8_t *)dm_jobtrace_ring(&ne);
+            const etr_jt_ev *ev = (const etr_jt_ev *)(const void *)(rg + 64); const uint64_t mask = ne - 1, n = __atomic_load_n((const uint64_t *)(const void *)rg, __ATOMIC_ACQUIRE);
             const uint64_t lim = n > 32 ? n - 32 : 0;   // (the newest entries may still be being written)
             if (lim > seen + mask / 2) seen = lim - mask / 2;   // (fell behind: skip)
             for (; seen < lim; seen++) { etr_jt_ev e = ev[seen & mask]; etr_j2_prof_feed(&g_prof, &e); }
@@ -411,12 +407,12 @@ void dm_etr_jobs2_patch(module_t *m) {
     g_prio_ab = env_i("DM_JOB_PRIO_AB", 0);
     if (g_prio_n && memcmp(m->base + ETR_J2_PRIO_SITE, etr_j2_prio_words, 16)) { LOG("[jobs2] prio: main+%#x is not the expected build: off", ETR_J2_PRIO_SITE); g_prio_n = 0; }
     if (g_prio_n) { prio_apply(g_prio_ab <= 0); prio = etr_j2_prio_tramp(t + 64, 32, mb, (uint64_t)(uintptr_t)&g_prio); }
-    if (env_i("DM_JOB_PROF", 0) > 0) {
-        const etr_jt_ev *ev = NULL; uint64_t mask = 0;
-        if (!dm_jobtrace_ring || !dm_jobtrace_mode || dm_jobtrace_mode() != 1) LOG("[jobs2] DM_JOB_PROF=1 needs the full job trace (DM_JOBTRACE=1, installed before): off");
+    if (env_i("DM_ETR_JOBPROF", 0) > 0) {
+        uint64_t ne = 0;
+        if (!dm_jobtrace_ring || !dm_jobtrace_mode || dm_jobtrace_mode() != 1 || !dm_jobtrace_ring(&ne) || !ne || (ne & (ne - 1))) LOG("[jobs2] chain census: needs the full job trace (DM_JOBTRACE=1): off");
         else if (memcmp(m->base + ETR_J2_WRAP, k_wrap_words, 16)) LOG("[jobs2] prof: the wrapper main+%#x is not the expected build: off", ETR_J2_WRAP);
         else if (etr_j2_prof_init(&g_prof, mb)) LOG("[jobs2] prof: no memory: off");
-        else { (void)dm_jobtrace_ring(&ev, &mask); prof = inner_tramp(t + 96, 32, mb, (uint64_t)(uintptr_t)ev - 64); }   // (the ring's index word: 64 bytes before its entries)
+        else prof = inner_tramp(t + 96, 32, mb, (uint64_t)(uintptr_t)dm_jobtrace_ring(&ne));
     }
     if (!park && !prio && !prof) { munmap(t, 4096); return; }
     if (mprotect(t, 4096, PROT_READ | PROT_EXEC)) { LOG("[jobs2] trampoline mprotect errno %d: off", errno); return; }
@@ -440,7 +436,7 @@ void dm_etr_jobs2_patch(module_t *m) {
     } else g_prio_n = 0;
     if (prof) {
         if (patch4(m->base + ETR_J2_WRAP, k_wrap_words, (uint64_t)(uintptr_t)(t + 96))) LOG("[jobs2] prof: wrapper patch failed: off");
-        else { g_prof_on = 1; LOG("[jobs2] prof (DM_JOB_PROF=1): the job census from the trace ring every 2 ms, a line every 10 s; the wrapper main+%#x names the job function", ETR_J2_WRAP); }
+        else { g_prof_on = 1; LOG("[jobs2] chain census (with DM_ETR_JOBPROF): the trace ring every 2 ms, a line every 10 s; the wrapper main+%#x names the job function (event 14 Inner)", ETR_J2_WRAP); }
     }
     if (g_park_on || g_prio_n || g_prof_on) { pthread_t th; if (pthread_create(&th, NULL, j2_thread, NULL) == 0) pthread_detach(th); }
 }

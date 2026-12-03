@@ -43,6 +43,9 @@ int etr_vkn_nvnd_boot(int mode) {
     if (mode != 1) return 0;
     g_mask = env_mask("DM_VK_NATIVE_NVNDIRECT", ETR_ND_ALL, ETR_ND_ALL);
     g_cen = env_mask("DM_VK_NATIVE_NVNCEN", 0, 1);
+#ifdef DM_NO_HLE_NVN
+    if (g_cen) { LOG(RED "[vkn] NVN (7.3): DM_VK_NATIVE_NVNCEN=1 times the entries through the HLE's thunks, not in this build (7.3б): off"); g_cen = 0; }
+#endif
     if (g_cen && !getenv("DM_NVN_PROF")) setenv("DM_NVN_PROF", "1", 1);   // (before the direct boot reads it and before the HLE's slots are made)
     g_on = 1;
     LOG("[vkn] NVN (7.3): DM_VK_NATIVE_NVNDIRECT=%d (route B's loader %s, command memory %s), DM_VK_NATIVE_NVNCEN=%d%s", g_mask,

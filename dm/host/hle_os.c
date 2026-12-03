@@ -177,6 +177,7 @@ static void gfz_hold_sync(void) {   // under g_gfz_mu, after the clock state cha
 }
 void gfz_hold_sync_(void) { gfz_hold_sync(); }
 void guest_clock_freeze(int on) { guest_clock_freeze_for(0, on); }
+int dm_guest_clock_frozen(void) { return atomic_load(&g_gfz) != 0; }   // [Р28] any freeze reason (hle_svc.c jobwatch: quiet while frozen)
 // 熵源：缺省真随机（arc4random）；DM_DETCLOCK 开时改为固定种子的 splitmix64 流（回放画面逐字节可比用，营地蓝火粒子两遍不同）。
 // 两处出口（libc getentropy、svc GetInfo RandomEntropy）共用一条流；调用次数在日志里报（首次与每 1000 次）
 // Entropy source: true random by default (arc4random); with DM_DETCLOCK on it becomes a fixed-seed splitmix64 stream (so that replay pictures are byte-for-byte comparable, the camp blue fire particles differed between two passes).

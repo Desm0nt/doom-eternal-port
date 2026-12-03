@@ -12,7 +12,7 @@ SRC="dm/host/tests/etr_safe_test.c dm/host/hle_etr_safe.c"
 D="-std=gnu11 -D_GNU_SOURCE -DDM_GAME_DOOM=1 -DDM_GAME_ETERNAL=1 -g -O1 -Wall -Wextra -Wno-unused-parameter -Idm/android/compat/include -Idm/host -Idm/gfx/nvn/include"
 rc=0
 for tr in notr tr; do
-  case $tr in notr) T="-DDM_NO_TRANSLATOR=1";; tr) T="";; esac
+  case $tr in notr) T="-DDM_NO_TRANSLATOR=1 -DDM_NO_HLE_NVN=1";; tr) T="";; esac   # [7.3б] notr = the eternal default: no translator, no HLE NVN
   for v in plain asan tsan; do
     case $v in plain) F="";; asan) F="-fsanitize=address,undefined -fno-omit-frame-pointer";; tsan) F="-fsanitize=thread";; esac
     exe=$B/etr_safe_${tr}_$v; mkdir -p $B/safe_${tr}_$v

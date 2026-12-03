@@ -16,7 +16,7 @@
 //           (TEXFILL_GPU), the pipeline warm-up and its cache file (WARM), one module / pipeline build at a time (DM_GFX_PIPE_SERIAL=1);
 //   step 3  + the conservative basics of route B (was: the translator, DM_VK_NATIVE=0): no surface queries / conditional rendering (VIS=0,
 //           "б": draw what Umbra gave), pools mapped anywhere (POOL_PLACE=0), one submit per buffer (SUBMIT=0), NVN calls through the
-//           thunks (DIRECT=0), every draw call locked (DRAWFAST=0), no draw sort (SORT=0), no render-target sharing (ALIAS=0), physical
+//           thunks (DIRECT=0; not in a build without the HLE NVN, 7.3б), every draw call locked (DRAWFAST=0), no draw sort (SORT=0), no render-target sharing (ALIAS=0), physical
 //           pools on the HLE's memfd instead of our exported dma-buf (NONVN=0x1e).
 // Each "=0" is the documented old behaviour of its switch (owner rule: new on by default, old = 0), not a new path.
 // DM_SAFE_MODE: unset / auto = the counted step; 0 / off = none; on = at least step 1; 1..3 = that step.
@@ -55,7 +55,10 @@ static const etr_safe_switch k_etr_safe_rows[] = {
     {"DM_VK_NATIVE_SH", "0", 2}, {"DM_VK_NATIVE_BCGPU", "0", 2}, {"DM_VK_NATIVE_TEXFILL_GPU", "0", 2}, {"DM_VK_NATIVE_WARM", "0", 2},
     {"DM_GFX_PIPE_SERIAL", "1", 2},
     // step 3: route B's conservative basics (the rung the translator was)
-    {"DM_VK_NATIVE_VIS", "0", 3}, {"DM_VK_NATIVE_POOL_PLACE", "0", 3}, {"DM_VK_NATIVE_SUBMIT", "0", 3}, {"DM_VK_NATIVE_DIRECT", "0", 3},
+    {"DM_VK_NATIVE_VIS", "0", 3}, {"DM_VK_NATIVE_POOL_PLACE", "0", 3}, {"DM_VK_NATIVE_SUBMIT", "0", 3},
+#ifndef DM_NO_HLE_NVN   // [7.3б] the thunks and the big-stack wrapper are the HLE NVN's: a build without it keeps DIRECT=1 (hle_etr_vkn_direct.c)
+    {"DM_VK_NATIVE_DIRECT", "0", 3},
+#endif
     {"DM_VK_NATIVE_DRAWFAST", "0", 3}, {"DM_VK_NATIVE_SORT", "0", 3}, {"DM_VK_NATIVE_ALIAS", "0", 3}, {"DM_VK_NATIVE_NONVN", "0x1e", 3},
 };
 enum { ETR_SAFE_ROWS = sizeof k_etr_safe_rows / sizeof k_etr_safe_rows[0] };
@@ -70,7 +73,11 @@ static inline const char *etr_safe_step_text(int step) {
     case 0: return "nothing changed";
     case 1: return "route B's stage-5 techniques off (two-phase pre-pass + HiZ, own clusters, own TAA, depth by aspect, light + fog in one pass, STORE_OP_NONE, light vertex modules, visible-only series, compute mip chains): the frame as fast53 drew it";
     case 2: return "step 1 + draws recorded in data, their series, parallel recording, the compute cull, the compute patches, GPU BC / de-swizzle, the pipeline warm-up off; one pipeline build at a time";
+#ifdef DM_NO_HLE_NVN
+    default: return "step 2 + route B's conservative basics: no surface queries / conditional rendering, pools mapped anywhere, one submit per buffer, no draw sort, no render-target sharing, physical pools on a memfd";
+#else
     default: return "step 2 + route B's conservative basics: no surface queries / conditional rendering, pools mapped anywhere, one submit per buffer, NVN calls through the thunks, no draw sort, no render-target sharing, physical pools on the HLE's memory";
+#endif
     }
 }
 

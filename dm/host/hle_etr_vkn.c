@@ -262,6 +262,7 @@ void etr_vkn_hiz_install(void) __attribute__((weak));   // [5.4г 1.12] hle_etr_
 void etr_vkn_hiz_census(void) __attribute__((weak));
 void etr_vkn_sort_install(void) __attribute__((weak));   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c
 void etr_vkn_tricull_install(const void *main_base, uint64_t text_end) __attribute__((weak));   // [3.15 26.11] hle_etr_vkn_tricull.c
+int etr_dup_install(uint8_t *base, uint64_t size, uint64_t text_end) __attribute__((weak));       // [dup 3.12] hle_etr_dup.c
 void etr_vkn_ncull_install(void) __attribute__((weak));   // [3.15б 27.11] hle_etr_vkn_ncull.c
 void etr_vkn_sort_census(void) __attribute__((weak));
 void etr_vkn_light1_install(void) __attribute__((weak));   // [4.4 29.11] hle_etr_vkn_light1.c: the light and the fog application in one pass
@@ -282,6 +283,8 @@ int etr_vkn_lshd_install(uint8_t *base, uint64_t size, uint64_t text_end) __attr
 void etr_vkn_lshd_census(void) __attribute__((weak));
 void etr_vkn_bc_census(void) __attribute__((weak));    // [4.3 27.11] hle_etr_vkn_bc.c: BC textures by route
 int etr_vkn_smerge_install(void) __attribute__((weak));   // [5.4а 30.11] hle_etr_vkn_smerge.c: DM_VK_NATIVE_STATICCENSUS (census only)
+int etr_gfast_install(uint8_t *base, uint64_t size, uint64_t text_end) __attribute__((weak));   // [6.8 3.12] hle_etr_gfast.c
+int etr_gprof_install(uint8_t *main_base, uint64_t main_size) __attribute__((weak));            // [6.8 3.12] hle_etr_gprof.c
 void etr_vkn_smerge_census(void) __attribute__((weak));
 int etr_vkn_tpp_install(uint8_t *base, uint64_t size) __attribute__((weak));   // [5.9 2.12] hle_etr_vkn_tpp.c: DM_VK_NATIVE_TPP (census), DM_VK_NATIVE_LODBIAS
 void etr_vkn_tpp_census(void) __attribute__((weak));
@@ -362,6 +365,8 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE) { etr_vkn_frame_install(m->base, m->size); etr_vkn_pass_install(); }   // [2.1 / 2.4] the native entries (hle_etr_vkn_frame.c / _pass.c)
     if (g_mode == VKN_NATIVE) etr_vkn_parrec_install((uint8_t *)m->base, m->size);   // [P3] hle_etr_vkn_parrec.c (DM_VK_NATIVE_PARREC)
     etr_vkn_lod_install((uint8_t *)m->base, m->size);   // [lod 29.11] hle_etr_vkn_lod.c: entry notes of the LOD jobs (census only)
+    if (etr_gfast_install) etr_gfast_install((uint8_t *)m->base, m->size, m->text_end);   // [6.8 3.12] hle_etr_gfast.c: DM_GAME_FAST_<name>, DM_GAME_FAST_AB
+    if (etr_gprof_install) etr_gprof_install((uint8_t *)m->base, m->size);               // [6.8 3.12] hle_etr_gprof.c: DM_GAME_PCPROF (off by default)
     if (etr_vkn_smerge_install) etr_vkn_smerge_install();   // [5.4а 30.11] hle_etr_vkn_smerge.c: reads the LOD job block (census only)
     if (etr_vkn_tpp_install) etr_vkn_tpp_install((uint8_t *)m->base, m->size);   // [5.9 2.12] hle_etr_vkn_tpp.c: the census (off by default) and DM_VK_NATIVE_LODBIAS (1 by default since 2.12, owner)
     if (g_mode == VKN_NATIVE) etr_vkn_prof_install();   // [2.8] DM_VK_NATIVE_PROF / _DUMP (hle_etr_vkn_prof.c)
@@ -373,6 +378,7 @@ void etr_vkn_after_load(void) {
     if (g_mode == VKN_NATIVE && etr_vkn_lpre_install) etr_vkn_lpre_install((uint8_t *)m->base, m->size, m->text_end);   // [2.3 27.11] hle_etr_vkn_loop_pre.c: DM_VK_NATIVE_OWNLOOP_PRE, the pre-pass surface loops -> ours (after wrap + parrec)
     if (g_mode == VKN_NATIVE && etr_vkn_lshd_install) etr_vkn_lshd_install((uint8_t *)m->base, m->size, m->text_end);   // [2.4 28.11] hle_etr_vkn_loop_shade.c: DM_VK_NATIVE_OWNLOOP_SHADE, the six shading loops of 0x334cb80 -> ours
     if (g_mode == VKN_NATIVE && etr_vkn_tricull_install) etr_vkn_tricull_install(m->base, m->text_end);   // [3.15 26.11] hle_etr_vkn_tricull.c: DM_VK_NATIVE_TRICULL, the records check
+    if (g_mode == VKN_NATIVE && etr_dup_install) etr_dup_install((uint8_t *)m->base, m->size, m->text_end);   // [dup 3.12] hle_etr_dup.c: DM_ETR_DUP_TCREC / _AB, DM_ETR_JOBPROF
     if (g_mode == VKN_NATIVE && etr_vkn_ncull_install) etr_vkn_ncull_install();   // [3.15б 27.11] hle_etr_vkn_ncull.c: DM_VK_NATIVE_CULL (the kernel is made at the first program with a culling GS)
     if (g_mode == VKN_NATIVE && etr_vkn_sort_install) etr_vkn_sort_install();   // [3.6 / 3.8 26.11] hle_etr_vkn_sort.c: DM_VK_NATIVE_SORT / _PREMERGE / _PCEN (after the profiler)
     if (g_mode == VKN_NATIVE && etr_vkn_merge_install) etr_vkn_merge_install();   // [3.6б 27.11] hle_etr_vkn_merge.c: DM_VK_NATIVE_MERGE / _MAX

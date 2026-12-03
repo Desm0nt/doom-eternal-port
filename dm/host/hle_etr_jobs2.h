@@ -1,6 +1,6 @@
 // [jobs2 3.12] The game's job system, measured and tuned from the worker loop: hle_etr_jobs2.c (study docs/JOBS_STUDY_2026-12-03.md).
 //   DM_JOB_PARK_US   spin before a worker sleeps (us; unset = the game's own jobs_parkAfterUs, 50); live, A/B: DM_JOB_PARK_AB=<s>
-//   DM_JOB_PROF=1    per-frame census of the jobs from the job trace ring (needs DM_JOBTRACE=1): the chain before the recording, top jobs
+//   with DM_ETR_JOBPROF=1 (dup's job census): the chain of jobs before the recording, a frame (needs DM_JOBTRACE=1), "[jobs] chain/10s"
 //   DM_JOB_PRIO_LIST priorities of listed job functions at their creation (main+0x2d17200): "0x123456[:p],..." (empty = off); A/B: DM_JOB_PRIO_AB=<s>
 // Pure parts (instruction words, parsing, the census on a list of trace events) are host-tested: dm/host/tests/etr_jobs2_test.c.
 #pragma once
@@ -32,7 +32,7 @@ int64_t etr_j2_us_ticks(int64_t us);                  // 19.2 MHz (the guest's s
 int etr_j2_parse_list(const char *s, uint64_t *off, uint64_t *prio, int cap);
 int etr_j2_ab_phase(int64_t ab_s, uint64_t mono_s);   // 1 = the new value's half (as DM_HLE_SPIN_AB: seconds / N even), ab_s <= 0: 1
 
-// ---- the census of the trace ring (DM_JOB_PROF) ----
+// ---- the chain census of the trace ring (with DM_ETR_JOBPROF) ----
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } etr_jt_ev;   // hle_svc.c's ring entry
 enum { ETR_JT_ACQ = 0, ETR_JT_REL = 3, ETR_JT_PUSH = 4, ETR_JT_POP = 5, ETR_JT_RUN = 6, ETR_JT_RUNPAR = 7, ETR_JT_RUNEND = 9, ETR_JT_DONE = 10 };
 enum { ETR_J2_FN_TOP = 64, ETR_J2_THR = 32, ETR_J2_CHAIN = 24, ETR_J2_REC = 1 << 18 };
