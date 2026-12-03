@@ -19,6 +19,11 @@
 extern int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t height, const int32_t crop[4], int32_t interval) __attribute__((weak));
 // [2.13] the same presenter taking the image in its resting layout (its command buffer moves it to TRANSFER_SRC and back): no submit of ours
 extern int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) __attribute__((weak));
+// [apres 3.12] the same presenter in two phases (cfg.apresent): phase A = dm_vk_present_image_rest up to and including the present's vkQueueSubmit on
+// the calling thread (*pending = 1: phase B left), phase B = vkQueuePresentKHR and what follows it (0 = done / nothing left, else the VkResult the
+// one-call present would have returned)
+extern int dm_vk_present_submit_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval, int *pending) __attribute__((weak));
+extern int dm_vk_present_finish(void) __attribute__((weak));
 // The safe-mode ladder (gfx/vulkan/engine/xbg_safe_mode.inc; weak): a lost device / a fence that never signals, once per process.
 extern int xbg_safe_mode_record(const char *why) __attribute__((weak));
 // [ETERNAL 7.4 3.12] route B's ladder (host/hle_etr_safe.c; weak): the test DM_GFX_FAKE_GPU_CRASH before a submit (1 = fail it with
@@ -138,6 +143,109 @@ void vkn_mtf_test_set_stamps(int on);   // [ovl 27.11] host tests: the timeline'
 void vkn_mtf_test_set_stamps(int on) { pthread_mutex_lock(&g.mu); g.cfg.stamps = on; pthread_mutex_unlock(&g.mu); }
 void vkn_mtf_test_set_gpu_gate(int on);   // [pres 27.11] host tests: the GPU-waited gates at run time
 void vkn_mtf_test_set_gpu_gate(int on) { pthread_mutex_lock(&g.mu); g.cfg.gpu_gate = on; pthread_mutex_unlock(&g.mu); }
+
+// ---- [apres 3.12] the asynchronous present (cfg.apresent, vkn_mtf.h) ----
+// One present thread ("dm-present", made at the first asynchronous present) runs phase B of the present phase A left: depth 1 (the next present's
+// acquire must not overtake it, so a second one could never be queued). ap.busy: from the post to the end of phase B - the cheap check of the
+// waits below. ap.mu is never held together with g.mu (the thread takes g.mu after phase B for the stats, pres_in and the failure path).
+enum { AP_ORDER_CAP_NS = 100000000ull, AP_ORDER_SLICE_NS = 2000000 };
+static struct {
+    pthread_mutex_t mu; pthread_cond_t cv;   // cv: a job posted / phase B done
+    pthread_t th; int started, stop, job;    // under mu
+    uint64_t post_ns;                        // under mu: when phase A handed the job over
+    _Atomic int busy, mode;                  // busy: a phase B posted and not finished; mode: the last present's (vkn_mtf_apresent_mode)
+    uint64_t ab_k;                           // under g.mu: the A/B period of the last present + 1 (0 = none yet)
+} ap = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+void vkn_mtf_test_set_apresent(int on, uint32_t ab_s, int present_rest);   // [apres 3.12] host tests: the asynchronous present (and present_rest) at run time
+void vkn_mtf_test_set_apresent(int on, uint32_t ab_s, int present_rest) { pthread_mutex_lock(&g.mu); g.cfg.apresent = on; g.cfg.apresent_ab_s = ab_s; g.cfg.present_rest = present_rest; ap.ab_k = 0; pthread_mutex_unlock(&g.mu); }
+static int ap_busy(void) { return atomic_load_explicit(&ap.busy, memory_order_acquire); }
+static void *ap_main(void *arg) {
+    (void)arg;
+#if defined(__linux__) || defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "dm-present");
+#endif
+    pthread_mutex_lock(&ap.mu);
+    for (;;) {
+        while (!ap.job && !ap.stop) pthread_cond_wait(&ap.cv, &ap.mu);
+        if (!ap.job) break;   // stopped with nothing left
+        const uint64_t post = ap.post_ns;
+        pthread_mutex_unlock(&ap.mu);
+        const uint64_t t0 = vkn_now_ns();
+        const int r = dm_vk_present_finish ? dm_vk_present_finish() : 0;
+        const uint64_t t1 = vkn_now_ns(), b = t1 - t0, hd = t0 > post ? t0 - post : 0;
+        pthread_mutex_lock(&g.mu);
+        g.st.apr_b++; g.st.apr_b_ns += b; if (b > g.st.apr_b_max_ns) g.st.apr_b_max_ns = b;
+        g.st.apr_hand_ns += hd; if (hd > g.st.apr_hand_max_ns) g.st.apr_hand_max_ns = hd;
+        if (r) {   // the failure path of a present (as present_impl's): counted, red, the fail hook, the device-lost latch
+            ST(present_fail, 1); g.st.apr_fail++;
+            if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter's vkQueuePresentKHR failed on the present thread (%s, %d) [apres]", vkn_mtf_result_name(r), r);
+            fail_note((VkResult)r, 1);
+        }
+        if (g.pres_in) g.pres_in--;   // (vkn_mtf_present left it counted: a suspend waits for this phase B)
+        pthread_mutex_unlock(&g.mu);
+        pthread_mutex_lock(&ap.mu);
+        ap.job = 0; atomic_store_explicit(&ap.busy, 0, memory_order_release); pthread_cond_broadcast(&ap.cv);
+    }
+    pthread_mutex_unlock(&ap.mu);
+    return NULL;
+}
+static int ap_post(void) {   // phase A left a present: 1 = handed to the present thread, 0 = no thread (the caller runs phase B itself)
+    pthread_mutex_lock(&ap.mu);
+    if (!ap.started) {
+        if (pthread_create(&ap.th, NULL, ap_main, NULL)) { pthread_mutex_unlock(&ap.mu); return 0; }
+        ap.started = 1;
+    }
+    ap.job = 1; ap.post_ns = vkn_now_ns(); atomic_store_explicit(&ap.busy, 1, memory_order_release);
+    pthread_cond_broadcast(&ap.cv);
+    pthread_mutex_unlock(&ap.mu);
+    return 1;
+}
+// a present's start: the previous phase B first (the "room" in the queue of depth 1). The caller holds no lock of vkn_mtf's.
+static void ap_room(void) {
+    if (!ap_busy()) return;
+    const uint64_t t0 = vkn_now_ns();
+    pthread_mutex_lock(&ap.mu); while (ap.job) pthread_cond_wait(&ap.cv, &ap.mu); pthread_mutex_unlock(&ap.mu);
+    const uint64_t d = vkn_now_ns() - t0;
+    pthread_mutex_lock(&g.mu); g.st.apr_room_waits++; g.st.apr_room_ns += d; pthread_mutex_unlock(&g.mu);
+}
+// before a vkQueueSubmit of the next frame (flush, early flush, begin of a listed buffer, CPU-gated tail, submit-each): the previous present's
+// phase B first, so its vkQueuePresentKHR (Android: the image's release, itself a queue operation) is ahead of the next frame's work in queue
+// order, as NVN's present on the Switch. Bounded (AP_ORDER_CAP_NS, then the submit goes: counted as a miss there). The caller holds no lock of
+// vkn_mtf's (phase B takes the presenter's locks and, on its waits, g.mu through vkn_mtf_gate_tick).
+static void ap_order(void) {
+    if (!ap_busy()) return;
+    const uint64_t t0 = vkn_now_ns();
+    pthread_mutex_lock(&ap.mu);
+    while (ap.job && vkn_now_ns() - t0 < AP_ORDER_CAP_NS) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += AP_ORDER_SLICE_NS; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&ap.cv, &ap.mu, &ts);
+    }
+    pthread_mutex_unlock(&ap.mu);
+    const uint64_t d = vkn_now_ns() - t0;
+    pthread_mutex_lock(&g.mu); g.st.apr_order_waits++; g.st.apr_order_ns += d; pthread_mutex_unlock(&g.mu);
+}
+static void ap_stop(void) {   // vkn_mtf_fini: the thread finishes what is posted and ends
+    pthread_mutex_lock(&ap.mu); const int st = ap.started; ap.stop = 1; pthread_cond_broadcast(&ap.cv); pthread_mutex_unlock(&ap.mu);
+    if (st) pthread_join(ap.th, NULL);
+    pthread_mutex_lock(&ap.mu); ap.started = 0; ap.stop = 0; ap.job = 0; atomic_store(&ap.busy, 0); atomic_store(&ap.mode, 0); pthread_mutex_unlock(&ap.mu);
+}
+int vkn_mtf_apresent_able(void) { return g.cfg.present_rest && dm_vk_present_submit_rest && dm_vk_present_finish; }
+int vkn_mtf_apresent_mode(void) { return atomic_load_explicit(&ap.mode, memory_order_relaxed); }
+// this present's mode (under mu): cfg.apresent, the A/B period (a log line at every switch)
+static int ap_mode_locked(void) {
+    if (!g.cfg.apresent || !vkn_mtf_apresent_able()) return 0;
+    if (!g.cfg.apresent_ab_s) return 1;
+    const uint64_t k = vkn_now_ns() / ((uint64_t)g.cfg.apresent_ab_s * 1000000000ull);
+    const int m = (k & 1) ? 0 : 1;
+    if (ap.ab_k != k + 1) {
+        if (ap.ab_k) g.st.apr_switches++;
+        ap.ab_k = k + 1;
+        vkn_logf("mtf: apresent A/B [apres]: %s from now on (DM_VK_NATIVE_APRESENT_AB=%u s; switches so far %llu)",
+                 m ? "ASYNC (vkQueuePresentKHR on the present thread)" : "SYNC (one presenter call, as DM_VK_NATIVE_APRESENT=0)", g.cfg.apresent_ab_s, (unsigned long long)g.st.apr_switches);
+    }
+    return m;
+}
 // [5.5f.1 2.12] host tests: the fence wait cap (0 = the default 5 s), the fence slots in use (n <= SUBS; refused while a slot >= n is busy)
 static void reap_locked(void);
 void vkn_mtf_test_set_fence_cap(uint64_t ns);
@@ -340,6 +448,7 @@ static int submit_x_locked(VkCommandBuffer *bufs, uint32_t nb, uint32_t nitems, 
     if (k == (st >= 0 ? 1u : 0u)) { g.pend_first = 0; return 0; }
     if (st >= 0) all[k++] = g.stamp[st].bot;
     if (atomic_load_explicit(&g.lost, memory_order_acquire)) { ST(lost_submits_dropped, 1); return submit_fail_locked(pro); }   // [С4/1 fast28] the device is gone
+    if (g.cause != VKN_MTF_C_FINI && ap_busy()) g.st.apr_order_miss++;   // [apres 3.12] the previous present's phase B still pending (ap_order's cap / a path without it)
     mtf_sub *s = sub_take_locked();
     if (!s) { ST(submit_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: no free fence for a submit: %u buffers lost", k); return submit_fail_locked(pro); }
     if (vkResetFences(g.dev, 1, &s->fence) != VK_SUCCESS) { ST(submit_fail, 1); return submit_fail_locked(pro); }
@@ -496,6 +605,7 @@ VkCommandBuffer vkn_mtf_begin(uint32_t ctx, uint32_t slot) {
     mtf_ctx *c = &g.c[ctx]; mtf_buf *b = &c->b[slot];
     if (c->open) { mtf_buf *o = &c->b[c->slot]; if (o->state == B_REC) { if (!c->redir) vkEndCommandBuffer(vkn_mt_vk_cb_slot(ctx, c->slot)); o->state = B_IDLE; } c->open = 0; }   // begun twice: the old one is dropped
     if (c->redir) { mtf_ctx *t = &g.c[c->redir - 1]; if (t->open) { vkEndCommandBuffer(vkn_mt_vk_cb_slot(c->redir - 1, t->slot)); t->b[t->slot].state = B_IDLE; t->open = 0; } c->redir = 0; ST(split_dropped, 1); }   // [П3]
+    if (b->state == B_LISTED && ap_busy()) { pthread_mutex_unlock(&g.mu); ap_order(); pthread_mutex_lock(&g.mu); }   // [apres 3.12] (a submit follows)
     if (b->state == B_LISTED) { if (b->serial > g.flush_upto) g.flush_upto = b->serial; g.cause = VKN_MTF_C_BEGIN; pump_locked(1, 1, 0); ST(early_flushes, 1); }
     const uint64_t s = b->serial;
     pthread_mutex_unlock(&g.mu);
@@ -578,6 +688,7 @@ void vkn_mtf_gate(uint32_t ctx, const volatile uint32_t *word, int mode, uint32_
 // ---- the queue ----
 uint64_t vkn_mtf_queue(uint32_t ctx) {
     if (!g.on || ctx >= g.cfg.nctx) return 0;
+    if (g.cfg.submit == VKN_MTF_SUBMIT_EACH) ap_order();   // [apres 3.12] (a submit follows)
     pthread_mutex_lock(&g.mu);
     mtf_ctx *c = &g.c[ctx]; uint32_t slot = c->slot; mtf_buf *b = &c->b[slot];
     if (b->state != B_ENDED) { pthread_mutex_unlock(&g.mu); ST(queue_none, 1); return 0; }
@@ -602,6 +713,7 @@ uint64_t vkn_mtf_queue(uint32_t ctx) {
 uint64_t vkn_mtf_queued(void) { return atomic_load_explicit(&g.qserial, memory_order_acquire); }   // [5.15ж 1.12] no lock: the newest serial only grows
 int vkn_mtf_flush(void) {
     if (!g.on) return -1;
+    ap_order();   // [apres 3.12] the previous present's vkQueuePresentKHR before the next frame's head
     pthread_mutex_lock(&g.mu);
     ST(flushes, 1);
     // an earlier frame's gated tail goes first (in order): forced when it blocked too long
@@ -615,6 +727,7 @@ void vkn_mtf_poke(void) {
     if (!g.on) return;
     pthread_mutex_lock(&g.mu);
     gg_check_locked(0, 1);   // [pres 27.11] the signal: the GPU-waited gates whose word holds the value go (vkSetEvent, no submit)
+    if (g.nlist && g.list[0].serial <= g.flush_upto && ap_busy()) { pthread_mutex_unlock(&g.mu); ap_order(); pthread_mutex_lock(&g.mu); }   // [apres 3.12]
     if (g.nlist && g.list[0].serial <= g.flush_upto) { g.cause = VKN_MTF_C_POKE; pump_locked(0, 0, 1); }
     pthread_mutex_unlock(&g.mu);
 }
@@ -723,6 +836,7 @@ static int wait_impl(uint64_t serial, uint64_t timeout_ns, uint64_t mark) {
     ST(waits, 1);
     pthread_mutex_lock(&g.mu);
     if (serial > atomic_load_explicit(&g.qserial, memory_order_relaxed)) { pthread_mutex_unlock(&g.mu); wait_took(t0); return 0; }   // (never queued)
+    if (timeout_ns && g.nlist && g.list[0].serial <= serial && ap_busy()) { pthread_mutex_unlock(&g.mu); ap_order(); pthread_mutex_lock(&g.mu); }   // [apres 3.12] (a submit follows)
     if (g.nlist && g.list[0].serial <= serial) {   // [5.5f.1] (listed items: the only serials not yet submitted)
         if (!timeout_ns) { pthread_mutex_unlock(&g.mu); return 0; }
         // queued but not submitted (the engine fenced and waits before its QueueFlush), or behind a closed gate: submit now
@@ -824,20 +938,26 @@ static void pro_back(VkCommandBuffer cb, void *arg) {
               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
-static uint64_t present_impl(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval);
+static uint64_t present_impl(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval, int mode, int *posted);
 // [Р27 3.12] the frame boundary of a suspend: a present waits here while suspended (the HLE's gfx_enter of nvnQueuePresentTexture); one past
-// this point is counted until it returns (the suspend waits for it)
+// this point is counted until it returns (the suspend waits for it). [apres 3.12] an asynchronous one until its phase B ends on the present thread.
 uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval) {
     if (!g.on || !img) return 0;
+    ap_room();   // [apres 3.12] the previous present's phase B first (depth 1: this present's acquire never overtakes it)
     pthread_mutex_lock(&g.mu);
     if (g.held) { ST(susp_pres_waits, 1); while (g.held) pthread_cond_wait(&g.hcv, &g.mu); }
     g.pres_in++;
+    const int mode = ap_mode_locked();   // [apres 3.12]
     pthread_mutex_unlock(&g.mu);
-    const uint64_t s = present_impl(img, fmt, w, h, levels, layers, rest, crop, interval);
-    pthread_mutex_lock(&g.mu); g.pres_in--; pthread_mutex_unlock(&g.mu);
+    int posted = 0;
+    const uint64_t t0 = vkn_now_ns();
+    const uint64_t s = present_impl(img, fmt, w, h, levels, layers, rest, crop, interval, mode, &posted);
+    const uint64_t d = vkn_now_ns() - t0;
+    pthread_mutex_lock(&g.mu); if (!posted) g.pres_in--; g.st.apr_pres[mode]++; g.st.apr_call_ns[mode] += d; pthread_mutex_unlock(&g.mu);
+    atomic_store_explicit(&ap.mode, mode, memory_order_relaxed);
     return s;
 }
-static uint64_t present_impl(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval) {
+static uint64_t present_impl(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval, int mode, int *posted) {
     const uint64_t t0 = vkn_now_ns();
     pthread_mutex_lock(&g.mu);
     if (vk_init_locked()) { pthread_mutex_unlock(&g.mu); ST(present_fail, 1); return 0; }
@@ -866,7 +986,11 @@ static uint64_t present_impl(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, 
         if (g.pro_open) { s = ++g.qserial; if (s > g.flush_upto) g.flush_upto = s; g.cause = VKN_MTF_C_PRESENT_OWN; submit_locked(NULL, 0, s); }   // (images entering rest since the last submit)
         pthread_mutex_unlock(&g.mu);
         const uint64_t tp = vkn_now_ns(); if (tl) tl(VKN_MTF_TL_PRESENT_CALL, s, 0, tp);
-        const int r = dm_vk_present_image_rest(img, fmt, w, h, rest, crop, interval);
+        int r, pend = 0;
+        if (mode) {   // [apres 3.12] phase A here; phase B (vkQueuePresentKHR ...) on the present thread, or here when there is no thread
+            r = dm_vk_present_submit_rest(img, fmt, w, h, rest, crop, interval, &pend);
+            if (!r && pend) { if (ap_post()) *posted = 1; else r = dm_vk_present_finish(); }
+        } else r = dm_vk_present_image_rest(img, fmt, w, h, rest, crop, interval);
         const uint64_t tq = vkn_now_ns(); if (tl) tl(VKN_MTF_TL_PRESENT_DONE, s, (uint64_t)(int64_t)r, tq); ST(present_call_ns, tq - tp);
         if (r) { ST(present_fail, 1); if (g.red_fail++ < 16) vkn_logf(RED "mtf: the presenter refused the frame (%s, %d)", vkn_mtf_result_name(r), r);
                  pthread_mutex_lock(&g.mu); fail_note((VkResult)r, 1); pthread_mutex_unlock(&g.mu); }
@@ -922,6 +1046,7 @@ uint32_t vkn_mtf_last_submit(VkCommandBuffer *cbs, uint32_t cap) {
 }
 void vkn_mtf_fini(void) {
     if (!g.on) return;
+    ap_stop();   // [apres 3.12] the present thread: what is posted runs, then it ends
     pthread_mutex_lock(&g.mu);
     g.held = 0; pthread_cond_broadcast(&g.hcv);   // [Р27]
     g.flush_upto = g.qserial; g.cause = VKN_MTF_C_FINI; pump_locked(1, 1, 0);

@@ -90,6 +90,30 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
     return 0;
 }
 static VkImageLayout layout_of(VkImage img) { mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)img); pthread_mutex_lock(&mk_mu); const VkImageLayout l = o ? o->gpu_layout : VK_IMAGE_LAYOUT_MAX_ENUM; pthread_mutex_unlock(&mk_mu); return l; }
+// [apres 3.12] the presenter from the resting layout (one call) and in two phases (android/vulkan_present.cpp's contract): phase A = the present's work
+// submitted (counted; its vkQueueSubmit is the presenter's own, not modelled), phase B = vkQueuePresentKHR: the queue lock held for g_ap_b_us (the
+// driver's time). Checks of the rules: a phase A while the previous phase B has not run (an acquire before the previous present: g_ap_early), a
+// vkQueueSubmit of ours between a phase A and its phase B (the next frame's work before the present: g_ap_bad), phase B on the caller's thread.
+static _Atomic int g_rest_calls, g_ap_a, g_ap_b, g_ap_bad, g_ap_early, g_ap_on_main, g_ap_res, g_ap_b_us; static int g_ap_sub_at_a; static pthread_t g_main_th;
+int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) {
+    (void)image; (void)format; (void)width; (void)height; (void)rest; (void)crop; (void)interval; atomic_fetch_add(&g_rest_calls, 1); return 0;
+}
+int dm_vk_present_submit_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval, int *pending) {
+    (void)image; (void)format; (void)width; (void)height; (void)rest; (void)crop; (void)interval;
+    if (atomic_load(&g_ap_b) != atomic_load(&g_ap_a)) atomic_fetch_add(&g_ap_early, 1);
+    pthread_mutex_lock(&mk_mu); g_ap_sub_at_a = mk_submits; pthread_mutex_unlock(&mk_mu);
+    atomic_fetch_add(&g_ap_a, 1); *pending = 1; return 0;
+}
+int dm_vk_present_finish(void) {
+    if (pthread_equal(pthread_self(), g_main_th)) atomic_fetch_add(&g_ap_on_main, 1);
+    dm_present_queue_lock();
+    const int us = atomic_load(&g_ap_b_us); if (us) usleep((useconds_t)us);
+    pthread_mutex_lock(&mk_mu); const int bad = mk_submits != g_ap_sub_at_a; pthread_mutex_unlock(&mk_mu);
+    dm_present_queue_unlock();
+    if (bad) atomic_fetch_add(&g_ap_bad, 1);
+    atomic_fetch_add(&g_ap_b, 1);
+    return atomic_exchange(&g_ap_res, 0);
+}
 
 static vkn_img *mkimg(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags u) {
     vkn_img_desc d; memset(&d, 0, sizeof d);
@@ -1102,6 +1126,73 @@ static void test_present_minimise(void) {
     CHECK_EQ(mk_errors, e0);
     printf("minimise: 10 rounds, a submitter in the background went through in <= %llu ms\n", (unsigned long long)sub_ms_max);
 }
+// ---- [apres 3.12] the asynchronous present (cfg.apresent): phase A on this thread, phase B (vkQueuePresentKHR, 20 ms of "driver" with the queue
+// lock held) on the present thread; every path of ours that submits the next frame's work waits for it (flush, early flush by a wait, begin of a
+// listed buffer, submit-each), the next present too (its acquire); a suspend waits for it like a present in flight; a phase B failure goes to the
+// present's failure path; =0: the one-call presenter, nothing of the two phases. The queue lock is a real mutex (mk_qlock_mu).
+static uint64_t ap_pres(void) { return vkn_mtf_present(g_win->img, g_win->d.format, 64, 32, g_win->d.levels, g_win->d.layers, vkn_rp_rest(g_win), NULL, 1); }
+static void ap_drain(void) { vkn_mtf_susp_report r; CHECK_EQ(vkn_mtf_suspend(1, 200, &r), 0); CHECK_EQ(vkn_mtf_suspend(0, 0, &r), 0); CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a)); }
+static void test_apres(void) {
+    extern void vkn_mtf_test_set_apresent(int, uint32_t, int);
+    g_main_th = pthread_self();
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = &g_qmu; pthread_mutex_unlock(&mk_mu);
+    const int e0 = mk_errors; vkn_mtf_stats s0, s1; vkn_mtf_stats_get(&s0);
+    vkn_mtf_test_set_apresent(1, 0, 1);
+    CHECK(vkn_mtf_apresent_able());
+    atomic_store(&g_ap_b_us, 20000);
+    uint64_t fs; const uint32_t slot = 0;
+    // 1. frames: the present returns before its phase B; the next frame's flush waits for it
+    for (int f = 0; f < 3; f++) {
+        frame(40 + f, 1, &fs);
+        const uint64_t t0 = vkn_now_ns(); const uint64_t ps = ap_pres(); const uint64_t dt = vkn_now_ns() - t0;
+        CHECK(ps >= fs); CHECK_EQ(vkn_mtf_apresent_mode(), 1);
+        printf("apres: frame %d: the present returned in %.2f ms (phase B: 20 ms of driver on the present thread)\n", f, dt / 1e6);
+    }
+    CHECK(vkn_mtf_wait(fs, UINT64_MAX));
+    // 2. each path that submits waits for the pending phase B: flush, an early flush by a wait, a begin of a listed buffer, submit-each
+    vkn_mtf_stats_get(&s1); const uint64_t ow0 = s1.apr_order_waits;
+    // (each present first: it pumps everything queued before it; the next frame's buffers come after it)
+    ap_pres(); rb(2, slot); rq(2, slot); CHECK_EQ(vkn_mtf_flush(), 0); CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a));                          // flush
+    ap_pres(); rb(3, slot); const uint64_t q3 = rq(3, slot); CHECK(vkn_mtf_wait(q3, UINT64_MAX)); CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a));   // early flush by a wait
+    ap_pres(); rb(4, slot); rq(4, slot); vkn_rp_rec_begin(g_rec[4], vkn_mtf_begin(4, slot), slot); CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a)); // begin of a listed buffer
+    rq(4, slot); vkn_mtf_flush();
+    extern void vkn_mtf_test_set_submit(int);
+    ap_pres(); rb(5, slot); vkn_mtf_test_set_submit(VKN_MTF_SUBMIT_EACH); rq(5, slot); vkn_mtf_test_set_submit(VKN_MTF_SUBMIT_ONE);
+    CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a));                                                                                              // submit-each
+    vkn_mtf_stats_get(&s1); CHECK(s1.apr_order_waits - ow0 >= 4);
+    // 3. two presents in a row: the second one's phase A waits for the first one's phase B (room, depth 1)
+    const uint64_t rw0 = s1.apr_room_waits;
+    ap_pres(); ap_pres(); vkn_mtf_stats_get(&s1); CHECK_EQ(s1.apr_room_waits - rw0, 1);
+    // 4. a suspend while phase B runs: it waits for it (a present in flight), nothing of the present left when it returns; the release makes nothing
+    ap_drain(); ap_pres();
+    vkn_mtf_susp_report r; const uint64_t t1 = vkn_now_ns();
+    CHECK_EQ(vkn_mtf_suspend(1, 200, &r), 0);
+    const uint64_t dts = vkn_now_ns() - t1;
+    CHECK_EQ(r.pres_waited, 1); CHECK_EQ(atomic_load(&g_ap_b), atomic_load(&g_ap_a)); CHECK(r.idle);
+    CHECK_EQ(vkn_mtf_suspend(0, 0, &r), 0); CHECK_EQ(r.released, 0);
+    printf("apres: a suspend during phase B waited %.2f ms for it\n", dts / 1e6);
+    // 5. a failing phase B (an error other than OUT_OF_DATE / SURFACE_LOST, which the presenter handles at its next present): the present's failure path
+    vkn_mtf_stats_get(&s0);
+    atomic_store(&g_ap_res, (int)VK_ERROR_OUT_OF_HOST_MEMORY); ap_pres(); ap_drain();
+    vkn_mtf_stats_get(&s1); CHECK_EQ(s1.present_fail - s0.present_fail, 1); CHECK_EQ(s1.apr_fail - s0.apr_fail, 1); CHECK_EQ(s1.last_fail, VK_ERROR_OUT_OF_HOST_MEMORY);
+    // 6. =0: the one-call presenter, nothing of the two phases
+    const int a0 = atomic_load(&g_ap_a), rc0 = atomic_load(&g_rest_calls);
+    vkn_mtf_test_set_apresent(0, 0, 1);
+    frame(50, 1, &fs); ap_pres(); CHECK_EQ(vkn_mtf_apresent_mode(), 0);
+    CHECK_EQ(atomic_load(&g_ap_a), a0); CHECK_EQ(atomic_load(&g_rest_calls) - rc0, 1);
+    CHECK(vkn_mtf_wait(fs, UINT64_MAX));
+    vkn_mtf_stats_get(&s1);
+    CHECK_EQ(atomic_load(&g_ap_bad), 0); CHECK_EQ(atomic_load(&g_ap_early), 0); CHECK_EQ(atomic_load(&g_ap_on_main), 0); CHECK_EQ(s1.apr_order_miss, 0);
+    CHECK_EQ(s1.apr_b, (uint64_t)atomic_load(&g_ap_b)); CHECK(s1.apr_pres[1] >= 11); CHECK(s1.apr_pres[0] >= 1);
+    printf("apres: %d presents in two phases, phase B %.2f ms avg / %.2f max, hand-off %.3f ms avg; next-frame submits that waited %llu (%.1f ms), room waits %llu (%.1f ms)\n",
+           atomic_load(&g_ap_a), s1.apr_b ? s1.apr_b_ns / 1e6 / s1.apr_b : 0.0, s1.apr_b_max_ns / 1e6, s1.apr_b ? s1.apr_hand_ns / 1e6 / s1.apr_b : 0.0,
+           (unsigned long long)s1.apr_order_waits, s1.apr_order_ns / 1e6, (unsigned long long)s1.apr_room_waits, s1.apr_room_ns / 1e6);
+    atomic_store(&g_ap_b_us, 0);
+    vkn_mtf_test_set_apresent(0, 0, 0);
+    pthread_mutex_lock(&mk_mu); mk_qlock_mu = NULL; pthread_mutex_unlock(&mk_mu);
+    CHECK_EQ(mk_errors, e0);
+    all_rest("apres");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     vkn_set_mode(VKN_NATIVE);
@@ -1134,6 +1225,7 @@ int main(void) {
     test_stamps();   // [ovl 27.11]
     test_split();    // [P3]
     test_hold();     // [4.4 29.11]
+    test_apres(); printf("apres: done\n");   // [apres 3.12]
     vkn_mtf_stats s; vkn_mtf_stats_get(&s);
     printf("stats: begins %llu queued %llu flushes %llu submits %llu early %llu ring waits %llu gates %llu forced %llu prologues %llu presents %llu fails %llu/%llu\n",
            (unsigned long long)s.begins, (unsigned long long)s.queued, (unsigned long long)s.flushes, (unsigned long long)s.submits, (unsigned long long)s.early_flushes,

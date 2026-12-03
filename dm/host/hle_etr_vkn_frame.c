@@ -67,10 +67,19 @@
 //                         the clock stops. Before (3.12, three crashes): a pause between the QueueFlush and the job's EventSignal left the GPU in
 //                         vkCmdWaitEvents for the whole pause; the kernel driver's 2 s hang timeout reset it: VK_ERROR_DEVICE_LOST. The translator's
 //                         drain (x_drain / mtl_drain: a no-op on route B, a red line) is not called. 0 = as before.
+//   DM_VK_NATIVE_APRESENT [apres 3.12] 1 (default): the asynchronous present (vkn_mtf cfg.apresent): nvnQueuePresentTexture returns once the present's
+//                         own GPU work is submitted (window checks, acquire, RCAS + copy / blit, vkQueueSubmit on this thread); vkQueuePresentKHR (~0.9 ms
+//                         in the driver / the compositor's queue on the phone, gidle 3.12), the ADPF report and the pacing time go to vkn_mtf's present
+//                         thread, so the next frame's MAIN begins ~1 ms earlier. Order as on the Switch: the present's work is queued before the next
+//                         frame's, its vkQueuePresentKHR before the next frame's first submit and before the next acquire; Р27 waits for it. Needs
+//                         DM_VK_NATIVE_PRESENT_REST=1 and the presenter's two phases (else as 0, said at install). 0 = one presenter call (as before).
+//   DM_VK_NATIVE_APRESENT_AB [apres 3.12] <s> (default 0): A/B on the fly with APRESENT=1 - asynchronous in even periods of s seconds, synchronous in odd
+//                         ones (a line at every switch; "[vkn] apresent/10s" splits its numbers by mode) - for the owner's free play in combat.
 #ifdef DM_GAME_ETERNAL
 #include "hle.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../gfx/nvn/nvn_obj.h"
@@ -123,6 +132,25 @@ static etr_vkn_rec g_rec[ETR_CTX_REC];   // [P3] the 13 + the chunk recorders (h
 static int g_on, g_submit = 1, g_gate_ms = 50, g_fmark = 1, g_prest = 1;   // [2.13] g_fmark: DM_VK_NATIVE_FENCEMARK, g_prest: DM_VK_NATIVE_PRESENT_REST
 static int g_nowait = 1;   // [pres 27.11] DM_VK_NATIVE_PRESENT_NOWAIT
 static int g_hold = 1, g_hold_gate_ms = 200;   // [Р27 3.12] DM_VK_NATIVE_HOLD, DM_VK_NATIVE_HOLD_GATE_MS
+static int g_apres = 1, g_apres_ab;            // [apres 3.12] DM_VK_NATIVE_APRESENT, DM_VK_NATIVE_APRESENT_AB
+// [apres 3.12] the census of "[vkn] apresent/10s", by the present's mode (0 one call, 1 async): the next frame's MAIN begin after the present's return
+// (us: n, sum, sum of squares, min), the interval between two presents of the same mode (us: n, sum). The game thread writes, the census reads.
+static _Atomic uint64_t g_apr_ret, g_apr_prev;   // the last present's return (ns, 0 = taken by a MAIN begin) | its mode << 63; the one before (ns)
+static _Atomic uint64_t c_apr_hd_n[2], c_apr_hd_us[2], c_apr_hd_sq[2], c_apr_hd_min[2], c_apr_iv_n[2], c_apr_iv_us[2];
+static void apr_note_ret(void) {   // n_present, right after vkn_mtf_present
+    const uint64_t t = vkn_now_ns(), m = (uint64_t)(vkn_mtf_apresent_mode() != 0), pv = atomic_exchange_explicit(&g_apr_prev, t | m << 63, RLX);
+    if (pv && (pv >> 63) == m) { const uint64_t p0 = pv & ~(1ull << 63); if (t > p0 && t - p0 < 1000000000ull) { atomic_fetch_add_explicit(&c_apr_iv_n[m], 1, RLX); atomic_fetch_add_explicit(&c_apr_iv_us[m], (t - p0) / 1000, RLX); } }
+    atomic_store_explicit(&g_apr_ret, t | m << 63, RLX);
+}
+static void apr_note_head(void) {   // n_begin of MAIN: the frame's head
+    const uint64_t r = atomic_exchange_explicit(&g_apr_ret, 0, RLX); if (!r) return;
+    const uint64_t m = r >> 63, t0 = r & ~(1ull << 63), t = vkn_now_ns();
+    if (t <= t0 || t - t0 >= 1000000000ull) return;
+    const uint64_t us = (t - t0) / 1000;
+    atomic_fetch_add_explicit(&c_apr_hd_n[m], 1, RLX); atomic_fetch_add_explicit(&c_apr_hd_us[m], us, RLX); atomic_fetch_add_explicit(&c_apr_hd_sq[m], us * us, RLX);
+    uint64_t mn = atomic_load_explicit(&c_apr_hd_min[m], RLX);
+    while ((!mn || us + 1 < mn) && !atomic_compare_exchange_weak_explicit(&c_apr_hd_min[m], &mn, us + 1, RLX, RLX)) {}
+}
 // [5.15з 2.12] DM_VK_NATIVE_PARREC_VISBEGIN=1 (default): a chunk recorder's visibility begin (the counter's feedback of the slot's last
 // recording - hle_etr_vkn_pre2.c, ~1400 records a shading chunk - the HiZ flags, the counter's arm dispatch) runs on the chunk's own thread
 // at its start (etr_vkn_rec_chunk_start, hle_etr_vkn_parrec.c run_chunk), the chunks at once, instead of one after the other on the
@@ -366,7 +394,7 @@ static void n_begin(NVNcommandBuffer *c) {
     etr_vkn_rec *r = &g_rec[v >> 1];
     const uint32_t slot = (uint32_t)(v & 1);
     if (r->rec) { if (etr_vkn_shc_event) etr_vkn_shc_event(r->ctx, 5 /* ETR_SHC_EV_CLOSE */); vkn_rp_rec_close(r->rp); if (etr_vkn_fsprog_rec_end) etr_vkn_fsprog_rec_end(r->ctx); if (etr_vkn_vis_rec_end) etr_vkn_vis_rec_end(r); vkn_mprof_rec_close((uint32_t)r->ctx, r->cb); vkn_mtf_end((uint32_t)r->ctx); r->rec = 0; }   // begun twice (counted by vkn_mtf)
-    if (r->ctx == 0) cpu_frame_start(); else cpu_mark();   // [fps 29.11] MAIN's begin = the frame start
+    if (r->ctx == 0) { cpu_frame_start(); apr_note_head(); } else cpu_mark();   // [fps 29.11] MAIN's begin = the frame start; [apres 3.12] after the present's return
     const uint64_t tl0 = etr_tl_on ? vkn_now_ns() : 0, w0 = vkn_mtf_thread_wait_ns();
     const VkCommandBuffer cb = vkn_mtf_begin((uint32_t)r->ctx, slot);
     cpu_wait_add(w0);   // [fps 29.11] the ring wait (the GPU still had this slot)
@@ -501,6 +529,7 @@ static void n_present(NVNqueue *q, NVNwindow *w, int idx) {
     if (im && !vkn_rp_use(im)) {
         const int32_t *crop = o->crop[2] > 0 && o->crop[3] > 0 ? o->crop : NULL;
         s = vkn_mtf_present(im->img, im->d.format, im->d.w, im->d.h, im->d.levels, im->d.layers, vkn_rp_rest(im), crop, o->interval > 0 ? o->interval : 1);
+        apr_note_ret();   // [apres 3.12]
     } else {
         const uint64_t n = atomic_fetch_add_explicit(&c_present_noimg, 1, RLX);
         if (n < 8) LOG(RED "[vkn] frame: present of window texture %d: %s; the frame is not shown", idx, !im ? "no image of ours (DM_VK_NATIVE_TEX=0?)" : "the image has no memory");
@@ -553,9 +582,15 @@ int etr_vkn_frame_install(const void *main_base, uint64_t main_size) {
     g_cbh_on = env_int("DM_VK_NATIVE_RECCUR", 1) != 0;                // [5.15з 2.12]
     g_hold = env_int("DM_VK_NATIVE_HOLD", 1) != 0;                     // [Р27 3.12]
     g_hold_gate_ms = env_int("DM_VK_NATIVE_HOLD_GATE_MS", 200); if (g_hold_gate_ms <= 0) g_hold_gate_ms = 200;
+    g_apres = env_int("DM_VK_NATIVE_APRESENT", 1) != 0;                  // [apres 3.12]
+    g_apres_ab = env_int("DM_VK_NATIVE_APRESENT_AB", 0); if (g_apres_ab < 0) g_apres_ab = 0;
     const vkn_mtf_cfg cfg = {.nctx = ETR_CTX_ALL, .submit = g_submit ? VKN_MTF_SUBMIT_ONE : VKN_MTF_SUBMIT_EACH, .gate_ms = (uint32_t)g_gate_ms, .present_rest = g_prest, .stamps = tl,
-                             .gpu_gate = g_nowait};
+                             .gpu_gate = g_nowait, .apresent = g_apres, .apresent_ab_s = (uint32_t)g_apres_ab};
     if (vkn_mtf_init(&cfg)) return -1;
+    if (g_apres) LOG("%s[vkn] frame: DM_VK_NATIVE_APRESENT=1 [apres]: %s%s", vkn_mtf_apresent_able() ? "" : RED,
+                     vkn_mtf_apresent_able() ? "the asynchronous present - the game thread returns after the present's vkQueueSubmit, vkQueuePresentKHR / ADPF / pacing on the present thread \"dm-present\" (depth 1; "
+                                               "\"[vkn] apresent/10s\")" : "the presenter has no two phases or DM_VK_NATIVE_PRESENT_REST=0: one presenter call (as =0)",
+                     g_apres_ab ? " - A/B on the fly (DM_VK_NATIVE_APRESENT_AB): async / sync periods, a line at every switch" : "");
     etr_tl_install(tl);
     etr_tl_gidle_install(gidle);   // [gidle 3.12]
     if (gidle) LOG("[vkn] frame: DM_VK_NATIVE_GPUIDLE=1: \"[vkn] timeline/10s gpu idle [gidle]\" (the GPU between frames: the present's arrival and work, the next "
@@ -633,6 +668,38 @@ void etr_vkn_frame_census(void) {
             (unsigned long long)(s.gg_forced - p.gg_forced), opened ? (double)(s.gg_closed_ns - p.gg_closed_ns) / (double)opened / 1e6 : 0.0, s.gg_closed_max_ns / 1e6,
             (unsigned long long)(s.gg_fallback - p.gg_fallback), (unsigned long long)(s.presents_waited - p.presents_waited), (double)(s.present_gate_ns - p.present_gate_ns) / n / 1e6,
             (unsigned long long)(s.gg_pro_behind - p.gg_pro_behind));
+    }
+    {   // [apres 3.12] the asynchronous present: presents by mode, the game thread's time in the presenter, its waits, phase B on the present thread,
+        // the hand-off, the next frame's MAIN begin after the present's return (by mode: compare with gidle's "next frame"), the period by mode
+        const uint64_t na = s.apr_pres[1] - p.apr_pres[1], ns1 = s.apr_pres[0] - p.apr_pres[0], nb = s.apr_b - p.apr_b;
+        static uint64_t phn[2], phu[2], phq[2], pin[2], piu[2], ppc[5];
+        uint64_t hn[2], hu[2], hq[2], in[2], iu[2], pc[5] = {0};
+        void dm_vk_present_split_counts(uint64_t c[5]) __attribute__((weak));
+        if (dm_vk_present_split_counts) dm_vk_present_split_counts(pc);
+        char md[2][200];
+        for (int m = 0; m < 2; m++) {
+            hn[m] = atomic_load(&c_apr_hd_n[m]); hu[m] = atomic_load(&c_apr_hd_us[m]); hq[m] = atomic_load(&c_apr_hd_sq[m]); in[m] = atomic_load(&c_apr_iv_n[m]); iu[m] = atomic_load(&c_apr_iv_us[m]);
+            const uint64_t dn = hn[m] - phn[m], dI = in[m] - pin[m]; const double mean = dn ? (double)(hu[m] - phu[m]) / dn : 0, var = dn ? (double)(hq[m] - phq[m]) / dn - mean * mean : 0;
+            const uint64_t mn = atomic_exchange(&c_apr_hd_min[m], 0);
+            snprintf(md[m], sizeof md[m], "%.3f ms (sd %.3f, min %.3f, %llu frames), present period %.2f ms (%llu)", mean / 1e3, var > 0 ? sqrt(var) / 1e3 : 0.0, mn ? (mn - 1) / 1e3 : 0.0,
+                     (unsigned long long)dn, dI ? (double)(iu[m] - piu[m]) / dI / 1e3 : 0.0, (unsigned long long)dI);
+        }
+        if (g_apres || na || nb) {
+            const int rd = s.apr_fail != p.apr_fail || s.apr_order_miss != p.apr_order_miss;
+            LOG("%s[vkn] apresent/10s [apres]: DM_VK_NATIVE_APRESENT=%d%s; presents async %llu / one call %llu; the game thread in the presenter: async (phase A: acquire + RCAS + submit) %.3f ms, "
+                "one call %.3f ms; waited for room (the previous present's phase B; queue depth 1) %llu times, %.3f ms a frame; present thread (vkQueuePresentKHR + ADPF + pacing) "
+                "%.3f ms avg / %.3f max since start (%llu), hand-off %.3f avg / %.3f max since start ms; next frame's submits that waited for it %llu (%.3f ms), went with it pending %llu; failed %llu; "
+                "the next frame's MAIN after the present's return: async %s; one call %s; presenter: phase B run by the next present itself %llu, OUT_OF_DATE / SURFACE_LOST deferred %llu, failed %llu; A/B switches %llu",
+                rd ? RED : "", g_apres, g_apres_ab ? " (A/B on the fly, DM_VK_NATIVE_APRESENT_AB)" : "", (unsigned long long)na, (unsigned long long)ns1,
+                na ? (double)(s.apr_call_ns[1] - p.apr_call_ns[1]) / na / 1e6 : 0.0, ns1 ? (double)(s.apr_call_ns[0] - p.apr_call_ns[0]) / ns1 / 1e6 : 0.0,
+                (unsigned long long)(s.apr_room_waits - p.apr_room_waits), (double)(s.apr_room_ns - p.apr_room_ns) / n / 1e6,
+                nb ? (double)(s.apr_b_ns - p.apr_b_ns) / nb / 1e6 : 0.0, s.apr_b_max_ns / 1e6, (unsigned long long)nb, nb ? (double)(s.apr_hand_ns - p.apr_hand_ns) / nb / 1e6 : 0.0, s.apr_hand_max_ns / 1e6,
+                (unsigned long long)(s.apr_order_waits - p.apr_order_waits), (double)(s.apr_order_ns - p.apr_order_ns) / 1e6, (unsigned long long)(s.apr_order_miss - p.apr_order_miss),
+                (unsigned long long)(s.apr_fail - p.apr_fail), md[1], md[0], (unsigned long long)(pc[2] - ppc[2]), (unsigned long long)(pc[3] - ppc[3]), (unsigned long long)(pc[4] - ppc[4]),
+                (unsigned long long)(s.apr_switches - p.apr_switches));
+        }
+        for (int m = 0; m < 2; m++) { phn[m] = hn[m]; phu[m] = hu[m]; phq[m] = hq[m]; pin[m] = in[m]; piu[m] = iu[m]; }
+        memcpy(ppc, pc, sizeof ppc);
     }
     if (s.susp != p.susp || s.susp_pres_waits != p.susp_pres_waits || s.susp_cpu_gates != p.susp_cpu_gates || s.susp_gg_forced != p.susp_gg_forced || s.susp_not_idle != p.susp_not_idle)
         LOG("%s[vkn] hold/10s [Р27]: DM_VK_NATIVE_HOLD=%d; suspends %llu (since start %llu): presents that waited for the release %llu, gated buffers kept on the CPU gate %llu, "

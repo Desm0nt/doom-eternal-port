@@ -24,6 +24,14 @@
 //   hold      [Р27 3.12] the pause menu between frame 2's QueueFlush and its job's EventSignal (etr_vkn_gfx_suspend, the door of the HLE's
 //             dm_gfx_suspend): the gate opened by the signal, the GPU drained, the present waits for the release, the game goes on;
 //             hold_frozen: no signal - the gate set by the host after DM_VK_NATIVE_HOLD_GATE_MS (red); hold0: =0 leaves it to the HLE.
+//   apres     [apres 3.12] DM_VK_NATIVE_APRESENT=1 with the presenter in two phases (the mock keeps vulkan_present.cpp's contract; its phase B holds
+//             the queue lock for 3 ms of "driver"): run_nowait's frames - the present returns after phase A, phase B on the present thread, never
+//             on the game thread; no vkQueueSubmit of ours between a phase A and its phase B (the next frame's flush waits for it), no phase A
+//             before the previous phase B (the acquire); the same windows presented and the same buffers in every submit as =0 (apres0, the
+//             old one-call presenter only: the old cases above run at =0 too); apres_hold: the pause while phase B runs (40 ms) - the suspend
+//             waits for it, the present after waits for the release, nothing made again; apres_err: phase B's VK_ERROR_DEVICE_LOST reaches
+//             the present's failure path (red, the device-lost latch), its OUT_OF_DATE (deferred by the presenter) is handled at the next
+//             present's start, before its acquire; apres_ab: DM_VK_NATIVE_APRESENT_AB=1 - both modes in turn, a line at every switch.
 // Build + run: dm/host/tests/etr_vkn_test.sh.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -62,12 +70,41 @@ int dm_vk_present_image(VkImage image, VkFormat format, uint32_t width, uint32_t
 static VkImage g_rest_img[64]; static int g_nrest_img;   // [pres 27.11]
 // [2.13] the presenter from the resting layout (vulkan_present.cpp): the layout the image is in when the presenter's buffer starts
 static int g_presented_rest; static VkImageLayout g_rest_seen;
-int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) {
-    (void)format; (void)width; (void)height; (void)crop; (void)interval;
+static _Atomic int g_rest_onecall;   // [apres 3.12] the one-call entry's calls (phase A counts in g_presented_rest too)
+static void rest_note(VkImage image, VkImageLayout rest) {
     mk_obj *o = mk_obj_of((uint64_t)(uintptr_t)image); pthread_mutex_lock(&mk_mu); g_rest_seen = o ? o->gpu_layout : VK_IMAGE_LAYOUT_UNDEFINED; pthread_mutex_unlock(&mk_mu);
     g_pres_layout = rest; g_presented_rest++;
     if (g_nrest_img < 64) g_rest_img[g_nrest_img++] = image;   // [pres 27.11] which image each present showed
+}
+int dm_vk_present_image_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval) {
+    (void)format; (void)width; (void)height; (void)crop; (void)interval;
+    rest_note(image, rest); atomic_fetch_add(&g_rest_onecall, 1);
     return 0;
+}
+// [apres 3.12] the presenter in two phases (vulkan_present.cpp's contract): phase A = the one-call present up to its vkQueueSubmit (the image noted
+// as above), phase B = vkQueuePresentKHR: the queue lock held for g_apb_us (the driver's time; a vkQueueSubmit of ours meanwhile = a mock error
+// "outside the queue lock"), then its result: OUT_OF_DATE is kept for the next phase A (the presenter's deferred handler, apr::deferred), other
+// errors returned. Rule checks: g_ap_early (a phase A before the previous phase B: the acquire would overtake the present), g_ap_bad (a submit of
+// ours between a phase A and its phase B: the next frame's work before the present), g_ap_on_game (phase B on the game thread).
+static _Atomic int g_apa, g_apb, g_ap_bad, g_ap_early, g_ap_on_game, g_apb_us, g_apb_res, g_ap_ood, g_ap_ood_handled; static int g_ap_sub_at_a; static pthread_t g_game_th;
+int dm_vk_present_submit_rest(VkImage image, VkFormat format, uint32_t width, uint32_t height, VkImageLayout rest, const int32_t crop[4], int32_t interval, int *pending) {
+    (void)format; (void)width; (void)height; (void)crop; (void)interval;
+    if (atomic_load(&g_apb) != atomic_load(&g_apa)) atomic_fetch_add(&g_ap_early, 1);
+    if (atomic_exchange(&g_ap_ood, 0)) atomic_fetch_add(&g_ap_ood_handled, 1);   // the previous phase B's OUT_OF_DATE: the old handler first, then the acquire
+    rest_note(image, rest);
+    pthread_mutex_lock(&mk_mu); g_ap_sub_at_a = mk_submits; pthread_mutex_unlock(&mk_mu);
+    atomic_fetch_add(&g_apa, 1); *pending = 1; return 0;
+}
+int dm_vk_present_finish(void) {
+    if (pthread_equal(pthread_self(), g_game_th)) atomic_fetch_add(&g_ap_on_game, 1);
+    dm_present_queue_lock(); const int us = atomic_load(&g_apb_us); if (us) usleep((useconds_t)us);
+    pthread_mutex_lock(&mk_mu); const int bad = mk_submits != g_ap_sub_at_a; pthread_mutex_unlock(&mk_mu);
+    dm_present_queue_unlock();
+    if (bad) atomic_fetch_add(&g_ap_bad, 1);
+    int r = atomic_exchange(&g_apb_res, 0);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { atomic_store(&g_ap_ood, 1); r = 0; }
+    atomic_fetch_add(&g_apb, 1);
+    return r;
 }
 
 static int g_checks, g_fails;
@@ -181,6 +218,8 @@ static void setup(const char *submit_mode) {
     setenv("DM_VK_NATIVE_CREATE", "0", 1);   // [3.1] this test's fake HLE makes textures from a tex_t, not a builder: package 3.1 has etr_vkn_make_test
     if (!getenv("ETR_TEST_NONVN")) setenv("DM_VK_NATIVE_NONVN", "0", 1);   // [3.4] the 2.1 checks count the fake HLE's Begin / End / submit; run_nonvn: 3.4 on
     setenv("DM_VK_NATIVE_GATE_MS", g_gate_ms, 1);   // [Р15 3.12] (run_paced: 2000)
+    if (!getenv("DM_VK_NATIVE_APRESENT")) setenv("DM_VK_NATIVE_APRESENT", "0", 1);   // [apres 3.12] the cases above: the one-call presenter (=0); run_apres*: 1
+    g_game_th = pthread_self();
     if (submit_mode) setenv("DM_VK_NATIVE_SUBMIT", submit_mode, 1); else unsetenv("DM_VK_NATIVE_SUBMIT");
     fake_main();
     etr_vkn_boot(); etr_vkn_after_load(); resolve_all();
@@ -268,6 +307,7 @@ static void print_seq(void) {   // [pres 27.11] the window texture of every pres
     q[n] = 0; fprintf(stderr, "IMGSEQ %s.\n", q);
 }
 static uint64_t nw_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static int g_subseq_on, g_subseq_n; static char g_subseq[16384];   // [apres 3.12]
 static double g_nw_present_ms;
 static void frame_nowait(int f, int gate, int signal) {
     const int slot = f & 1;
@@ -278,6 +318,12 @@ static void frame_nowait(int f, int gate, int signal) {
     for (int c = 0; c < CTX_N; c++) { submit(end(cbuf(c, slot))); qfence(&g_slot_sync[c][slot]); }
     qfence(&g_frame_sync[slot]); flush();
     g_submits_last = mk_submits - m0;
+    if (g_subseq_on) {   // [apres 3.12] the buffers of the frame's last submit (the mock's handles: the same order of creation in both modes)
+        VkCommandBuffer b[64]; const uint32_t n = vkn_mtf_last_submit(b, 64);
+        g_subseq_n += snprintf(g_subseq + g_subseq_n, sizeof g_subseq - (size_t)g_subseq_n, "%d:%u", g_submits_last, n);
+        for (uint32_t i = 0; i < n && i < 64 && g_subseq_n < (int)sizeof g_subseq - 24; i++) g_subseq_n += snprintf(g_subseq + g_subseq_n, sizeof g_subseq - (size_t)g_subseq_n, ",%llx", (unsigned long long)(uintptr_t)b[i]);
+        g_subseq_n += snprintf(g_subseq + g_subseq_n, sizeof g_subseq - (size_t)g_subseq_n, ";");
+    }
     if (gate) {
         CHECK(swait(&g_slot_sync[CTX_N - 2][slot], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);   // the head: done without the signal
         CHECK(swait(&g_slot_sync[CTX_N - 1][slot], 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);           // END_FRAME: the GPU waits at the gate
@@ -526,6 +572,107 @@ static void run_hold0(void) {   // the old way: nothing stops route B - the paus
     present(&g_win, acquire(&g_win, &g_acq_sync));
     CHECK(swait(&g_frame_sync[0], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
+// ---- [apres 3.12] the asynchronous present ----
+static void apr_drain(void) { CHECK(etr_vkn_gfx_suspend(1) == 1); CHECK(etr_vkn_gfx_suspend(0) == 1); CHECK(atomic_load(&g_apb) == atomic_load(&g_apa)); }   // (Р27's drain: every phase B done)
+static void apres_frames(int apresent) {   // run_nowait's frames at DM_VK_NATIVE_APRESENT=apresent; the window and submit sequences for main()
+    setenv("DM_VK_NATIVE_APRESENT", apresent ? "1" : "0", 1);
+    setup(NULL);
+    atomic_store(&g_apb_us, 3000); g_subseq_on = 1;
+    alarm(20);   // a deadlock kills the child (exit 99)
+    double pmax = 0;
+    for (int f = 0; f < 6; f++) {
+        const uint64_t t0 = nw_now(); frame_nowait(f, f >= 2, 1); const double ms = (nw_now() - t0) / 1e6; if (ms > pmax) pmax = ms;
+        CHECK(g_submits_last == (f >= 2 ? 2 : 1));
+    }
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    apr_drain();
+    alarm(0);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(g_presented_rest == 6 && s.presents == 6 && s.presents_rest == 6 && s.present_fail == 0 && s.submits_by[VKN_MTF_C_FLUSH] == 10);
+    if (apresent) {
+        CHECK(atomic_load(&g_apa) == 6 && atomic_load(&g_apb) == 6 && atomic_load(&g_rest_onecall) == 0);
+        CHECK(s.apr_pres[1] == 6 && s.apr_pres[0] == 0 && s.apr_b == 6 && s.apr_fail == 0 && s.apr_order_miss == 0);
+    } else {
+        CHECK(atomic_load(&g_apa) == 0 && atomic_load(&g_apb) == 0 && atomic_load(&g_rest_onecall) == 6);
+        CHECK(s.apr_pres[1] == 0 && s.apr_pres[0] == 6 && s.apr_b == 0 && s.apr_order_waits == 0 && s.apr_room_waits == 0);
+    }
+    CHECK(atomic_load(&g_ap_bad) == 0 && atomic_load(&g_ap_early) == 0 && atomic_load(&g_ap_on_game) == 0);
+    fprintf(stderr, "apres=%d: next-frame submits that waited for the present %llu (%.1f ms), present starts that waited %llu; the slowest frame %.2f ms\n", apresent,
+            (unsigned long long)s.apr_order_waits, s.apr_order_ns / 1e6, (unsigned long long)s.apr_room_waits, pmax);
+    print_seq();
+    fprintf(stderr, "SUBSEQ %s|\n", g_subseq);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_apres(void) { apres_frames(1); }
+static void run_apres0(void) { apres_frames(0); }
+static void run_apres_hold(void) {   // the pause while phase B is in the driver: the suspend waits for it; the next present waits for the release
+    setenv("DM_VK_NATIVE_APRESENT", "1", 1);
+    setup(NULL);
+    alarm(20);
+    for (int f = 0; f < 2; f++) frame_nowait(f, 1, 1);
+    atomic_store(&g_apb_us, 40000);
+    frame_nowait(2, 1, 1);                         // its present returned after phase A; phase B is in its 40 ms
+    CHECK(atomic_load(&g_apb) < atomic_load(&g_apa));
+    const uint64_t t0 = nw_now();
+    CHECK(etr_vkn_gfx_suspend(1) == 1);
+    const double ms = (nw_now() - t0) / 1e6;
+    CHECK(atomic_load(&g_apb) == atomic_load(&g_apa));   // no present in flight while the clock is frozen
+    CHECK(ms >= 20.0);
+    atomic_store(&g_apb_us, 0);
+    atomic_store(&g_hp_done, 0); pthread_t tp; pthread_create(&tp, NULL, hold_present, NULL);
+    usleep(30000); CHECK(!atomic_load(&g_hp_done));      // the next present waits for the release
+    CHECK(etr_vkn_gfx_suspend(0) == 1);
+    pthread_join(tp, NULL); CHECK(atomic_load(&g_hp_done));
+    for (int f = 3; f < 6; f++) frame_nowait(f, 1, 1);
+    CHECK(swait(&g_frame_sync[1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    apr_drain();
+    alarm(0);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.susp == 2 && s.susp_pres_waits == 1 && s.susp_not_idle == 0 && s.presents == 7 && s.apr_pres[1] == 7 && s.apr_b == 7 && s.present_fail == 0 && s.apr_order_miss == 0);
+    CHECK(atomic_load(&g_apa) == 7 && atomic_load(&g_ap_bad) == 0 && atomic_load(&g_ap_early) == 0);
+    fprintf(stderr, "apres_hold: the suspend waited %.1f ms for phase B (40 ms)\n", ms);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
+}
+static void run_apres_err(void) {   // phase B's errors from the present thread
+    setenv("DM_VK_NATIVE_APRESENT", "1", 1);
+    setup(NULL);
+    alarm(20);
+    for (int f = 0; f < 2; f++) frame_nowait(f, 1, 1);
+    atomic_store(&g_apb_res, (int)VK_ERROR_OUT_OF_DATE_KHR);   // the presenter keeps it for its next present (its old handler: a new swapchain)
+    frame_nowait(2, 1, 1); apr_drain();
+    CHECK(atomic_load(&g_ap_ood) == 1 && atomic_load(&g_ap_ood_handled) == 0);
+    frame_nowait(3, 1, 1); apr_drain();
+    CHECK(atomic_load(&g_ap_ood) == 0 && atomic_load(&g_ap_ood_handled) == 1);   // handled at the next present's start, on the game thread
+    vkn_mtf_stats s0; vkn_mtf_stats_get(&s0); CHECK(s0.present_fail == 0 && s0.apr_fail == 0);
+    atomic_store(&g_apb_res, (int)VK_ERROR_DEVICE_LOST);       // returned by phase B: the present's failure path, on the present thread
+    frame_nowait(4, 1, 1); apr_drain();   // (the last frame: after the loss every submit counts as finished at once)
+    alarm(0);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    CHECK(s.present_fail == 1 && s.apr_fail == 1 && s.last_fail == VK_ERROR_DEVICE_LOST && atomic_load(&g_apa) == 5);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+}
+static void run_apres_ab(void) {   // A/B on the fly every second: both modes in turn, a line at every switch, the same rules in both
+    setenv("DM_VK_NATIVE_APRESENT", "1", 1); setenv("DM_VK_NATIVE_APRESENT_AB", "1", 1);
+    setup(NULL);
+    atomic_store(&g_apb_us, 1000);
+    alarm(30);
+    const uint64_t t0 = nw_now(); int f = 0;
+    while (nw_now() - t0 < 2300000000ull) { frame_nowait(f, 1, 1); usleep(8000); f++; }
+    apr_drain();
+    alarm(0);
+    vkn_mtf_stats s; vkn_mtf_stats_get(&s);
+    fprintf(stderr, "apres_ab: %d frames: async %llu, one call %llu, switches %llu\n", f, (unsigned long long)s.apr_pres[1], (unsigned long long)s.apr_pres[0], (unsigned long long)s.apr_switches);
+    CHECK(s.apr_pres[1] >= 10 && s.apr_pres[0] >= 10 && s.apr_switches >= 2 && s.apr_pres[0] + s.apr_pres[1] == (uint64_t)f);
+    CHECK((uint64_t)atomic_load(&g_apa) == s.apr_pres[1] && (uint64_t)atomic_load(&g_rest_onecall) == s.apr_pres[0] && s.apr_b == s.apr_pres[1]);
+    CHECK(atomic_load(&g_ap_bad) == 0 && atomic_load(&g_ap_early) == 0 && atomic_load(&g_ap_on_game) == 0 && s.apr_order_miss == 0 && s.present_fail == 0);
+    etr_vkn_frame_census();
+    CHECK(mk_val_errors == 0 && mk_errors == 0);
+}
 static int child(void (*fn)(void), char *buf, size_t n) {
     int p[2]; if (pipe(p)) return -1;
     const pid_t pid = fork();
@@ -583,6 +730,24 @@ int main(void) {
     CHECK(run(run_hold0, "run_hold0", out, sizeof out) == 0); HAS("DM_VK_NATIVE_HOLD=0 (the translator's drain, as before"); HAS("hold0: GPU-waited gates still closed after a 60 ms pause: 1");
     CHECK(run(run_paced, "run_paced", out, sizeof out) == 0); HAS("[vkn] pace: DM_VK_NATIVE_PACE=1"); HAS("[vkn] pace/10s: presents 12"); HAS("paced: 12 frames in ");   // [pace 26.11]
     CHECK(strstr(out, "VAL 0 MK 0") != NULL); { const char *p_ = strstr(out, "paced: 12 frames in "); if (p_) printf("  %.30s\n", p_); }
+    // [apres 3.12] the asynchronous present: the same frames as =0, the pause during phase B, phase B's errors, A/B on the fly
+    CHECK(run(run_apres, "run_apres", out, sizeof out) == 0);
+    HAS("[vkn] frame: DM_VK_NATIVE_APRESENT=1 [apres]: the asynchronous present"); HAS("[vkn] apresent/10s [apres]: DM_VK_NATIVE_APRESENT=1; presents async 6 / one call 0;");
+    CHECK(strstr(out, "VAL 0 MK 0") != NULL); CHECK(strstr(out, RED "[vkn] apresent") == NULL);
+    CHECK(run(run_apres0, "run_apres0", ref, sizeof ref) == 0);
+    CHECK(strstr(ref, "DM_VK_NATIVE_APRESENT=1") == NULL && strstr(ref, "[vkn] apresent/10s") == NULL); CHECK(strstr(ref, "VAL 0 MK 0") != NULL);
+    { const char *a = strstr(ref, "IMGSEQ "), *b = strstr(out, "IMGSEQ "), *c = strstr(ref, "SUBSEQ "), *d = strstr(out, "SUBSEQ "); CHECK(a && b && c && d);
+      if (a && b) { const size_t la = strcspn(a, "."), lb = strcspn(b, "."); CHECK(la == lb && !strncmp(a, b, la)); }
+      if (c && d) { const size_t lc = strcspn(c, "|"), ld = strcspn(d, "|"); CHECK(lc == ld && lc > 40 && !strncmp(c, d, lc)); printf("  apres: the same windows and submits as =0 (%zu chars of submit sequence)\n", lc); } }
+    { const char *p_ = strstr(out, "apres=1: "); if (p_) printf("  %.140s\n", p_); }
+    CHECK(run(run_apres_hold, "run_apres_hold", out, sizeof out) == 0); HAS("presents in flight 1;"); HAS("apres_hold: the suspend waited "); CHECK(strstr(out, "VAL 0 MK 0") != NULL);
+    { const char *p_ = strstr(out, "apres_hold: "); if (p_) printf("  %.70s\n", p_); }
+    CHECK(run(run_apres_err, "run_apres_err", out, sizeof out) == 0);
+    HAS(RED "[vkn] mtf: the presenter's vkQueuePresentKHR failed on the present thread (VK_ERROR_DEVICE_LOST"); HAS("VK_ERROR_DEVICE_LOST at the present");
+    CHECK(run(run_apres_ab, "run_apres_ab", out, sizeof out) == 0);
+    HAS("[vkn] mtf: apresent A/B [apres]: ASYNC (vkQueuePresentKHR on the present thread) from now on"); HAS("[vkn] mtf: apresent A/B [apres]: SYNC (one presenter call");
+    HAS("(A/B on the fly, DM_VK_NATIVE_APRESENT_AB)");
+    { const char *p_ = strstr(out, "apres_ab: "); if (p_) printf("  %.90s\n", p_); }
     if (g_fails) { printf("etr_vkn_frame_test: %d of %d checks FAILED\n", g_fails, g_checks); return 1; }
     printf("etr_vkn_frame_test: %d checks passed\n", g_checks);
     return 0;

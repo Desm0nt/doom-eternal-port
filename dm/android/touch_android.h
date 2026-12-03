@@ -38,6 +38,7 @@ void dm_haptics_android_foreground(int fg);
  * (vulkan_present.cpp present(), on the presenting thread, right before vkQueuePresentKHR). */
 struct ANativeWindow;
 void dm_aperf_present(struct ANativeWindow *window, float marker_vote_hz);
+void dm_aperf_present_as(struct ANativeWindow *window, float marker_vote_hz, int tid);   /* [ETERNAL apres 3.12] as thread tid (0 = this one) */
 void dm_aperf_start(void);
 int dm_thermal_now(void);
 #ifdef __cplusplus
