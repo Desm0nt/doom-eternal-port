@@ -6,6 +6,7 @@
 #include "vulkan_present.h"
 #ifdef DM_GAME_DOOM
 extern "C" void dm_aperf_present(ANativeWindow*,float);
+extern "C" void dm_aperf_present_as(ANativeWindow*,float,int) __attribute__((weak));   // [apres 3.12] the same, reported as thread tid (perf_android.c)
 #endif
 #include "../gfx/vulkan/nvn_vk.h"
 #include "../gfx/xtrace.h"
@@ -81,9 +82,11 @@ VkResult fence_wait(VkFence f,uint64_t timeout){   // present()'s own fence, the
 // under render_mutex): the CPU time when vkQueuePresentKHR returned and, with DM_FRAME_PACING=1 (VK_GOOGLE_display_timing), the display's
 // actualPresentTime of the same present once the past timings report it (a few presents later). dm_vk_presented_pair reads a pair from one
 // source (host/hle_etr_vkn_pace.c -> hle_nvn.c dm_nvn_present_feed: dm_perf_present, perf.txt). Nothing fills it at DM_VK_NATIVE=0.
-namespace rbp{constexpr unsigned R=1024;struct ent{uint64_t n,id;double cpu,disp;};ent ring[R];struct idm{uint64_t id,n;};idm ids[R];uint64_t count=0,disp_n=0;bool on=false;
-void record(uint64_t id){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);const uint64_t n=++count;ent &e=ring[n%R];e.n=n;e.id=id;e.cpu=double(t.tv_sec)+t.tv_nsec*1e-9;e.disp=0;if(id)ids[id%R]={id,n};}
-void note_disp(uint64_t id,uint64_t t){if(!id||!t)return;const idm m=ids[id%R];if(m.id!=id||!m.n)return;ent &e=ring[m.n%R];if(e.n==m.n&&e.id==id&&e.disp==0){e.disp=double(t)/1e9;++disp_n;}}}
+// [apres 3.12] its own lock rbp::mu (was render_mutex): with DM_VK_NATIVE_APRESENT the present thread holds render_mutex through vkQueuePresentKHR
+// (~0.9 ms on the phone) right when the game thread, back from the present, reads the pair (hle_etr_vkn_pace.c etr_vkn_pace_feed) - it would wait there.
+namespace rbp{constexpr unsigned R=1024;struct ent{uint64_t n,id;double cpu,disp;};ent ring[R];struct idm{uint64_t id,n;};idm ids[R];uint64_t count=0,disp_n=0;bool on=false;std::mutex mu;
+void record(uint64_t id){std::lock_guard<std::mutex> l(mu);timespec t;clock_gettime(CLOCK_MONOTONIC,&t);const uint64_t n=++count;ent &e=ring[n%R];e.n=n;e.id=id;e.cpu=double(t.tv_sec)+t.tv_nsec*1e-9;e.disp=0;if(id)ids[id%R]={id,n};}
+void note_disp(uint64_t id,uint64_t t){if(!id||!t)return;std::lock_guard<std::mutex> l(mu);const idm m=ids[id%R];if(m.id!=id||!m.n)return;ent &e=ring[m.n%R];if(e.n==m.n&&e.id==id&&e.disp==0){e.disp=double(t)/1e9;++disp_n;}}}
 // [ETERNAL fps-limit 3.12] DM_FRAME_PACING unset = auto: the extension is enabled when listed, but a present carries a desired time only when it is
 // route B's (rbp::on) under the gear's frame rate limit (host/hle_etr_vkn_pace.c sets the period while the limit holds the frames, 0 otherwise),
 // so the default (no limit) and route A present exactly as before. =1: every present with a period (as before), =0: never. A period that is a
@@ -625,6 +628,86 @@ bool record(VkCommandBuffer cmd,unsigned f,VkImage source,VkFormat format,uint32
 // [ETERNAL route B 2.13] the layout the source rests in when it is not TRANSFER_SRC_OPTIMAL (dm_vk_present_image_rest, this thread only): the
 // command buffer below moves it to TRANSFER_SRC and back, so the caller needs no submit of its own for the present (С4/1: 3 submits a frame)
 static thread_local VkImageLayout present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+// [ETERNAL route B apres 3.12] DM_VK_NATIVE_APRESENT (dm/gfx/vkn/vkn_mtf.c owns the switch and the present thread; =0 / the translator: present()
+// in one call, as before). A present in two phases. Phase A (dm_vk_present_submit_rest, the game thread) = present() up to and including the
+// present's vkQueueSubmit (window checks, the flight's fence, acquire, RCAS + copy / blit): the present's GPU work is on the queue before the call
+// returns, so it is ahead of every submit of the next frame (queue order, as NVN's present on the Switch). Its image, flight and CPU stamps wait in
+// `apr` for phase B (dm_vk_present_finish, vkn_mtf's present thread): ADPF report (as the game thread), the pacing time, vkQueuePresentKHR, the
+// presented time, the flight's turn - present_queue below, the very code the one-call present runs. vkn_mtf runs phase B before the next present
+// starts and before the next frame's first submit (so the release of this image - QueueSignalReleaseImageANDROID, a queue operation of the loader's
+// vkQueuePresentKHR - is ahead of the next frame's work too). OUT_OF_DATE / SURFACE_LOST of a phase B are handled at the start of the next present
+// (the old handler: wait for the resize / a new window, a new swapchain; the frame of that phase B is not shown again - it was the last one already
+// sent); other errors return from phase B (vkn_mtf: the present's failure path, the device-lost latch). A phase B not run yet when present()
+// starts runs there first (counted), so an acquire never overtakes the previous present whoever calls.
+namespace apr{
+bool pending=false;uint32_t index=0;unsigned f=0;bool rebuild=false;int tid=0;uint64_t gis_in=0,gis_t[6]{};   // under present_mutex: the present phase A left
+VkResult deferred=VK_SUCCESS;uint64_t deferred_gen=0;   // OUT_OF_DATE / SURFACE_LOST of a phase B: handled at the next present's start (under present_mutex)
+std::atomic<uint64_t> split_n{0},finished_n{0},inline_n{0},deferred_n{0},failed_n{0};   // census (written under present_mutex, read by the census without it): phases A that left a present, phases B run, of them run by present() itself, deferred, failed
+thread_local bool split=false,left=false;   // this call is a phase A (dm_vk_present_submit_rest) / it left a present for phase B
+}
+// vkQueuePresentKHR of swapchain image `index` (its copy / blit submitted on flight f) and what goes with it (moved unchanged from present()):
+// the HarmonyOS desired time, ADPF report (tid != 0: as that thread - the game thread's when phase B runs on the present thread), the pacing
+// time, the gpu-floor report, the presented time, the flight's turn (overlap) or the drain (no overlap). Returns vkQueuePresentKHR's result;
+// *fail: a failed drain / fence wait after it (present() returned it at once, as before). Under present_mutex and render_mutex (present_qlock set).
+VkResult present_queue(uint32_t index,unsigned f,uint64_t gis_in,uint64_t gis_t[6],int tid,VkResult *fail){
+    *fail=VK_SUCCESS;VkResult r;const VkFence done=f?overlap_fence:fence;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
+#ifdef __OHOS__
+    // 期望上屏时刻（鸿蒙 SET_DESIRED_PRESENT_TIMESTAMP）：上屏节奏 = 上次期望时刻 + 一个出图档周期；早到的帧由合成器按时放出，翻译线程不等；
+    // 落后时从当前时刻重新起拍。翻译完成时刻的抖动（±5 ms）不再让一帧在屏上停 3 或 5 个刷新。DM_PRESENT_TS=0 关。
+    // Desired display time (HarmonyOS SET_DESIRED_PRESENT_TIMESTAMP): cadence = previous desired time + one present-tier period; an early frame is released on time by the compositor
+    // without the translation thread waiting; when late, restart the cadence from now. Jitter in translation completion (±5 ms) no longer leaves a frame on screen for 3 or 5 refreshes.
+    {static int on=-1;if(on<0){const char *e=getenv("DM_PRESENT_TS");on=!(e&&*e=='0');}static int64_t tgt;double per=dm_present_period();
+     if(on&&per>0&&active){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);int64_t now=int64_t(ts.tv_sec)*1000000000+ts.tv_nsec,p=int64_t(per*1e9),next=tgt?tgt+p:now;
+      if(tgt&&now>tgt+p+2000000)dm_present_late.fetch_add(1,std::memory_order_relaxed);if(next<now)next=now;if(next>now+2*p)next=now+p;tgt=next;OH_NativeWindow_NativeWindowHandleOpt(active,SET_DESIRED_PRESENT_TIMESTAMP,next);}}
+#endif
+#ifdef DM_GAME_DOOM
+    if(tid && dm_aperf_present_as)dm_aperf_present_as(active,frame_rate_vote,tid);else dm_aperf_present(active,frame_rate_vote);   // ADPF work report + display rate vote (perf_android.c); [apres 3.12] as the game thread when phase B runs on the present thread
+#endif
+    VkPresentTimeGOOGLE ptm{};VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};   // [ETERNAL nx2a] DM_FRAME_PACING: the desired time of this present (0: none)
+    const bool timed=pace::on && (pace::forced || (rbp::on && dm_present_period()>0));   // [fps-limit 3.12] auto: route B under the gear's limit only
+    if(timed){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
+    {int a=0;const char *w=dm_gpu_floor_report(&a);if(w)pc_note("gpu-floor",a,"%s; PNH-C01",w);}   // [pc]
+    if(gis_in)gis_t[4]=gis::now();
+    XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
+    if(gis_in)gis_t[5]=gis::now();
+    if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(timed?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
+    // 呈现失败时先排空，拆除路径要求队列空闲。
+    // Drain a failed present before teardown, which requires an idle queue.
+    if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=queue_idle())){*fail=r;return pr;}}
+    else{if((r=fence_wait(done,10000000000ull))){*fail=r;return pr;}if((r=vkResetFences(device,1,&done))){*fail=r;return pr;}in_flight[0]=false;gis::harvest(0);if((r=queue_idle())){*fail=r;return pr;}}
+    return pr;
+}
+// [apres 3.12] the present thread (vkn_mtf's "dm-present") inherits the game thread's pin at pthread_create (D16's lesson, KB PERF-D07: its
+// present thread then sat on the translator's core): before its phases B it goes to the helpers' cores (helper_mask_impl: the mid class minus
+// the pin, DM_HELPER_CPUS), else to every core but the pin; checked again every 2 s (HyperOS rewrites masks). DM_VK_NATIVE_APRESENT_CPUS=<hex>
+// fixes the mask (0 = keep what it inherited). Under present_mutex (pin_mask is the game thread's, written under it too).
+void apr_place(){
+    static thread_local uint64_t next=0;static thread_local unsigned logged=0;const uint64_t now=mono_ns();if(now<next)return;next=now+2000000000ull;
+    static const long cfg=[]{const char *e=getenv("DM_VK_NATIVE_APRESENT_CPUS");return e && *e?strtol(e,nullptr,16):-1L;}();if(cfg==0)return;
+    unsigned m=cfg>0?unsigned(cfg):helper_mask_impl();
+    if(!m){unsigned all=0;for(int c=0;c<32;c++){char path[96];snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",c);if(access(path,F_OK)==0)all|=1u<<c;}m=all&~pin_mask;}
+    if(!m)return;
+    cpu_set_t want;CPU_ZERO(&want);for(int c=0;c<32;c++)if(m>>c&1)CPU_SET(c,&want);
+    cpu_set_t cur;CPU_ZERO(&cur);if(!sched_getaffinity(0,sizeof cur,&cur) && CPU_EQUAL(&cur,&want))return;
+    const int r=sched_setaffinity(0,sizeof want,&want);
+    if(logged++<4)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","[apres] present thread tid=%d -> cpus %x (%s; the game thread's pin %x) result=%d",int(gettid()),m,cfg>0?"DM_VK_NATIVE_APRESENT_CPUS":"helpers' cores",pin_mask,r);
+}
+// Phase B of the present phase A left (nothing left: 0). The old handler's errors: OUT_OF_DATE / SURFACE_LOST deferred to the next present's start,
+// SUBOPTIMAL as before (the swapchain made again at the next present when the surface changed), others returned. Under present_mutex and
+// render_mutex (present_qlock set).
+int present_finish_locked(){
+    if(!apr::pending)return 0;
+    apr::pending=false;++apr::finished_n;
+    if(window_changed()){++lifecycle_skips;return queue_idle();}   // the window went away after phase A: not queued to the abandoned surface (as present(); the next present makes the new one; this frame is not shown)
+    VkResult qfail;const VkResult pr=present_queue(apr::index,apr::f,apr::gis_in,apr::gis_t,apr::tid,&qfail);
+    if(qfail){++apr::failed_n;return qfail;}
+    if(pr==VK_ERROR_SURFACE_LOST_KHR||pr==VK_ERROR_OUT_OF_DATE_KHR){apr::deferred=pr;apr::deferred_gen=active_generation;++apr::deferred_n;return 0;}
+    if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR){++apr::failed_n;return pr;}
+    if((apr::rebuild||pr==VK_SUBOPTIMAL_KHR)&&!window_changed()&&surface_properties_changed())swap_dirty=true;   // (as present())
+    if(apr::gis_in)gis::phases(apr::gis_in,apr::gis_t,gis::now());   // [gidle 3.12] (phase [4] then holds the hand-off to the present thread too)
+    return 0;
+}
 int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uint32_t height,const int32_t crop[4],int32_t){
     // [gpu-floor] PNH-C01: the floor while frames run late (DM_GPU_FLOOR=auto|1|0), once a present, both paths (DM_VK_NATIVE=0: the translator's
     // present; =1: route B's dm_vk_present_image). [ETERNAL] before render_mutex, not at vkQueuePresentKHR as in the other ports: the queue hint
@@ -637,6 +720,9 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     if(gis_in)gis_t[0]=gis::now();
     struct qscope{explicit qscope(std::unique_lock<std::mutex> *l){present_qlock=l;}~qscope(){present_qlock=nullptr;}} qs(&render_lock);
     pin_update();
+    if(apr::pending){++apr::inline_n;if(const int pr=present_finish_locked())return pr;}   // [apres 3.12] the previous present's phase B first (never an acquire before it)
+    if(apr::deferred){const VkResult d=apr::deferred;apr::deferred=VK_SUCCESS;   // [apres 3.12] the previous phase B's OUT_OF_DATE / SURFACE_LOST: the old handler, now
+        if(d==VK_ERROR_SURFACE_LOST_KHR){destroy_swap();wait_window_change(apr::deferred_gen);}else{swap_dirty=true;wait_resize();}}
     VkFormatProperties sp;vkGetPhysicalDeviceFormatProperties(physical,source_format,&sp);if(!(sp.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
     int x=0,y=0,w=int(width),h=int(height);if(crop&&crop[2]>0&&crop[3]>0){x=std::clamp(crop[0],0,w);y=std::clamp(crop[1],0,h);w=std::min(crop[2],int(width)-x);h=std::min(crop[3],int(height)-y);}if(w<=0||h<=0)return VK_ERROR_INITIALIZATION_FAILED;
     for(;;){
@@ -741,31 +827,10 @@ int present(void*,void*,VkImage source,VkFormat source_format,uint32_t width,uin
     // [ETERNAL] the window went away while this frame was recorded: do not queue it to the abandoned surface. Draining the queue
     // completes the blit and its semaphore signal, so the swapchain (with this image still acquired) and its semaphores can be
     // destroyed at the top of the loop, which then waits for a new surface and presents this same source frame there.
-    if(window_changed()){++lifecycle_skips;if((r=queue_idle()))return r;continue;}VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&finished[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain;pi.pImageIndices=&index;
-#ifdef __OHOS__
-    // 期望上屏时刻（鸿蒙 SET_DESIRED_PRESENT_TIMESTAMP）：上屏节奏 = 上次期望时刻 + 一个出图档周期；早到的帧由合成器按时放出，翻译线程不等；
-    // 落后时从当前时刻重新起拍。翻译完成时刻的抖动（±5 ms）不再让一帧在屏上停 3 或 5 个刷新。DM_PRESENT_TS=0 关。
-    // Desired display time (HarmonyOS SET_DESIRED_PRESENT_TIMESTAMP): cadence = previous desired time + one present-tier period; an early frame is released on time by the compositor
-    // without the translation thread waiting; when late, restart the cadence from now. Jitter in translation completion (±5 ms) no longer leaves a frame on screen for 3 or 5 refreshes.
-    {static int on=-1;if(on<0){const char *e=getenv("DM_PRESENT_TS");on=!(e&&*e=='0');}static int64_t tgt;double per=dm_present_period();
-     if(on&&per>0&&active){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);int64_t now=int64_t(ts.tv_sec)*1000000000+ts.tv_nsec,p=int64_t(per*1e9),next=tgt?tgt+p:now;
-      if(tgt&&now>tgt+p+2000000)dm_present_late.fetch_add(1,std::memory_order_relaxed);if(next<now)next=now;if(next>now+2*p)next=now+p;tgt=next;OH_NativeWindow_NativeWindowHandleOpt(active,SET_DESIRED_PRESENT_TIMESTAMP,next);}}
-#endif
-#ifdef DM_GAME_DOOM
-    dm_aperf_present(active,frame_rate_vote);   // ADPF work report + display rate vote (perf_android.c)
-#endif
-    VkPresentTimeGOOGLE ptm{};VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};   // [ETERNAL nx2a] DM_FRAME_PACING: the desired time of this present (0: none)
-    const bool timed=pace::on && (pace::forced || (rbp::on && dm_present_period()>0));   // [fps-limit 3.12] auto: route B under the gear's limit only
-    if(timed){ptm.presentID=++pace::id;ptm.desiredPresentTime=pace::desired(swapchain,dm_present_period());pti.swapchainCount=1;pti.pTimes=&ptm;pti.pNext=pi.pNext;pi.pNext=&pti;}
-    {int a=0;const char *w=dm_gpu_floor_report(&a);if(w)pc_note("gpu-floor",a,"%s; PNH-C01",w);}   // [pc]
-    if(gis_in)gis_t[4]=gis::now();
-    XTRACE_BEGIN("dm-queue-present");VkResult pr=vkQueuePresentKHR(queue,&pi);XTRACE_END();
-    if(gis_in)gis_t[5]=gis::now();
-    if(rbp::on&&(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR))rbp::record(timed?ptm.presentID:0);   // [ETERNAL route B pace 26.11] (DM_VK_NATIVE=1 only)
-    // 呈现失败时先排空，拆除路径要求队列空闲。
-    // Drain a failed present before teardown, which requires an idle queue.
-    if(overlap){flight^=1;if(pr!=VK_SUCCESS && pr!=VK_SUBOPTIMAL_KHR && (r=queue_idle()))return r;}
-    else{if((r=fence_wait(done,10000000000ull)))return r;if((r=vkResetFences(device,1,&done)))return r;in_flight[0]=false;gis::harvest(0);if((r=queue_idle()))return r;}
+    if(window_changed()){++lifecycle_skips;if((r=queue_idle()))return r;continue;}
+    if(apr::split){   // [apres 3.12] phase A ends here: the present's work is on the queue; vkQueuePresentKHR and the rest wait for phase B
+        apr::pending=true;apr::index=index;apr::f=f;apr::rebuild=rebuild;apr::tid=int(gettid());apr::gis_in=gis_in;memcpy(apr::gis_t,gis_t,sizeof gis_t);apr::left=true;++apr::split_n;return 0;}
+    VkResult qfail;const VkResult pr=present_queue(index,f,gis_in,gis_t,0,&qfail);if(qfail)return qfail;   // [apres 3.12] (the code that stood here, moved unchanged)
     if(pr==VK_ERROR_SURFACE_LOST_KHR){uint64_t bad=active_generation;destroy_swap();wait_window_change(bad);continue;}
     if(pr==VK_ERROR_OUT_OF_DATE_KHR){swap_dirty=true;wait_resize();continue;}
     if(pr!=VK_SUCCESS&&pr!=VK_SUBOPTIMAL_KHR)return pr;
@@ -791,6 +856,22 @@ extern "C" int dm_vk_present_image(VkImage image,VkFormat format,uint32_t width,
 // to TRANSFER_SRC and back, its first barrier waits for everything submitted before (ALL_COMMANDS)
 extern "C" int dm_vk_present_image_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval){
     rbp::on=true;present_src_rest=rest;pp_direct=true;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);pp_direct=false;present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;return r;}
+// [ETERNAL route B apres 3.12] DM_VK_NATIVE_APRESENT (dm/gfx/vkn/vkn_mtf.c): phase A of the present above (see namespace apr): up to and including the
+// present's vkQueueSubmit on this thread. *pending = 1: a present is left for dm_vk_present_finish (vkQueuePresentKHR ...); 0: nothing left (an error,
+// a frame not shown). The result as dm_vk_present_image_rest's.
+extern "C" int dm_vk_present_submit_rest(VkImage image,VkFormat format,uint32_t width,uint32_t height,VkImageLayout rest,const int32_t crop[4],int32_t interval,int *pending){
+    rbp::on=true;present_src_rest=rest;pp_direct=true;apr::split=true;apr::left=false;const int r=present(nullptr,nullptr,image,format,width,height,crop,interval);
+    apr::split=false;pp_direct=false;present_src_rest=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;if(pending)*pending=apr::left?1:0;apr::left=false;return r;}
+// [apres 3.12] phase B of the present phase A left (any thread; vkn_mtf's present thread): 0 = done or nothing left, else the VkResult the one-call
+// present would have returned (OUT_OF_DATE / SURFACE_LOST: handled at the next present's start, 0 here)
+extern "C" int dm_vk_present_finish(void){
+    std::lock_guard<std::mutex> present_lock(present_mutex);std::unique_lock<std::mutex> render_lock(render_mutex);
+    struct qscope{explicit qscope(std::unique_lock<std::mutex> *l){present_qlock=l;}~qscope(){present_qlock=nullptr;}} qs(&render_lock);
+    if(apr::pending && apr::tid!=int(gettid()))apr_place();   // [apres 3.12] off the game thread's pinned core
+    return present_finish_locked();}
+// [apres 3.12] the presenter's side of the census since start: phases A that left a present, phases B run (of them by present() itself, before an
+// acquire: the present thread had not come to it), OUT_OF_DATE / SURFACE_LOST deferred to the next present, failed
+extern "C" void dm_vk_present_split_counts(uint64_t c[5]){c[0]=apr::split_n.load();c[1]=apr::finished_n.load();c[2]=apr::inline_n.load();c[3]=apr::deferred_n.load();c[4]=apr::failed_n.load();}   // (no lock: present() may hold present_mutex for a whole stay in the background)
 // [ETERNAL route B gidle 3.12] DM_VK_NATIVE_GPUIDLE (host/hle_etr_vkn_tline.c): the presents' GPU stamps on / off, and the finished ones not
 // taken yet, oldest first, 5 words each: the present's number (1-based), its vkQueueSubmit (CPU ns, CLOCK_MONOTONIC), the command processor
 // reached it, everything before it finished, it finished (GPU ns: ticks x timestampPeriod, the queue clock of vkn_mtf's stamps). Any thread.
@@ -811,12 +892,12 @@ extern "C" int dm_vk_present_gidle_take(uint64_t *out,int cap){std::lock_guard<s
     while(gis::taken<gis::pushed && n<cap){memcpy(out+5*n,gis::ring[gis::taken%gis::R],5*sizeof(uint64_t));gis::taken++;n++;}return n;}
 // [ETERNAL route B pace 26.11] the presented times (s) of route B's presents n and n-1 (1-based): 2 = both from the display (actualPresentTime),
 // 1 = both CPU times at vkQueuePresentKHR's return, 0 = not (yet) known. count: presents recorded so far; disp: of them with a display time.
-extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(render_mutex);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
+extern "C" int dm_vk_presented_pair(uint64_t n,double *a,double *b){std::lock_guard<std::mutex> l(rbp::mu);*a=*b=0;if(n<2||n>rbp::count||rbp::count-n>=rbp::R-1)return 0;
     const rbp::ent &x=rbp::ring[n%rbp::R],&y=rbp::ring[(n-1)%rbp::R];if(x.n!=n||y.n!=n-1)return 0;if(x.disp>0&&y.disp>0){*a=x.disp;*b=y.disp;return 2;}*a=x.cpu;*b=y.cpu;return 1;}
 // [ETERNAL fps-limit 3.12] the display's refresh period as the presenter last read it (VK_GOOGLE_display_timing, ns; 0 = not known): the limit's pacer
 // (host/hle_etr_vkn_pace.c) takes its rate from it when it agrees with the window's display
 extern "C" uint64_t dm_present_refresh_ns(void){return pace::refresh_pub.load(std::memory_order_relaxed);}
-extern "C" void dm_vk_presented_counts(uint64_t *count,uint64_t *disp){std::lock_guard<std::mutex> l(render_mutex);*count=rbp::count;*disp=rbp::disp_n;}
+extern "C" void dm_vk_presented_counts(uint64_t *count,uint64_t *disp){std::lock_guard<std::mutex> l(rbp::mu);*count=rbp::count;*disp=rbp::disp_n;}
 extern "C" int dm_vk_handles(VkInstance *i,VkPhysicalDevice *p,VkDevice *d,VkQueue *q,uint32_t *f){if(!device)return 0;*i=instance;*p=physical;*d=device;*q=queue;*f=family;return 1;}
 extern "C" void dm_present_queue_lock(void){render_mutex.lock();}
 extern "C" void dm_present_queue_unlock(void){render_mutex.unlock();}

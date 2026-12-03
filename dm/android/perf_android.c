@@ -90,6 +90,10 @@ __attribute__((weak)) double mtl_display_refresh(void);
 __attribute__((weak)) void nvn_present_cap_set(int hz);   // a live gear limit ([fps-limit 3.12] Eternal: host/hle_etr_vkn_pace.c, route B's limit)
 __attribute__((weak)) int etr_vkn_pace_limit_hz(void);    // [fps-limit 3.12] route B's gear limit in force (0 = none)
 
+// [ETERNAL apres 3.12] the presenting thread as the hint session sees it: the thread of dm_aperf_present, or the one dm_aperf_present_as names (the
+// game thread, when route B's vkQueuePresentKHR runs on vkn_mtf's present thread: DM_VK_NATIVE_APRESENT); set per call, read on that call's thread
+static int32_t g_pres_tid;
+static int32_t pres_tid(void) { return g_pres_tid > 0 ? g_pres_tid : (int32_t)gettid(); }
 // ---------------- ADPF ----------------
 typedef struct APerformanceHintManager APerformanceHintManager;
 typedef struct APerformanceHintSession APerformanceHintSession;
@@ -226,8 +230,8 @@ static void hint_init(int64_t period, ANativeWindow *w) {
     g_hint_mgr = H.get(); if (!g_hint_mgr) { LOG("[perf] ADPF: APerformanceHint_getManager returned NULL: CPU hints off"); return; }
     if (H2.supported) { char l[128]; size_t o = 0; for (int f = 0; f < 6; f++) o += (size_t)snprintf(l + o, sizeof l - o, " %d:%d", f, (int)H2.supported(f)); LOG("[perf] ADPF isFeatureSupported (NDK order: sessions, power efficiency, surface binding, graphics pipeline, auto cpu, auto gpu):%s", l); }
     if (g_adpf_gfx && H2.max_gfx) { int mx = H2.max_gfx(g_hint_mgr); LOG("[perf] ADPF graphics pipeline thread limit %d", mx); if (mx > 0 && mx < g_adpf_max_threads) g_adpf_max_threads = mx; }
-    g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1;
-    if (g_adpf_only_xlat) { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0) g_hint_tids[0] = t; LOG("[perf] ADPF session thread: nvn-translate tid %d (presenting tid %d)", g_hint_tids[0], (int)gettid()); }
+    g_hint_tids[0] = (int32_t)pres_tid(); g_hint_n = 1;
+    if (g_adpf_only_xlat) { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0) g_hint_tids[0] = t; LOG("[perf] ADPF session thread: nvn-translate tid %d (presenting tid %d)", g_hint_tids[0], (int)pres_tid()); }
     else { int t = dm_pin_translator_tid ? dm_pin_translator_tid() : 0; if (t > 0 && t != g_hint_tids[0] && g_adpf_max_threads > 1) g_hint_tids[g_hint_n++] = t; }   // nvn-translate from the start
     g_hint_window = w;
     hint_create(target);
@@ -575,7 +579,12 @@ static int perf_off(void) {
     return off;
 }
 void dm_stall_present(void);   // [anrfix] stall_android.c: the frame stall watch's present clock
-void dm_aperf_present(ANativeWindow *w, float marker_vote) {
+void dm_aperf_present_as(ANativeWindow *w, float marker_vote, int tid);
+void dm_aperf_present(ANativeWindow *w, float marker_vote) { dm_aperf_present_as(w, marker_vote, 0); }
+// [ETERNAL apres 3.12] the same, reported as thread `tid` (0 = the calling thread): the session member, the work clock and the scan see the game
+// thread although this runs on the present thread (android/vulkan_present.cpp phase B)
+void dm_aperf_present_as(ANativeWindow *w, float marker_vote, int tid) {
+    g_pres_tid = tid > 0 ? (int32_t)tid : 0;
     dm_stall_present();
     sysfs_tick(perf_now());   // [ETERNAL][measure] once a second; before perf_off(): plain sysfs reads are safe under a translation layer
     double period = dm_present_period();
@@ -595,10 +604,10 @@ void dm_aperf_present(ANativeWindow *w, float marker_vote) {
         g_hint_reopen_at = 0; hint_create(p); if (g_hint) g_rep.reopened++;
         LOG("[perf] ADPF session re-open %s (%d threads, target %.2f ms)", g_hint ? "ok" : "refused", g_hint_n, p / 1e6);
     }
-    if (!g_adpf_only_xlat && (frames++ == 0 || t >= next_scan)) { next_scan = t + g_adpf_scan_ns; hint_threads_scan((int32_t)gettid()); }
+    if (!g_adpf_only_xlat && (frames++ == 0 || t >= next_scan)) { next_scan = t + g_adpf_scan_ns; hint_threads_scan((int32_t)pres_tid()); }
     if (g_hint) {
-        if (!g_hint_n) { g_hint_tids[0] = (int32_t)gettid(); g_hint_n = 1; }
-        if (g_adpf_only_xlat && !g_hint_tids[0]) g_hint_tids[0] = (int32_t)gettid();
+        if (!g_hint_n) { g_hint_tids[0] = (int32_t)pres_tid(); g_hint_n = 1; }
+        if (g_adpf_only_xlat && !g_hint_tids[0]) g_hint_tids[0] = (int32_t)pres_tid();
         int64_t work = frame_cpu_work(), iv = prev_t ? t - prev_t : 0;
         if (work > iv && iv > 0) work = iv;
         // A hold (load screen, pause menu, background) is not a frame: longer than 1 s, or longer than 250 ms with under 25% CPU. Slow real

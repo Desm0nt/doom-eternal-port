@@ -23,6 +23,8 @@
 //     image back to rest): recorded under a lock from any thread (vkn_mtf_prologue), put FIRST into the next submit;
 //   - present (vkn_mtf_present): the image goes rest -> TRANSFER_SRC in a small submit of its own (after everything queued before), the
 //     presenter blits it (dm_vk_present_image, android/vulkan_present.cpp: synchronous, keeps TRANSFER_SRC), the prologue takes it back.
+//     [apres 3.12] cfg.apresent: the presenter in two phases - the caller's thread up to the present's vkQueueSubmit, vkQueuePresentKHR and
+//     what follows it on vkn_mtf's present thread (see cfg.apresent).
 // Thread safety: begin / end / record of a context from the thread that owns it (the engine's job order, vkn_mt's owner check); the
 // queue calls (queue, flush, wait, gate, poke, prologue, present) from any thread (one mutex for the queue state, never held across a
 // fence wait or the presenter).
@@ -51,6 +53,17 @@ typedef struct vkn_mtf_cfg {
                           // after gate_ms (counted, red). Nothing waits on the CPU for the gate: the flush submits the whole list, the present
                           // goes at once (queue order + the presenter's ALL_COMMANDS barrier keep it after the tail). 0 = the CPU gate (2.1).
                           // Falls back to the CPU gate without event entry points (counted).
+    int apresent;         // [apres 3.12] 1 = the asynchronous present (needs present_rest and the presenter's two phases, dm_vk_present_submit_rest /
+                          // dm_vk_present_finish; else as 0): vkn_mtf_present returns once the present's own GPU work is submitted (phase A on the
+                          // caller's thread: window checks, acquire, RCAS + copy / blit, vkQueueSubmit); vkQueuePresentKHR, ADPF, the pacing time and
+                          // the presented time (phase B) run on vkn_mtf's present thread ("dm-present"), queue depth 1. Rules (as NVN's present on the
+                          // Switch): the present's GPU work is queued before anything of the next frame (phase A on the caller); phase B N runs before
+                          // the next present starts (its acquire) and before the next frame's first vkQueueSubmit (flush / early flush / begin of a
+                          // listed buffer / CPU-gated tail / submit-each: they wait for it, counted; one queue, the queue lock around every submit and
+                          // present); a suspend (Р27) waits for phase B like a present in flight, the release makes nothing again; phase B's
+                          // failures go to the same failure path as a present's (fail hook, device-lost latch). 0 = one synchronous presenter call.
+    uint32_t apresent_ab_s;   // [apres 3.12] > 0 (with apresent): A/B on the fly - asynchronous in even periods of this many seconds of CLOCK_MONOTONIC,
+                              // synchronous in odd ones; a log line at every switch
 } vkn_mtf_cfg;
 // After vkn_mt_init. Vulkan objects are made at the first begin with a device. 0 = ok.
 int vkn_mtf_init(const vkn_mtf_cfg *cfg);
@@ -103,6 +116,10 @@ int vkn_mtf_prologue(vkn_mtf_pro_fn fn, void *arg);
 // goes to TRANSFER_SRC, the presenter shows it, the prologue takes it back to `rest`. crop {x, y, w, h} (NULL / zero size = all).
 // Returns the item serial covering the present's own submission (the acquire sync of this image; 0 = failed / no presenter).
 uint64_t vkn_mtf_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, VkImageLayout rest, const int32_t crop[4], int interval);
+// [apres 3.12] the mode of the last vkn_mtf_present: 1 = asynchronous (phase B left to the present thread), 0 = one presenter call; and whether
+// cfg.apresent can work at all (the presenter has both phases and present_rest is on)
+int vkn_mtf_apresent_mode(void);
+int vkn_mtf_apresent_able(void);
 // [Р27 3.12] Suspend / resume (the pause menu, the app in the background, the exit: the port's dm_gfx_suspend), "as the Switch does": the game
 // stops at a frame boundary and the GPU holds no work that waits for the CPU. on = 1: from now on a present waits at its start until on = 0
 // (a present already past its start finishes; the suspend waits for it), and a closed event gate is never submitted as a GPU wait (the CPU
@@ -162,6 +179,12 @@ typedef struct vkn_mtf_stats {
     // (each counted once), GPU-waited gates set by the host at a suspend (their signal did not come within gate_wait_ms), submits drained,
     // suspends that ended with work still on the GPU (the drain cap), items submitted at the release
     uint64_t susp, susp_pres_waits, susp_cpu_gates, susp_gg_forced, susp_drained, susp_not_idle, susp_released;
+    // [apres 3.12] the asynchronous present (cfg.apresent): presents by mode [0 one call, 1 async]; the caller's time in the presenter (ns, by mode:
+    // the whole call / phase A); its waits at a present's start for the previous phase B (count, ns); phase B on the present thread (ns, max, count);
+    // the hand-off (phase A's return -> phase B's start, ns, max); submits of the next frame that waited for the previous phase B (count, ns) and
+    // that went while one was still pending (the wait's 100 ms cap or a path without the wait: should be 0); phase B failures; A/B switches
+    uint64_t apr_pres[2], apr_call_ns[2], apr_room_waits, apr_room_ns, apr_b, apr_b_ns, apr_b_max_ns, apr_hand_ns, apr_hand_max_ns;
+    uint64_t apr_order_waits, apr_order_ns, apr_order_miss, apr_fail, apr_switches;
 } vkn_mtf_stats;
 // [ovl 27.11] The frame timeline (dm/host/hle_etr_vkn_tline.c): events of the queue. SUBMIT under the queue state's mutex (a = the newest item serial it
 // carries, b = buffers | cause << 32, t = CPU ns just before vkQueueSubmit); PRESENT_CALL / PRESENT_DONE around the presenter (a = the present's serial,
