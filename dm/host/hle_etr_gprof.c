@@ -231,6 +231,7 @@ int etr_gprof_install(uint8_t *main_base, uint64_t main_size) {
     const int mode = e && *e ? atoi(e) : 0;
     if (mode != 1 && mode != 2) return 0;
 #if defined(__aarch64__) && !defined(DM_HOST_TEST)
+    static _Atomic int once; if (atomic_exchange(&once, 1)) return 0;   // one writer, one file
     g_mode = mode; g_pid = getpid();
     if ((e = getenv("DM_GAME_PCPROF_HZ")) && *e) { g_hz = atoi(e); if (g_hz < 50) g_hz = 50; if (g_hz > 4000) g_hz = 4000; }
     if ((e = getenv("DM_GAME_PCPROF_S")) && *e) { g_secs = atoi(e); if (g_secs < 10) g_secs = 10; }
