@@ -127,7 +127,9 @@ final class GearPages {
             RadioGroup g; int was = SafeMode.AUTO;
             public void build(GearSettings s, LinearLayout box) {
                 SafeMode sm = h.safeMode(); if (sm == null || !sm.eligible()) return;
-                s.heading(box, s.whenKey("gear_safe_mode", false));
+                String title = s.whenKey("gear_safe_mode", false);
+                if (h.safeModeAnyGpu()) title = title.replaceAll("\\s*[(（]Mali / PowerVR[)）]", "");   // [ETERNAL 3.12] every GPU
+                s.heading(box, title);
                 was = s.gamePrefs().getInt("safe_mode", SafeMode.AUTO);
                 g = s.radios(box, s.keys("gear_safe_off", "gear_safe_auto", "gear_safe_on"), was, true);
                 String now = sm.nowLine(); if (now != null) s.text(box, now);

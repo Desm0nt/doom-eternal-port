@@ -56,6 +56,8 @@ interface GearHost {
     // opts in: one SafeMode made in onCreate and returned here, the two natives answered, GearPages.safeMode listed in gearSections, DmGuard
     // declared in its manifest. The defaults (null) keep a port without it exactly as before.
     default SafeMode safeMode() { return null; }
+    // [ETERNAL 3.12] the ladder covers every GPU class (route B, hle_etr_safe.c): the gear row on any GPU, its title without "(Mali / PowerVR)"
+    default boolean safeModeAnyGpu() { return false; }
     // the native decision "<eligible>	<step>	<how>	<family>	<count>	<last why>	<switches set>" ("" = not decided yet), null = no such native
     default String safeModeStatus() { return null; }
     // the next in-process fallback message "<kind>	<detail>" (kind zc / fence / pipe; "" = none), null = no such native

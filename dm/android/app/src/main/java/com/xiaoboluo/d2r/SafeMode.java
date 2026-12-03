@@ -114,6 +114,7 @@ final class SafeMode {
     }
     // Mali / PowerVR (simulated included): the native decision, else (before the library loads) the device nodes
     boolean eligible() {
+        if (host.safeModeAnyGpu()) return true;   // [ETERNAL 3.12] owner: the row on his Adreno too (the ladder runs on every GPU)
         String[] st = status();
         if (st != null) return "1".equals(st[0]);
         return VkDrivers.mali() || VkDrivers.powervr();

@@ -329,6 +329,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     // [ETERNAL 7.4 3.12] the safe-mode ladder for the shared front end (GearHost.safeMode / safeModeStatus / safeModeEvent)
     private SafeMode safe;
     @Override public SafeMode safeMode() { return safe; }
+    @Override public boolean safeModeAnyGpu() { return true; }   // [3.12] owner: off / auto / on in the gear on any GPU (route B ladder)
     @Override public String safeModeStatus() { if (!libraryLoaded) return null; try { return nativeSafeModeStatus(); } catch (UnsatisfiedLinkError e) { return null; } }
     @Override public String safeModeEvent() { if (!libraryLoaded) return null; try { return nativeSafeModeEvent(); } catch (UnsatisfiedLinkError e) { return null; } }
     @Override public void crumb(String line) { android.util.Log.i("dm", "[java] " + line); }   // Eternal has no nativeLog: logcat
