@@ -80,9 +80,10 @@ int etr_j2_park_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t cell, uint64_t
     lit64(t, A_CELL, cell); lit64(t, A_BACK, mb + ETR_J2_PARK_BACK); lit64(t, A_START, mb + ETR_J2_PARK_START); lit64(t, A_SLEEP, mb + ETR_J2_PARK_SLEEP);
     return N;
 }
-// The sleep counter (16 words). Entry from 0x2d1c17c: the displaced words, then counters[x25 & 7] += 1 (its own line), back to 0x2d1c070.
-int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t counters) {
-    enum { A_CNT = 12, A_BACK = 14, N = 16 };
+// The sleep counter (22 words). Entry from 0x2d1c17c: the displaced words, then counters[x25 & 7] += 1 (its own line); with the cell's
+// respin flag x23 = 0 (the game keeps the old spin start, so a woken worker that finds no job sleeps again at once); back to 0x2d1c070.
+int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t counters, uint64_t cell) {
+    enum { A_CNT = 16, A_BACK = 18, A_CELL = 20, N = 22 };
     if (cap < N) return 0;
     t[0] = etr_j2_sleep_words[0]; t[1] = etr_j2_sleep_words[1]; t[2] = etr_j2_sleep_words[2];
     t[3] = e_ldrlit(16, 3, A_CNT);           // ldr x16, counters
@@ -91,8 +92,12 @@ int etr_j2_sleep_tramp(uint32_t *t, int cap, uint64_t mb, uint64_t counters) {
     t[6] = 0xf9400209u;                      // ldr x9, [x16]
     t[7] = 0x91000529u;                      // add x9, x9, #1
     t[8] = 0xf9000209u;                      // str x9, [x16]     (one writer: the worker itself)
-    t[9] = e_ldrlit(16, 9, A_BACK); t[10] = BR16; t[11] = NOP;
-    lit64(t, A_CNT, counters); lit64(t, A_BACK, mb + ETR_J2_PARK_BACK);
+    t[9] = e_ldrlit(16, 9, A_CELL);          // ldr x16, cell
+    t[10] = 0xb9400e09u;                     // ldr w9, [x16, #12]   respin
+    t[11] = e_cbz(0, 0, 9, 11, 13);          // cbz w9, +2
+    t[12] = 0xaa1f03f7u;                     // mov x23, xzr
+    t[13] = e_ldrlit(16, 13, A_BACK); t[14] = BR16; t[15] = NOP;
+    lit64(t, A_CNT, counters); lit64(t, A_BACK, mb + ETR_J2_PARK_BACK); lit64(t, A_CELL, cell);
     return N;
 }
 // The priority table lookup at job creation (26 words). Entry from 0x2d17200: x1 = the declaration, w2 = the priority; x9-x17 free.
@@ -398,12 +403,13 @@ void dm_etr_jobs2_patch(module_t *m) {
     const char *pe = getenv("DM_JOB_PARK_US");
     g_park_us = pe && *pe && strcmp(pe, "off") ? strtoll(pe, NULL, 0) : -1;
     g_park_ab = env_i("DM_JOB_PARK_AB", 0);
+    g_cell.respin = env_i("DM_JOB_PARK_RESPIN", 0) > 0;   // [jobs2] a woken worker that found no job spins a new window before it sleeps again (default 0 until a run)
     if (g_park_ab > 0 && g_park_us < 0) { LOG("[jobs2] DM_JOB_PARK_AB needs DM_JOB_PARK_US=<us>: no A/B"); g_park_ab = 0; }
     int park = 0, prio = 0, prof = 0;
     if (pe && !strcmp(pe, "off")) LOG("[jobs2] DM_JOB_PARK_US=off: the worker loop not patched (the game's spin 50 us, no sleep count)");
     else if (memcmp(m->base + ETR_J2_PARK_SITE, etr_j2_park_words, 16) || memcmp(m->base + ETR_J2_SLEEP_SITE, etr_j2_sleep_words, 16))
         LOG("[jobs2] the worker loop main+%#x / +%#x is not the expected build (or patched by someone else): park not patched", ETR_J2_PARK_SITE, ETR_J2_SLEEP_SITE);
-    else park = etr_j2_park_tramp(t, 40, mb, (uint64_t)(uintptr_t)&g_cell, 0) && etr_j2_sleep_tramp(t + 40, 24, mb, (uint64_t)(uintptr_t)g_sleeps);
+    else park = etr_j2_park_tramp(t, 40, mb, (uint64_t)(uintptr_t)&g_cell, 0) && etr_j2_sleep_tramp(t + 40, 24, mb, (uint64_t)(uintptr_t)g_sleeps, (uint64_t)(uintptr_t)&g_cell);
     const char *pl = getenv("DM_JOB_PRIO_LIST");
     g_prio_n = pl && *pl ? etr_j2_parse_list(pl, g_prio_fn, g_prio_p, ETR_J2_PRIO_MAX) : 0;
     g_prio_ab = env_i("DM_JOB_PRIO_AB", 0);
@@ -425,8 +431,9 @@ void dm_etr_jobs2_patch(module_t *m) {
             LOG("[jobs2] park: patch failed (errno %d)", errno);
         else {
             g_park_on = 1;
-            LOG("[jobs2] park: the idle worker's spin limit read live from the host (DM_JOB_PARK_US=%s%s), sleeps counted per worker; main+%#x / +%#x -> trampolines",
-                pe && *pe ? pe : "unset = the game's own 50 us", g_park_ab > 0 ? ", A/B: it and the game's own every DM_JOB_PARK_AB s" : "", ETR_J2_PARK_SITE, ETR_J2_SLEEP_SITE);
+            LOG("[jobs2] park: the idle worker's spin limit read live from the host (DM_JOB_PARK_US=%s%s), sleeps counted per worker, DM_JOB_PARK_RESPIN=%u (%s); main+%#x / +%#x -> trampolines",
+                pe && *pe ? pe : "unset = the game's own 50 us", g_park_ab > 0 ? ", A/B: it and the game's own every DM_JOB_PARK_AB s" : "", g_cell.respin,
+                g_cell.respin ? "a woken worker without a job spins again before it sleeps" : "as the game: a woken worker without a job sleeps again at once", ETR_J2_PARK_SITE, ETR_J2_SLEEP_SITE);
         }
     }
     if (prio) {

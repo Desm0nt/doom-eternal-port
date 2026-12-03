@@ -45,7 +45,7 @@
 extern "C" {
 #endif
 
-enum { ETR_FSPROG_CTX = 24, ETR_FSPROG_VS_MAX = 1400, ETR_FSPROG_PERIOD = 31, ETR_FSPROG_QMAX = 4096 };   // (QMAX: spans a recording; the pre-pass binds ~1-2 k pipelines)
+enum { ETR_FSPROG_CTX = 28, ETR_FSPROG_VS_MAX = 1400, ETR_FSPROG_PERIOD = 31, ETR_FSPROG_QMAX = 4096 };   // (QMAX: spans a recording; the pre-pass binds ~1-2 k pipelines)
 enum { ETR_FSPROG_VS_MAX_MV = 2000 };   // [5.20 V0b] the vertex limit of a program with motion vectors (ETR_FSPROG_VS_MAX + its previous-position part)
 enum { ETR_FSPROG_CLS_N = 4 };          // [5.20 V0b] draw size classes: 0 < 256 indices, 1 < 1K, 2 >= 1K, 3 indirect (count unknown)
 static inline int etr_vkn_fsprog_cls(int count, int indirect) { return indirect ? 3 : count < 256 ? 0 : count < 1024 ? 1 : 2; }

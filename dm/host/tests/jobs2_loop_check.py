@@ -36,10 +36,10 @@ def machine():
     u.mem_write(MB + R_SITE, absjump(TB + 0x200)); u.mem_write(MB + W_SITE, absjump(TB + 0x300))
     return u
 
-def worker(limit, help_on, group, help_rets):
+def worker(limit, help_on, group, help_rets, respin=0):
     u = machine()
     st = {"tick": 1000, "acq": [], "help": 0, "start": None}
-    u.mem_write(CELL, struct.pack("<qIIQ", limit, 1 if help_on else 0, 0, HELP if help_on else 0))
+    u.mem_write(CELL, struct.pack("<qIIQ", limit, 1 if help_on else 0, respin, HELP if help_on else 0))
     pool = MGR + 0xc0180
     u.mem_write(MGR + 0x200, struct.pack("<I", 0x1f))                 # allowed priorities (x26)
     u.mem_write(pool + 0x18, struct.pack("<Q", 0xabc0))               # group 0's semaphore
@@ -56,6 +56,7 @@ def worker(limit, help_on, group, help_rets):
             st["tick"] += 19; uc.reg_write(UC_ARM64_REG_X0, st["tick"]); uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
         elif addr == MB + ACQ:
             st["acq"].append((st["tick"], uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X23)))
+            st.setdefault("t_acq", []).append(st["tick"])
             if len(st["acq"]) >= 2: uc.emu_stop()
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
         elif addr == HELP:
@@ -80,6 +81,12 @@ check(960 <= spun <= 960 + 3 * 19 + 19, "A: spun ~960 ticks")
 check(cnt == 1, "A: the sleep counted once after the first wake (the second sleep is stopped before)")
 check(state == 0x2000, "A: two sleepers registered (+0x1000 each)")
 check(ss != 0 and tot > 0, "A: start slot of the second sleep set, the first sleep's total added")
+check(st["t_acq"][1] - st["t_acq"][0] < 10 * 19, "A: as the game, a woken worker without a job sleeps again at once (%d ticks)" % (st["t_acq"][1] - st["t_acq"][0]))
+# A2: respin: the woken worker spins a new window before the second sleep
+st, state, cnt, tot, ss = worker(-1, False, 0, [], respin=1)
+gap = st["t_acq"][1] - st["t_acq"][0]
+print("A2 respin: between the two sleeps %d ticks, sleep count %d" % (gap, cnt))
+check(960 <= gap <= 960 + 8 * 19 and cnt == 1, "A2: a new spin window after the wake")
 # B: 1000 us from the cell
 st, state, cnt, tot, ss = worker(19200, False, 0, [])
 spun = st["acq"][0][0] - st["start"]

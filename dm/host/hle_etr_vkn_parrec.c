@@ -35,6 +35,16 @@
 // [5.15з] DM_VK_NATIVE_PARREC_BALCLS=1 (default): BAL's time a surface is kept per class of the core a chunk STARTED on, and a split predicts
 // each chunk's class by where its thread ran last (the mixed estimate where a class has no measurement yet): a chunk that ran on a little core
 // once no longer drags its share down for every later frame on a mid one. =0: one estimate per chunk (5.18).
+// [jobs2 3.12] DM_VK_NATIVE_PARREC_STEAL=1 (default): a thread that finished its chunk does not wait - it takes the next untaken PIECE
+// of the list (STEAL_N extra pieces, default 2, at the list's end, STEAL_PCT % of it (20), sizes falling); every piece has its own
+// recorder, the recording is joined in list order whoever recorded what, so the GPU order is the serial one (host test: the journal).
+// The first K pieces are the chunks as before (BAL learns on them only). =0: as before; =2: A/B, steal in even DM_VK_NATIVE_PARREC_AB
+// periods (s, default 20) of the monotonic clock. Recorders a pass: ETR_PR_KMAX 6 (one left for the visibility buffer's resolve).
+// [jobs2 З 3.12] DM_VK_NATIVE_PARREC_ONJOBS=1 (default 0): no threads of ours; the pieces go to the GAME'S idle workers - the engine
+// thread of the split takes pieces itself, an idle group-0 worker in its spin calls our help (hle_etr_jobs2.c, the park trampoline)
+// while a split is open, sleepers are woken the engine's way (count down, semaphore up). No job of the engine waits for another job:
+// a helper only takes untaken pieces (a counter), the split's thread waits only for pieces already being recorded (running, never
+// queued), so the wait always ends. Needs the park patch (else: own threads, logged). =2: A/B (own threads kept), on-jobs in even periods.
 // [5.11 30.11] the phase timeline (always on, a few clock reads a split; "[vkn] parrec/10s phases"): when each chunk phase starts and ends,
 // ms from the frame start (MAIN's begin), which engine thread runs it, each chunk's wake-up / run time / surfaces, and per frame whether the
 // pre-pass and the shading phases overlap (run Д7: why the two phases go one after the other).
@@ -108,11 +118,24 @@ typedef struct pr_chunk {
     uint64_t t_beg, t_end;          // [5.11] when it ran (CLOCK_MONOTONIC ns)
     uint64_t cpu_ns; int core0, core1;   // [fast55 30.11] its thread's CPU time over the run (CLOCK_THREAD_CPUTIME_ID), the core at its start / end
     uint64_t aff_ns;                     // [5.15з] when its mask was set last
+    int by;                              // [jobs2] who recorded this piece: 0 the engine's thread, k our worker k, -1 a game worker (ONJOBS)
 } pr_chunk;
 static pr_chunk g_ch[ETR_PR_SPLITS][ETR_PR_KMAX];
 static const uint8_t *_Atomic g_engine[ETR_CTX_REC];   // the shadow a chunk recorder works on (while its chunk records)
 static uint8_t *g_base; static uint64_t g_size;
 static int g_mode, g_k = 3, g_min = 256, g_which = 3, g_on;
+// [jobs2 3.12] the pieces (STEAL) and the game's workers (ONJOBS): per pass the open split's piece count, the next untaken piece, pieces
+// being recorded by helpers, open (helpers may come)
+static int g_steal = 1, g_steal_n = 2, g_steal_pct = 20, g_onjobs, g_ab_s = 20, g_onjobs_ok;
+static _Atomic int g_pm[ETR_PR_SPLITS], g_pnext[ETR_PR_SPLITS], g_pin[ETR_PR_SPLITS], g_popen[ETR_PR_SPLITS];
+static _Atomic uint64_t c_pieces[2], c_stolen[2], c_stolen_eng[2], c_help_pieces[2], c_help_calls, c_help_woken, c_onjobs_splits[2], c_wait_ns[2];
+int etr_j2_help_install(void *fn) __attribute__((weak));   // hle_etr_jobs2.c
+void etr_j2_help_flag(int on) __attribute__((weak));
+int etr_j2_wake(int n) __attribute__((weak));
+static int ab_on(int mode) {   // =1 on, =2 even periods of the monotonic clock
+    if (mode != 2) return mode == 1;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ((ts.tv_sec / (g_ab_s > 0 ? g_ab_s : 20)) & 1) == 0;
+}
 static rb_fn g_fn[2];
 static _Atomic int g_busy[2];
 static uint64_t g_last_serial[2];
@@ -248,7 +271,7 @@ static int eth_idx(void) {   // a small number of the engine thread that runs a 
     t_eth = i; return i;
 }
 typedef struct { int valid, eth, K; uint64_t t_in, t_go, t_out, f0, ep_in, ep_out; uint64_t beg[ETR_PR_KMAX], end[ETR_PR_KMAX]; int32_t b[ETR_PR_KMAX + 1];
-                 uint64_t cpu[ETR_PR_KMAX]; int core0[ETR_PR_KMAX], core1[ETR_PR_KMAX]; } ph_rec;   // [fast55] each chunk's CPU time, cores
+                 uint64_t cpu[ETR_PR_KMAX]; int core0[ETR_PR_KMAX], core1[ETR_PR_KMAX]; int nt; uint64_t tend[ETR_PR_KMAX]; } ph_rec;   // [fast55] each chunk's CPU time, cores
 static ph_rec g_ph_last[ETR_PR_SPLITS]; static int g_ph_paired[ETR_PR_SPLITS];
 typedef struct { double s, mx; uint64_t n; } ph_acc;
 static void pa(ph_acc *a, double v) { a->s += v; if (!a->n || v > a->mx) a->mx = v; a->n++; }
@@ -263,13 +286,15 @@ static void ph_note(int w, const ph_rec *r) {
     if (r->ep_out != r->ep_in) q->straddle++;
     if (r->f0 && r->f0 <= r->t_in) { pa(&q->in, (double)(r->t_in - r->f0) / 1e6); pa(&q->out, (double)(r->t_out - r->f0) / 1e6); } else q->noframe++;
     pa(&q->wall, (double)(r->t_out - r->t_in) / 1e6);
-    double mx = 0, sum = 0;
+    double mx = 0, sum = 0, tmx = 0, tsum = 0;
+    for (int t = 0; t < r->nt; t++) { const double fin = r->tend[t] > r->t_go ? (double)(r->tend[t] - r->t_go) / 1e6 : 0.0; if (fin > tmx) tmx = fin; tsum += fin; }   // [jobs2]
     for (int k = 0; k < r->K; k++) {
         pa(&q->wake[k], r->beg[k] > r->t_go ? (double)(r->beg[k] - r->t_go) / 1e6 : 0.0); pa(&q->dur[k], (double)(r->end[k] - r->beg[k]) / 1e6); pa(&q->surf[k], (double)(r->b[k + 1] - r->b[k]));
         pa(&q->oncpu[k], (double)r->cpu[k] / 1e6); q->cls[k][core_cls(r->core0[k])]++; if (r->core0[k] != r->core1[k]) q->moved[k]++;   // [fast55]
         const double fin = r->end[k] > r->t_go ? (double)(r->end[k] - r->t_go) / 1e6 : 0.0; if (fin > mx) mx = fin; sum += fin;
     }
-    if (r->K) pa(&q->spread, mx - sum / r->K);   // the last chunk's end against the chunks' mean end (ms after the go): what uneven chunks cost
+    if (r->nt) pa(&q->spread, tmx - tsum / r->nt);   // [jobs2] the last thread's end against the threads' mean end (ms after the go): what uneven ends cost
+    else if (r->K) pa(&q->spread, mx - sum / r->K);   // the last chunk's end against the chunks' mean end (ms after the go): what uneven chunks cost
     // the pair: this split and the other pass's last one not paired yet, within 100 ms of each other (one frame's two phases)
     g_ph_last[w] = *r; g_ph_paired[w] = 0;
     const ph_rec *o = &g_ph_last[1 - w];
@@ -308,6 +333,36 @@ static void aff_check(pr_chunk *c, int core) {   // on the chunk's own thread (a
     atomic_fetch_add_explicit(&c_aff_little, 1, RLX);
     if (vkn_now_ns() - c->aff_ns >= 500000000ull) aff_apply(c);
 }
+// [jobs2 З] the help flag of the game's idle workers: up while any pass is open (both passes may split at once on two threads)
+static pthread_mutex_t g_help_mu = PTHREAD_MUTEX_INITIALIZER; static int g_help_users;
+static void help_users(int d) {
+    pthread_mutex_lock(&g_help_mu); g_help_users += d; if (etr_j2_help_flag) etr_j2_help_flag(g_help_users > 0); pthread_mutex_unlock(&g_help_mu);
+}
+static int steal_loop(int w, int who);
+// Called by an idle group-0 worker of the game from its spin (hle_etr_jobs2.c) while the flag is up: the untaken pieces of the open
+// passes, recorded on this thread (its 2 MB stack, as the chunk 0 the engine's thread records); 1 = it did some.
+int etr_vkn_parrec_help(void);
+int etr_vkn_parrec_help(void) {
+    ETR_VKN_CALLER_SCOPE();
+    int did = 0;
+    for (int w = 0; w < ETR_PR_SPLITS; w++) {
+        if (!atomic_load_explicit(&g_popen[w], memory_order_acquire)) continue;
+        atomic_fetch_add_explicit(&g_pin[w], 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_popen[w], memory_order_seq_cst)) did += steal_loop(w, -1);
+        atomic_fetch_sub_explicit(&g_pin[w], 1, memory_order_seq_cst);
+    }
+    if (did) atomic_fetch_add_explicit(&c_help_calls, 1, RLX);
+    return did > 0;
+}
+// [jobs2] take untaken pieces of pass w until none is left (who: the thread's number for the census); the pieces done
+static int steal_loop(int w, int who) {
+    int n = 0;
+    for (;;) {
+        const int j = atomic_fetch_add(&g_pnext[w], 1);
+        if (j >= atomic_load(&g_pm[w])) return n;
+        pr_chunk *c = &g_ch[w][j]; c->by = who; run_chunk(c); n++;
+    }
+}
 static void *worker(void *a) {
     pr_chunk *c = a;
     aff_apply(c);   // [5.15з]
@@ -320,7 +375,9 @@ static void *worker(void *a) {
         if (c->stop) break;
         c->go = 0;
         pthread_mutex_unlock(&c->mu);
+        c->by = c->idx - (ETR_CTX_CHUNK0 + c->which * ETR_PR_KMAX);
         run_chunk(c);
+        steal_loop(c->which, c->by);   // [jobs2] (nothing to take without STEAL: the counter starts at the piece count)
         pthread_mutex_lock(&c->mu);
         c->done = 1; pthread_cond_broadcast(&c->cv);
     }
@@ -350,8 +407,28 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
     const uint64_t t0 = vkn_now_ns();
     ph_rec ph; memset(&ph, 0, sizeof ph);   // [5.11] the phase timeline
     ph.t_in = t0; ph.eth = eth_idx(); ph.f0 = etr_vkn_frame_cpu_t0 ? etr_vkn_frame_cpu_t0(&ph.ep_in) : 0;
-    const int K = g_k;
-    int32_t bnd[ETR_PR_KMAX + 1]; bal_bounds(w, n, K, bnd);   // [5.18] the boundaries (equal counts at BAL=0)
+    // [jobs2] T chunks (the engine's thread + T-1 workers), S pieces more that a finished thread takes (STEAL), K = T + S recorders;
+    // ONJOBS: K equal pieces for whoever comes (the engine's thread and the game's idle workers)
+    const int onj = g_onjobs_ok && ab_on(g_onjobs), T = g_k, stl = ab_on(g_steal);
+    if (g_steal == 2 || g_onjobs == 2) {   // [jobs2] the A/B: one line at each change (the census windows are matched by it)
+        static int last = -1; const int now = stl | onj << 1;
+        if (now != last) { last = now; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            LOG("[vkn] parrec A/B [jobs2]: STEAL %s, ONJOBS %s from monotonic %lld s (every DM_VK_NATIVE_PARREC_AB=%d s)", stl ? "ON" : "off", onj ? "ON" : "off", (long long)ts.tv_sec, g_ab_s); }
+    }
+    int S = stl ? g_steal_n : 0;
+    if (T + S > ETR_PR_KMAX - 1) S = ETR_PR_KMAX - 1 - T;   // (one recorder left for the visibility buffer's resolve)
+    if (S < 0) S = 0;
+    const int K = T + S;
+    int32_t bnd[ETR_PR_KMAX + 1], nbase = n;
+    if (onj) { for (int k = 0; k <= K; k++) bnd[k] = (int32_t)((int64_t)n * k / K); }   // (no thread of a piece known before: equal counts)
+    else if (!S) bal_bounds(w, n, T, bnd);   // [5.18] the boundaries (equal counts at BAL=0)
+    else {   // the chunks over the list's first (100 - STEAL_PCT) %, by BAL; the pieces over the rest, sizes falling S, S-1, .., 1
+        nbase = n - (int32_t)((int64_t)n * g_steal_pct / 100);
+        bal_bounds(w, nbase, T, bnd);
+        const int sw = S * (S + 1) / 2; int acc = 0;
+        for (int j = 0; j < S; j++) { acc += S - j; bnd[T + j + 1] = nbase + (int32_t)((int64_t)(n - nbase) * acc / sw); }
+        bnd[K] = n;
+    }
     uint32_t ins[ETR_PR_KMAX]; int nb = 0;
     const VkCommandBuffer pcb = etr_vkn_rec_cb(p);
     for (int k = 0; k < K; k++) {
@@ -380,17 +457,38 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
     }
     if (etr_vkn_vbr_split_begin) etr_vkn_vbr_split_begin(w, (uint32_t)K);   // [5.20 V1 2.12] the frame's table of covered OPAQUE draws
     const uint64_t t_go = vkn_now_ns();
-    for (int k = 1; k < K; k++) {
-        pr_chunk *c = &g_ch[w][k];
-        pthread_mutex_lock(&c->mu); c->done = 0; c->go = 1; pthread_cond_signal(&c->cv); pthread_mutex_unlock(&c->mu);
+    atomic_store(&g_pm[w], K);
+    if (!onj) {
+        atomic_store(&g_pnext[w], T);   // [jobs2] the pieces after the chunks: whoever finishes first
+        for (int k = 1; k < T; k++) {
+            pr_chunk *c = &g_ch[w][k];
+            pthread_mutex_lock(&c->mu); c->done = 0; c->go = 1; pthread_cond_signal(&c->cv); pthread_mutex_unlock(&c->mu);
+        }
+        g_ch[w][0].by = 0; run_chunk(&g_ch[w][0]);
+        steal_loop(w, 0);
+        for (int k = 1; k < T; k++) {
+            pr_chunk *c = &g_ch[w][k];
+            pthread_mutex_lock(&c->mu); while (!c->done) pthread_cond_wait(&c->cv, &c->mu); pthread_mutex_unlock(&c->mu);
+        }
+    } else {   // [jobs2 З] the game's idle workers help; we wait only for pieces they are recording
+        atomic_store(&g_pnext[w], 0); atomic_store(&g_pin[w], 0);
+        atomic_store_explicit(&g_popen[w], 1, memory_order_seq_cst);
+        help_users(1);
+        atomic_fetch_add_explicit(&c_help_woken, (uint64_t)(etr_j2_wake ? etr_j2_wake(K - 1) : 0), RLX);
+        steal_loop(w, 0);
+        atomic_store_explicit(&g_popen[w], 0, memory_order_seq_cst);
+        help_users(-1);
+        const uint64_t tw = vkn_now_ns();
+        while (atomic_load_explicit(&g_pin[w], memory_order_seq_cst)) sched_yield();   // (claimed pieces only: being recorded, they end)
+        atomic_fetch_add_explicit(&c_wait_ns[w], vkn_now_ns() - tw, RLX); atomic_fetch_add_explicit(&c_onjobs_splits[w], 1, RLX);
     }
-    run_chunk(&g_ch[w][0]);
-    uint64_t sum = g_ch[w][0].ns;
-    for (int k = 1; k < K; k++) {
-        pr_chunk *c = &g_ch[w][k];
-        pthread_mutex_lock(&c->mu); while (!c->done) pthread_cond_wait(&c->cv, &c->mu); pthread_mutex_unlock(&c->mu);
-        sum += c->ns;
+    uint64_t sum = 0;
+    for (int k = 0; k < K; k++) {
+        const pr_chunk *c = &g_ch[w][k]; sum += c->ns;
+        if (k >= T || onj) { if (c->by != k) atomic_fetch_add_explicit(&c_stolen[w], 1, RLX); if (c->by == 0 && k) atomic_fetch_add_explicit(&c_stolen_eng[w], 1, RLX);
+                             if (c->by < 0) atomic_fetch_add_explicit(&c_help_pieces[w], 1, RLX); }
     }
+    atomic_fetch_add_explicit(&c_pieces[w], (uint64_t)K, RLX);
     for (int k = 0; k < K; k++) { etr_vkn_rec_chunk_end(g_ch[w][k].rec, p); g_ch[w][k].rec = NULL; }
     // [5.20 V1 2.12] the resolve of the covered draws (hle_etr_vkn_vbr.h): its recorder FIRST among the chunks (after part A's setup and clears)
     uint32_t ins2[ETR_PR_KMAX + 1]; uint32_t n2 = 0;
@@ -412,8 +510,11 @@ static int split(int w, uint8_t *job, uint8_t *arg, const uint8_t *list, int32_t
         if (etr_vkn_frame_cpu_t0) (void)etr_vkn_frame_cpu_t0(&ph.ep_out); else ph.ep_out = ph.ep_in;
         for (int k = 0; k < K; k++) { ph.beg[k] = g_ch[w][k].t_beg; ph.end[k] = g_ch[w][k].t_end; ph.cpu[k] = g_ch[w][k].cpu_ns; ph.core0[k] = g_ch[w][k].core0; ph.core1[k] = g_ch[w][k].core1; }
         memcpy(ph.b, bnd, sizeof(int32_t) * (size_t)(K + 1));
+        // [jobs2] the uneven end over THREADS (each thread's last end; ONJOBS: each piece's): what waiting for the others costs
+        if (!onj) { ph.nt = T; for (int k = 0; k < K; k++) { const int by = g_ch[w][k].by >= 0 && g_ch[w][k].by < T ? g_ch[w][k].by : 0; if (g_ch[w][k].t_end > ph.tend[by]) ph.tend[by] = g_ch[w][k].t_end; } }
+        else { ph.nt = K; for (int k = 0; k < K; k++) ph.tend[k] = g_ch[w][k].t_end; }
         ph_note(w, &ph);
-        bal_learn(w, K, n, t_go);
+        if (!onj) bal_learn(w, T, nbase, t_go);
     } else {
         atomic_fetch_add_explicit(rc == -2 ? &c_lost : &c_not[w][R_SPLIT], 1, RLX);
         if (rc == -2) LOG(RED "[vkn] parrec: the split of %s lost the recording (the chunks were recorded, the context's work this frame is gone)", k_game[pi]);
@@ -450,6 +551,9 @@ void etr_vkn_parrec_test_set(void (*pre)(void *, void *), void (*op)(void *, voi
 }
 void etr_vkn_parrec_test_bal(int bal) { g_bal = bal; for (int w = 0; w < ETR_PR_SPLITS; w++) g_bal_k[w] = 0; }   // [5.18] (the shares learnt again)
 void etr_vkn_parrec_test_aff(int aff, int balcls) { g_aff = aff; g_balcls = balcls; }   // [5.15з]
+void etr_vkn_parrec_test_steal(int steal, int n, int pct, int onjobs) { g_steal = steal; g_steal_n = n; g_steal_pct = pct; g_onjobs = onjobs; g_onjobs_ok = onjobs != 0; }   // [jobs2]
+// [jobs2] pieces of the last split of pass w: K, and who recorded each (0 the engine's thread, k our worker, -1 a game worker)
+int etr_vkn_parrec_test_by(int w, int *by, int cap) { int K = 0; for (int k = 0; k < ETR_PR_KMAX && k < cap; k++) by[k] = g_ch[w][k].by; pthread_mutex_lock(&g_ph_mu); K = g_ph_last[w].valid ? g_ph_last[w].K : 0; pthread_mutex_unlock(&g_ph_mu); return K; }
 // [5.18] the boundaries of pass w's last split (b[0..K]); its K, 0 = none yet
 int etr_vkn_parrec_bounds(int w, int32_t *b, int cap) {
     if (w < 0 || w >= ETR_PR_SPLITS) return 0;
@@ -486,6 +590,11 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
     g_bal = env_int("DM_VK_NATIVE_PARREC_BAL", 1) != 0;   // [5.18 30.11]
     g_aff = env_int("DM_VK_NATIVE_PARREC_AFF", 1); if (g_aff < 0 || g_aff > 2) g_aff = 1;   // [5.15з 2.12]
     g_balcls = env_int("DM_VK_NATIVE_PARREC_BALCLS", 1) != 0;
+    g_steal = env_int("DM_VK_NATIVE_PARREC_STEAL", 1); if (g_steal < 0 || g_steal > 2) g_steal = 1;   // [jobs2 3.12]
+    g_steal_n = env_int("DM_VK_NATIVE_PARREC_STEAL_N", 2); if (g_steal_n < 1) g_steal_n = 1;
+    g_steal_pct = env_int("DM_VK_NATIVE_PARREC_STEAL_PCT", 20); if (g_steal_pct < 5) g_steal_pct = 5; if (g_steal_pct > 60) g_steal_pct = 60;
+    g_onjobs = env_int("DM_VK_NATIVE_PARREC_ONJOBS", 0); if (g_onjobs < 0 || g_onjobs > 2) g_onjobs = 0;   // [jobs2 З]
+    g_ab_s = env_int("DM_VK_NATIVE_PARREC_AB", 20); if (g_ab_s < 2) g_ab_s = 20;
     if (g_mode < 0 || g_mode > 2) { LOG(RED "[vkn] DM_VK_NATIVE_PARREC=%d: not 0 / 1 / 2: 1", g_mode); g_mode = 1; }
     if (g_mode && vkn_mprof_level && vkn_mprof_level() > 0) { LOG("[vkn] parrec: off while the profiler runs (DM_VK_NATIVE_PROF > 0: its tables know the 13 contexts only)"); g_mode = 0; }
     if (!g_mode || !g_which) { LOG("[vkn] parrec (P3): DM_VK_NATIVE_PARREC=0: the pre-pass and the shading record on one thread each, as the game"); return 0; }
@@ -500,7 +609,7 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
         if (c->shadow == MAP_FAILED) { LOG(RED "[vkn] parrec: no memory for the shadow contexts: off"); g_mode = 0; return -1; }
         etr_vkn_frame_shadow(c->idx, (uint64_t)(uintptr_t)c->shadow + CB_SLOT0, (uint64_t)(uintptr_t)c->shadow + CB_SLOT1);
         pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
-        if (k > 0 && k < g_k && (g_which & (1 << w))) {
+        if (k > 0 && k < g_k && (g_which & (1 << w)) && g_onjobs != 1) {   // [jobs2 З] ONJOBS=1: no threads of ours (decided below; started there if the door is shut)
             pthread_attr_t at; const int big = etr_vkn_direct_host_attr && etr_vkn_direct_host_attr(&at);   // [1.1b] own host stack at DIRECT=1
             const int e = pthread_create(&c->th, big ? &at : NULL, worker, c);
             if (big) pthread_attr_destroy(&at);
@@ -509,6 +618,17 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
         }
     }
     g_fn[0] = (rb_fn)(void *)(g_base + F_PRE); g_fn[1] = (rb_fn)(void *)(g_base + F_OP);
+    if (g_onjobs) {   // [jobs2 З] the door in the game's worker loop (the park patch of hle_etr_jobs2.c)
+        void *hs = etr_vkn_direct_hook ? etr_vkn_direct_hook((void *)etr_vkn_parrec_help) : etr_vkn_stack_stub((void *)etr_vkn_parrec_help);
+        g_onjobs_ok = hs && etr_j2_help_install && !etr_j2_help_install(hs);
+        if (!g_onjobs_ok) LOG(RED "[vkn] parrec [jobs2]: DM_VK_NATIVE_PARREC_ONJOBS=%d but the game's worker loop is not patched (DM_JOB_PARK_US=off / another build): our threads", g_onjobs);
+        if (g_onjobs == 1 && !g_onjobs_ok) for (int w = 0; w < ETR_PR_SPLITS; w++) for (int k = 1; k < g_k; k++) if (g_which & (1 << w)) {
+            pr_chunk *c = &g_ch[w][k]; pthread_attr_t at; const int big = etr_vkn_direct_host_attr && etr_vkn_direct_host_attr(&at);
+            const int e = pthread_create(&c->th, big ? &at : NULL, worker, c); if (big) pthread_attr_destroy(&at);
+            if (e) { LOG(RED "[vkn] parrec: no worker thread: off"); g_mode = 0; return -1; }
+            c->started = 1;
+        }
+    }
     // the trampolines (pre-pass, shading): keep x8 / x10 / x13 / x30, pass (job, arg, list, i, which), call the stub, back with x0 = start | end << 32
     uint32_t *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     void *stub = etr_vkn_direct_hook ? etr_vkn_direct_hook((void *)etr_vkn_parrec_range) : etr_vkn_stack_stub((void *)etr_vkn_parrec_range);   // [1.1b] itself at DIRECT=1
@@ -530,6 +650,11 @@ int etr_vkn_parrec_install(uint8_t *base, uint64_t size) {
         "RB_Draw_3313f20 / RB_DrawModelSurfaces calls ours; chunks on shadow contexts, the recording split in order (part A, chunks, tail); [5.18] DM_VK_NATIVE_PARREC_BAL=%d (%s)",
         g_mode, g_mode == 2 ? " (check: odd frames split, even ones serial)" : "", g_k, g_min, g_which & 1 ? "pre-pass" : "", g_which == 3 ? " + shading" : g_which & 2 ? "shading" : "",
         g_bal, g_bal ? "chunk boundaries by the measured time a surface of each chunk's thread" : "equal counts of surfaces");
+    LOG("[vkn] parrec [jobs2 3.12]: DM_VK_NATIVE_PARREC_STEAL=%d (%s; %d pieces more over the last %d %% of the list), DM_VK_NATIVE_PARREC_ONJOBS=%d (%s)%s",
+        g_steal, !g_steal ? "a finished thread waits for the others" : g_steal == 2 ? "A/B: in even DM_VK_NATIVE_PARREC_AB periods" : "a finished thread takes the next untaken piece",
+        g_k + g_steal_n > ETR_PR_KMAX - 1 ? ETR_PR_KMAX - 1 - g_k : g_steal_n, g_steal_pct, g_onjobs,
+        !g_onjobs ? "our threads" : !g_onjobs_ok ? "door shut: our threads" : g_onjobs == 1 ? "the game's idle workers, no threads of ours" : "A/B: the game's workers / ours",
+        g_onjobs == 2 || g_steal == 2 ? "" : "");
     pthread_once(&g_core_once, core_classes);
     LOG("[vkn] parrec [5.15з]: DM_VK_NATIVE_PARREC_AFF=%d (%s; cores mid+big mask %#x, little+mid %#x, little cores %d), DM_VK_NATIVE_PARREC_BALCLS=%d (%s)", g_aff,
         !g_aff ? "the scheduler alone" : !g_nlittle ? "no little cores here: nothing to do" : g_aff == 2 ? "shading workers on mid / big, pre-pass workers on little / mid" : "shading workers on mid / big cores",
@@ -555,6 +680,22 @@ void etr_vkn_parrec_census(void) {
     const uint64_t lost = atomic_load(&c_lost);
     LOG("%s[vkn] parrec/10s [P3]: %s; recordings lost %llu; [5.15з] AFF=%d: masks set %llu (failed %llu), a worker found on a disallowed core %llu", lost ? RED : "", b,
         (unsigned long long)lost, g_aff, (unsigned long long)atomic_load(&c_aff_set), (unsigned long long)atomic_load(&c_aff_fail), (unsigned long long)atomic_load(&c_aff_little));
+    {   // [jobs2 3.12] the pieces: taken by a thread that finished first (STEAL), by the game's workers (ONJOBS)
+        static uint64_t pp[2], ps[2], pe[2], ph_[2], po[2], pw[2], phc, phw;
+        char q2[600]; int o2 = 0;
+        for (int w = 0; w < 2; w++) {
+            const uint64_t a = atomic_load(&c_pieces[w]), st = atomic_load(&c_stolen[w]), en = atomic_load(&c_stolen_eng[w]), hp = atomic_load(&c_help_pieces[w]),
+                           on = atomic_load(&c_onjobs_splits[w]), wn = atomic_load(&c_wait_ns[w]);
+            o2 += snprintf(q2 + o2, sizeof q2 - (size_t)o2, "%s%s: pieces %.1f a frame, taken by another thread %.2f a frame (by the engine's %.2f), by the game's workers %.2f; on-jobs splits %llu, waited for helpers %.3f ms a split",
+                           w ? "; " : "", kw[w], (double)(a - pp[w]) / (double)df, (double)(st - ps[w]) / (double)df, (double)(en - pe[w]) / (double)df, (double)(hp - ph_[w]) / (double)df,
+                           (unsigned long long)(on - po[w]), on > po[w] ? (double)(wn - pw[w]) / 1e6 / (double)(on - po[w]) : 0.0);
+            pp[w] = a; ps[w] = st; pe[w] = en; ph_[w] = hp; po[w] = on; pw[w] = wn;
+        }
+        const uint64_t hc = atomic_load(&c_help_calls), hw = atomic_load(&c_help_woken);
+        LOG("[vkn] parrec/10s steal [jobs2]: STEAL=%d (%s now), ONJOBS=%d (%s now): %s; game workers that helped %.2f a frame, woken for it %.2f a frame",
+            g_steal, ab_on(g_steal) ? "on" : "off", g_onjobs, g_onjobs_ok && ab_on(g_onjobs) ? "on" : "off", q2, (double)(hc - phc) / (double)df, (double)(hw - phw) / (double)df);
+        phc = hc; phw = hw;
+    }
     // [5.11 30.11] the phase timeline of the window (run Д7), then the window starts again
     char p[2600]; int q = 0;
     pthread_mutex_lock(&g_ph_mu);

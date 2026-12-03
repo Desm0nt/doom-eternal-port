@@ -550,7 +550,7 @@ int main(void) {
     HAS("[vkn] DM_VK_NATIVE=1: our driver records, submits and presents");
     HAS("[vkn] frame (package 2.1): 11 native entries"); HAS("DM_VK_NATIVE_SUBMIT=1 (one vkQueueSubmit of the 13 context buffers at the engine's QueueFlush)");
     HAS("[vkn] passes (package 2.4): SetRenderTargets / ClearColor / ClearDepthStencil native");
-    HAS("[vkn] mtf: native frame ready: 23 contexts");   // [P3] the 13 + the chunk recorders + the split tails HAS("[vkn] rpass: render pass objects");
+    HAS("[vkn] mtf: native frame ready: 27 contexts");   // [P3] the 13 + the chunk recorders + the split tails ([jobs2] 6 a pass) HAS("[vkn] rpass: render pass objects");
     HAS("[vkn] frame/10s: 6 frames"); HAS("[vkn] passes/10s:"); HAS("[vkn] PASSLOG frame"); HAS("POST_PROCESS_GUI: 1 colour");
     CHECK(strstr(out, "VAL 0 MK 0") != NULL);
     if (count(out, RED) != 3) printf("%s\n", out);

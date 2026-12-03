@@ -15,6 +15,10 @@
 //            its place, one of two pipelines); the parent, its 3 chunks and its tail are armed: the draws seen = the surfaces of the frame
 //            (arrived = in spans = N_PRE / N_OP a frame read), no bind in another buffer, 36 chunk recordings and 12 tails armed, the
 //            validator clean (queries begin and end inside each buffer's passes, pools reset outside them).
+//   [jobs2 3.12] steal  DM_VK_NATIVE_PARREC_STEAL=1: 3 chunks + 2 pieces a pass (5 recorders + the tail), the slow head of the pre-pass
+//            keeps the engine's thread busy, so the workers take the pieces; the journal stays the serial one every frame; then ONJOBS=1:
+//            5 equal pieces, two threads of the test call the help as the game's idle workers would (some pieces recorded by them), the
+//            journal the same; TSan sees the claims, the helpers and the split's wait.
 // Build + run: dm/host/tests/etr_vkn_test.sh (plain, ASan, TSan).
 #define main etr_vkn_frame_test_main
 #include "etr_vkn_frame_test.c"
@@ -131,6 +135,7 @@ static void pr_setup(void) {
 }
 static void run_parrec(void) {
     pr_setup();
+    etr_vkn_parrec_test_steal(0, 2, 20, 0);   // [jobs2] (the P3 counts below: no pieces)
     uint64_t st0[4], st1[4];
     int f = 0;
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 0, 3, 256);
@@ -166,6 +171,7 @@ static void run_parrec(void) {
 // [5.18 30.11] the boundaries by cost: equal at BAL=0, chunk 0 (the slow surfaces) shorter at BAL=1; the journal the same every frame
 static void run_bal(void) {
     pr_setup();
+    etr_vkn_parrec_test_steal(0, 2, 20, 0);
     int f = 0; g_slow = 1;
     etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256); etr_vkn_parrec_test_bal(0);
     for (int k = 0; k < 4; k++) CHECK(pr_frame(f++, CTX_N + 2 * 4) == CTX_N + 8);
@@ -186,11 +192,55 @@ static void run_bal(void) {
     g_slow = 0;
     fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
+// [jobs2 3.12] the pieces: taken by whoever finished first (STEAL), by the game's idle workers (ONJOBS); the journal the serial one
+static _Atomic int g_help_stop; static _Atomic uint64_t g_help_did;
+static void *helper(void *a) { (void)a; while (!g_help_stop) { if (etr_vkn_parrec_help()) g_help_did++; sched_yield(); } return NULL; }
+static void run_steal(void) {
+    pr_setup();
+    int f = 0; g_slow = 1;
+    etr_vkn_parrec_test_set(fake_pre, fake_op, B, 1, 3, 256); etr_vkn_parrec_test_steal(1, 2, 20, 0);
+    int stolen = 0, by[8];
+    for (int k = 0; k < 8; k++) {
+        CHECK(pr_frame(f++, CTX_N + 2 * 6) == CTX_N + 12);   // 5 recorders + the tail a pass
+        CHECK_EQ(etr_vkn_parrec_test_by(0, by, 8), 5);
+        for (int j = 3; j < 5; j++) { CHECK(by[j] >= 0 && by[j] < 3); stolen += by[j] != 0; }
+        CHECK(by[0] == 0 && by[1] == 1 && by[2] == 2);
+    }
+    int32_t b[8]; CHECK_EQ(etr_vkn_parrec_bounds(0, b, 8), 5);
+    fprintf(stderr, "STEAL pre-pass bounds %d %d %d %d %d %d, pieces by the workers %d of 16
+", b[0], b[1], b[2], b[3], b[4], b[5], stolen);
+    CHECK_EQ(b[0], 0); CHECK_EQ(b[5], N_PRE); CHECK_EQ(b[3], N_PRE - N_PRE * 20 / 100); CHECK(b[4] > b[3] && b[4] < b[5]); CHECK(b[4] - b[3] > b[5] - b[4]);   // (sizes falling)
+    CHECK(stolen > 0);   // (the slow head keeps the engine's thread: the workers take the pieces)
+    etr_vkn_parrec_census();
+    g_slow = 0;
+    // ONJOBS: no worker of ours signalled; two "game workers" help
+    etr_vkn_parrec_test_steal(1, 2, 20, 1);
+    g_help_stop = 0; pthread_t h[2]; for (int i = 0; i < 2; i++) pthread_create(&h[i], NULL, helper, NULL);
+    int helped = 0;
+    for (int k = 0; k < 8; k++) {
+        CHECK(pr_frame(f++, CTX_N + 2 * 6) == CTX_N + 12);
+        CHECK_EQ(etr_vkn_parrec_test_by(1, by, 8), 5);
+        for (int j = 0; j < 5; j++) { CHECK(by[j] == 0 || by[j] == -1); helped += by[j] == -1; }
+    }
+    g_help_stop = 1; for (int i = 0; i < 2; i++) pthread_join(h[i], NULL);
+    CHECK_EQ(etr_vkn_parrec_bounds(1, b, 8), 5); CHECK_EQ(b[1], N_OP / 5); CHECK_EQ(b[5], N_OP);
+    fprintf(stderr, "ONJOBS: shading pieces by the helpers %d of 40, help calls that did work %llu
+", helped, (unsigned long long)g_help_did);
+    CHECK(helped > 0);
+    etr_vkn_parrec_census();
+    uint64_t st[4]; etr_vkn_parrec_stats(st); CHECK_EQ(st[3], 0);
+    etr_vkn_parrec_test_steal(0, 2, 20, 0);
+    etr_vkn_parrec_test_stop();
+    CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    fprintf(stderr, "VAL %d MK %d
+", mk_val_errors, mk_errors);
+}
 // [5.20 V0b 2.12] the census on split frames: the chunks and the tail are armed with their parent; every surface seen
 static void fsp_end_hook(uint32_t ctx) { etr_vkn_fsprog_pass_end((int)ctx); }   // (the visibility layer's pass end hook calls it in the game)
 static void run_fsprog(void) {
     mk_feat_vis = 1; mk_feat_v0 = 1;
     pr_setup();
+    etr_vkn_parrec_test_steal(0, 2, 20, 0);
     vkn_rp_set_end_hook(fsp_end_hook);
     etr_vkn_fsprog_test_set(1);   // (every frame armed)
     for (int w = 0; w < 2; w++) for (uint32_t k = 0; k < 2; k++) etr_vkn_fsprog_pipe(fsp_pipe(w, k * 30), 0x100 + (uint64_t)w, 0x200 + k, 1ull << 33 | 100, 1ull << 33 | 0x1dull << 40, 1);
@@ -256,6 +306,15 @@ int main(void) {
         for (const char *l = out2; (l = strstr(l, "BAL ")); l++) printf("%.*s\n", (int)strcspn(l, "\n"), l);
     }
     { const char *p_ = strstr(out, "parrec: splits"); if (p_) printf("%.80s\n", p_); }
+    {   // [jobs2 3.12] the pieces (STEAL, ONJOBS): the journal the serial one every frame
+        static char out4[1 << 22];
+        CHECK(run(run_steal, "run_steal", out4, sizeof out4) == 0); CHECK(strstr(out4, "VAL 0 MK 0") != NULL);
+        CHECK(strstr(out4, "[vkn] parrec/10s steal [jobs2]") != NULL);
+        static const char *const keys[] = {"STEAL pre-pass", "ONJOBS:", "[vkn] parrec/10s steal [jobs2]"};
+        for (int i = 0; i < 3; i++) { const char *l = strstr(out4, keys[i]); if (l) printf("%.*s
+", (int)strcspn(l, "
+"), l); }
+    }
     {   // [5.20 V0b 2.12] the census on split frames (the chunks and the tail armed with their parent)
         static char out3[1 << 22];
         CHECK(run(run_fsprog, "run_fsprog", out3, sizeof out3) == 0); CHECK(strstr(out3, "VAL 0 MK 0") != NULL);

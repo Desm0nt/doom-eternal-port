@@ -23,9 +23,9 @@ static int target(const uint32_t *t, int i) {
 }
 static void t_tramps(const char *out) {
     uint32_t p[64], s[32], r[32], j[4], in[32];
-    const int np = etr_j2_park_tramp(p, 64, MB, CELL, 0), ns = etr_j2_sleep_tramp(s, 32, MB, CNT), nr = etr_j2_prio_tramp(r, 32, MB, TAB);
+    const int np = etr_j2_park_tramp(p, 64, MB, CELL, 0), ns = etr_j2_sleep_tramp(s, 32, MB, CNT, CELL), nr = etr_j2_prio_tramp(r, 32, MB, TAB);
     const int ni = etr_j2_inner_tramp(in, 32, MB, CNT + 0x800);
-    CHECK(np == 36); CHECK(ns == 16); CHECK(nr == 26); CHECK(ni == 28);
+    CHECK(np == 36); CHECK(ns == 22); CHECK(nr == 26); CHECK(ni == 28);
     CHECK(lit(in, 24) == CNT + 0x800); CHECK(lit(in, 26) == MB + ETR_J2_WRAP + 16); CHECK(target(in, 0) == 24); CHECK(target(in, 22) == 26);
     for (int k = 0; k < 4; k++) CHECK(in[18 + k] == etr_j2_wrap_words[k]);
     CHECK(etr_j2_park_tramp(p, 20, MB, CELL, 0) == 0);
@@ -38,7 +38,8 @@ static void t_tramps(const char *out) {
     CHECK((p[10] & 15) == 10);   // b.ge
     // sleep: the three displaced words, then back
     CHECK(s[0] == etr_j2_sleep_words[0] && s[1] == etr_j2_sleep_words[1] && s[2] == etr_j2_sleep_words[2]);
-    CHECK(lit(s, 12) == CNT); CHECK(lit(s, 14) == MB + ETR_J2_PARK_BACK); CHECK(target(s, 3) == 12); CHECK(target(s, 9) == 14);
+    CHECK(lit(s, 16) == CNT); CHECK(lit(s, 18) == MB + ETR_J2_PARK_BACK); CHECK(lit(s, 20) == CELL); CHECK(target(s, 3) == 16); CHECK(target(s, 9) == 20);
+    CHECK(target(s, 11) == 13); CHECK(target(s, 13) == 18); CHECK(s[14] == 0xd61f0200u); CHECK(offsetof(etr_j2_cell, respin) == 12);
     // prio: the loop, the hit, the prologue, back
     CHECK(lit(r, 22) == TAB); CHECK(lit(r, 24) == MB + ETR_J2_PRIO_BACK); CHECK(target(r, 0) == 22); CHECK(target(r, 2) == 15); CHECK(target(r, 7) == 11);
     CHECK(target(r, 9) == 5); CHECK(target(r, 10) == 15); CHECK(target(r, 19) == 24);

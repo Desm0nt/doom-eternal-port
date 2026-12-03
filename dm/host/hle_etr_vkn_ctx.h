@@ -7,12 +7,13 @@
 #define DM_HLE_ETR_VKN_CTX_H
 #include <stdint.h>
 enum {
-    ETR_CTX_GAME = 13, ETR_PR_SPLITS = 2, ETR_PR_KMAX = 4,
+    ETR_CTX_GAME = 13, ETR_PR_SPLITS = 2, ETR_PR_KMAX = 6,         // [jobs2 3.12] 4 -> 6: room for the pieces a finished thread takes (PARREC_STEAL)
     ETR_CTX_CHUNK0 = ETR_CTX_GAME,
-    ETR_CTX_REC = ETR_CTX_CHUNK0 + ETR_PR_SPLITS * ETR_PR_KMAX,   // 21
+    ETR_CTX_REC = ETR_CTX_CHUNK0 + ETR_PR_SPLITS * ETR_PR_KMAX,   // 25
     ETR_CTX_TAIL0 = ETR_CTX_REC,
-    ETR_CTX_ALL = ETR_CTX_TAIL0 + ETR_PR_SPLITS                    // 23
+    ETR_CTX_ALL = ETR_CTX_TAIL0 + ETR_PR_SPLITS                    // 27 (vkn_mt: VKN_MT_CTX_MAX 32)
 };
+_Static_assert(ETR_CTX_ALL + 1 <= 32, "vkn_mt holds 32 contexts (+1: 'no context')");
 #ifdef __cplusplus
 extern "C" {
 #endif

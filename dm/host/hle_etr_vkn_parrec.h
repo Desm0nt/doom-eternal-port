@@ -16,6 +16,11 @@ void etr_vkn_parrec_stats(uint64_t out[4]);   // splits pre-pass / shading, chun
 // [5.18 30.11] DM_VK_NATIVE_PARREC_BAL (1 default: chunk boundaries by the measured cost; 0 equal counts): the switch after the install (host tests;
 // the shares are learnt again) and the boundaries of pass w's last split (b[0..K], returns K; 0 = none yet)
 void etr_vkn_parrec_test_bal(int bal);
+// [jobs2 3.12] DM_VK_NATIVE_PARREC_STEAL / _STEAL_N / _STEAL_PCT / _ONJOBS for host tests (ONJOBS: the test's threads call the help as the
+// game's idle workers would); the pieces of pass w's last split and who recorded each; the help (hle_etr_jobs2.c's door calls it)
+void etr_vkn_parrec_test_steal(int steal, int n, int pct, int onjobs);
+int etr_vkn_parrec_test_by(int w, int *by, int cap);
+int etr_vkn_parrec_help(void);
 int etr_vkn_parrec_bounds(int w, int32_t *b, int cap);
 #ifdef __cplusplus
 }
