@@ -27,8 +27,9 @@ static void args_clear(void) { for (int i = 0; i < argc_; i++) free(argv_[i]); a
 int main(void) {
     int ch, bad;
     // ---- the rule
-    CHECK(pick(NULL, 3200, 1440, &ch, &bad) == 1600 && ch == ETR_WIDE_AUTO && !bad);    // 20:9 (Mi 14 Ultra) -> 1600 x 720
-    CHECK(pick("", 2400, 1080, &ch, &bad) == 1600 && ch == ETR_WIDE_AUTO);              // unset / empty = auto (the default)
+    CHECK(pick("auto", 3200, 1440, &ch, &bad) == 1600 && ch == ETR_WIDE_AUTO && !bad);  // 20:9 (Mi 14 Ultra) -> 1600 x 720
+    CHECK(pick("", 2400, 1080, &ch, &bad) == 1280 && ch == ETR_WIDE_169 && !bad);       // [owner 3.12] unset / empty = 16:9 (the default)
+    CHECK(pick(NULL, 3200, 1440, &ch, &bad) == 1280 && ch == ETR_WIDE_169 && !bad);
     CHECK(pick("auto", 1440, 3200, &ch, &bad) == 1600);                                   // a view still portrait: the long side
     CHECK(pick("auto", 2340, 1080, &ch, &bad) == 1560);                                   // 19.5:9 -> 1560
     CHECK(pick("auto", 2520, 1080, &ch, &bad) == 1680);                                   // 21:9
@@ -81,7 +82,7 @@ int main(void) {
     CHECK(etr_wide_check(NULL, IMG) == 0);
     uint8_t *snap = malloc(IMG); memcpy(snap, img, IMG);
     // 20:9 auto (no screen in the test: DM_GAME_RES stands for it)
-    setenv("DM_GAME_RES", "3200x1440", 1); unsetenv("DM_ETERNAL_ASPECT"); unsetenv("DM_ETERNAL_WIDE_LOD"); unsetenv("DM_ETERNAL_WIDE_POOL_MB");
+    setenv("DM_GAME_RES", "3200x1440", 1); setenv("DM_ETERNAL_ASPECT", "auto", 1); unsetenv("DM_ETERNAL_WIDE_LOD"); unsetenv("DM_ETERNAL_WIDE_POOL_MB");
     etr_wide_test_reset();
     dm_etr_wide_patch(img, IMG);
     uint32_t v; memcpy(&v, img + ETR_WIDE_SITE_INIT, 4); CHECK(v == etr_wide_word(0, 1600));
@@ -106,8 +107,11 @@ int main(void) {
     dm_etr_wide_args(add); CHECK(argc_ == 3 && !strcmp(argv_[2], "1440")); args_clear();
     // another build: one word differs -> nothing written, 1280
     memcpy(img, snap, IMG); *(uint32_t *)(img + 0x3293d74) = 0x52800000u; memcpy(snap, img, IMG);
-    unsetenv("DM_ETERNAL_ASPECT"); etr_wide_test_reset(); dm_etr_wide_patch(img, IMG);
+    setenv("DM_ETERNAL_ASPECT", "auto", 1); etr_wide_test_reset(); dm_etr_wide_patch(img, IMG);
     CHECK(!memcmp(img, snap, IMG) && !dm_etr_wide_patched() && dm_etr_wide_w() == 1280);
+    // [owner 3.12] no DM_ETERNAL_ASPECT = 16:9: nothing patched, 1280
+    memcpy(img, snap, IMG); unsetenv("DM_ETERNAL_ASPECT"); etr_wide_test_reset(); dm_etr_wide_patch(img, IMG);
+    CHECK(!dm_etr_wide_patched() && dm_etr_wide_w() == 1280 && dm_etr_wide_pool_add() == 0);
     free(img); free(snap);
     printf("etr_wide_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;

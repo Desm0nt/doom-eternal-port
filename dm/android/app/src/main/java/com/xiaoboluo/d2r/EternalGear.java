@@ -50,7 +50,7 @@ final class EternalGear {
         l.add(new Drs(a));
         l.add(GearPages.fpsLimit(FPS_LIMITS, FPS_LIMIT_DEFAULT));   // [fps-limit 3.12]
         l.add(GearPages.renderScale(RES_FRACTIONS, RES_LABELS, "DM_DOOM_RES", null));
-        l.add(GearPages.aspectRatio("DM_ETERNAL_ASPECT"));   // [wide 3.12] auto (Hor+ to the screen) / 16:9 / 4:3, next launch (host/hle_etr_wide.c)
+        l.add(GearPages.aspectRatio("DM_ETERNAL_ASPECT", 1));   // [wide 3.12] auto (Hor+ to the screen) / 16:9 (default, owner 3.12: fewer pixels) / 4:3, next launch (host/hle_etr_wide.c)
         l.add(GearPages.sharpen());
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));
         l.add(turnipOptions());

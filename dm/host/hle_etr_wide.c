@@ -24,7 +24,7 @@
 //   * The LOD jobs select levels by r_lodModeWidth * 0.5 / tan(fovX / 2) (PERF-X63): Hor+ would make every object coarser at 20:9
 //     (fovX 90 -> 102.7 deg: k x 0.8) and finer at 4:3; "+set r_lodModeWidth 1.5 W" keeps the Switch's choice at the same vertical FOV.
 // Switches:
-//   DM_ETERNAL_ASPECT=auto|16:9|4:3|<a>:<b>|<width>  (default auto; the gear's "Aspect ratio"; 16:9 or 0 = the old 1280 x 720 with bars)
+//   DM_ETERNAL_ASPECT=auto|16:9|4:3|<a>:<b>|<width>  (default 16:9 since owner 3.12 - fewer pixels; "auto" = Hor+ to the screen; the gear's "Aspect ratio"; 16:9 or 0 = 1280 x 720 with bars)
 //   DM_ETERNAL_WIDE_LOD=0         r_lodModeWidth left at 1920 (the engine's own: the LOD follows the horizontal FOV)
 //   DM_ETERNAL_WIDE_POOL_MB=<n>   the application pool headroom instead of the estimate
 // The change needs a restart: the window textures are made once (no resize path in the game).
@@ -46,7 +46,8 @@ static unsigned align8(double v) { return (unsigned)((long)(v + 4.0) / ETR_WIDE_
 static unsigned clampu(unsigned v, unsigned lo, unsigned hi) { return v < lo ? lo : v > hi ? hi : v; }
 unsigned etr_wide_pick(const char *aspect, const char *game_res, int sw, int sh, int *choice, int *bad) {
     int ch = ETR_WIDE_AUTO, b = 0; double v = 1280;
-    if (aspect && *aspect && strcmp(aspect, "auto")) {
+    if (!aspect || !*aspect) ch = ETR_WIDE_169;   // [owner 3.12] the default is 16:9 (fewer pixels); "auto" = Hor+ to the screen
+    else if (strcmp(aspect, "auto")) {
         double x = 0, y = 0; char tail = 0;
         if (!strcmp(aspect, "16:9") || !strcmp(aspect, "0")) ch = ETR_WIDE_169;
         else if ((sscanf(aspect, "%lf:%lf%c", &x, &y, &tail) == 2 || sscanf(aspect, "%lf/%lf%c", &x, &y, &tail) == 2) && x > 0 && y > 0) {

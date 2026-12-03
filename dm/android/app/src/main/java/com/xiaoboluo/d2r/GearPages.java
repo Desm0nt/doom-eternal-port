@@ -284,19 +284,21 @@ final class GearPages {
     // ---- aspect ratio (DOOM 2016's DoomGear.Aspect made generic; DOOM Eternal hle_etr_wide.c): pref "aspect" 0 auto (the screen's: wider -> Hor+
     // W x 720, narrower -> down to 4:3) / 1 16:9 (the original 1280 x 720, bars on a wider screen) / 2 4:3 -> envName = auto | 16:9 | 4:3. Next launch.
     static final String[] ASPECT_ENV = {"auto", "16:9", "4:3"};
-    static int aspectPick(SharedPreferences p) { return Math.min(Math.max(0, p.getInt("aspect", 0)), ASPECT_ENV.length - 1); }
-    static GearSettings.Section aspectRatio(String envName) {
+    static int aspectPick(SharedPreferences p) { return aspectPick(p, 0); }
+    static int aspectPick(SharedPreferences p, int def) { return Math.min(Math.max(0, p.getInt("aspect", def)), ASPECT_ENV.length - 1); }   // def: the port's default pick (DOOM Eternal 1 = 16:9, owner 3.12)
+    static GearSettings.Section aspectRatio(String envName) { return aspectRatio(envName, 0); }
+    static GearSettings.Section aspectRatio(String envName, int def) {
         return new GearSettings.Section() {
             RadioGroup g; int was;
             public void build(GearSettings s, LinearLayout box) {
                 s.heading(box, s.whenKey("gear_aspect", false));
-                was = aspectPick(s.gamePrefs());
+                was = aspectPick(s.gamePrefs(), def);
                 g = s.radios(box, new String[] {s.s("gear_aspect_auto"), "16:9", "4:3"}, was, true);
                 s.text(box, s.s("gear_aspect_note"));
             }
             public void save(GearSettings s, SharedPreferences.Editor game, SharedPreferences.Editor pad) { game.putInt("aspect", GearSettings.picked(g)); }
             public void after(GearSettings s) { if (GearSettings.picked(g) != was && s.host.started()) s.toast(s.s("toast_wide_next"), false); }
-            public void env(GearSettings s) throws ErrnoException { Os.setenv(envName, ASPECT_ENV[aspectPick(s.gamePrefs())], true); }
+            public void env(GearSettings s) throws ErrnoException { Os.setenv(envName, ASPECT_ENV[aspectPick(s.gamePrefs(), def)], true); }
         };
     }
 
