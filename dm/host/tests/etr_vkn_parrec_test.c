@@ -207,8 +207,7 @@ static void run_steal(void) {
         CHECK(by[0] == 0 && by[1] == 1 && by[2] == 2);
     }
     int32_t b[8]; CHECK_EQ(etr_vkn_parrec_bounds(0, b, 8), 5);
-    fprintf(stderr, "STEAL pre-pass bounds %d %d %d %d %d %d, pieces by the workers %d of 16
-", b[0], b[1], b[2], b[3], b[4], b[5], stolen);
+    fprintf(stderr, "STEAL pre-pass bounds %d %d %d %d %d %d, pieces by the workers %d of 16\n", b[0], b[1], b[2], b[3], b[4], b[5], stolen);
     CHECK_EQ(b[0], 0); CHECK_EQ(b[5], N_PRE); CHECK_EQ(b[3], N_PRE - N_PRE * 20 / 100); CHECK(b[4] > b[3] && b[4] < b[5]); CHECK(b[4] - b[3] > b[5] - b[4]);   // (sizes falling)
     CHECK(stolen > 0);   // (the slow head keeps the engine's thread: the workers take the pieces)
     etr_vkn_parrec_census();
@@ -224,16 +223,14 @@ static void run_steal(void) {
     }
     g_help_stop = 1; for (int i = 0; i < 2; i++) pthread_join(h[i], NULL);
     CHECK_EQ(etr_vkn_parrec_bounds(1, b, 8), 5); CHECK_EQ(b[1], N_OP / 5); CHECK_EQ(b[5], N_OP);
-    fprintf(stderr, "ONJOBS: shading pieces by the helpers %d of 40, help calls that did work %llu
-", helped, (unsigned long long)g_help_did);
+    fprintf(stderr, "ONJOBS: shading pieces by the helpers %d of 40, help calls that did work %llu\n", helped, (unsigned long long)g_help_did);
     CHECK(helped > 0);
     etr_vkn_parrec_census();
     uint64_t st[4]; etr_vkn_parrec_stats(st); CHECK_EQ(st[3], 0);
     etr_vkn_parrec_test_steal(0, 2, 20, 0);
     etr_vkn_parrec_test_stop();
     CHECK(swait(&g_frame_sync[(f - 1) & 1], UINT64_MAX) != NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
-    fprintf(stderr, "VAL %d MK %d
-", mk_val_errors, mk_errors);
+    fprintf(stderr, "VAL %d MK %d\n", mk_val_errors, mk_errors);
 }
 // [5.20 V0b 2.12] the census on split frames: the chunks and the tail are armed with their parent; every surface seen
 static void fsp_end_hook(uint32_t ctx) { etr_vkn_fsprog_pass_end((int)ctx); }   // (the visibility layer's pass end hook calls it in the game)
@@ -311,9 +308,7 @@ int main(void) {
         CHECK(run(run_steal, "run_steal", out4, sizeof out4) == 0); CHECK(strstr(out4, "VAL 0 MK 0") != NULL);
         CHECK(strstr(out4, "[vkn] parrec/10s steal [jobs2]") != NULL);
         static const char *const keys[] = {"STEAL pre-pass", "ONJOBS:", "[vkn] parrec/10s steal [jobs2]"};
-        for (int i = 0; i < 3; i++) { const char *l = strstr(out4, keys[i]); if (l) printf("%.*s
-", (int)strcspn(l, "
-"), l); }
+        for (int i = 0; i < 3; i++) { const char *l = strstr(out4, keys[i]); if (l) printf("%.*s\n", (int)strcspn(l, "\n"), l); }
     }
     {   // [5.20 V0b 2.12] the census on split frames (the chunks and the tail armed with their parent)
         static char out3[1 << 22];

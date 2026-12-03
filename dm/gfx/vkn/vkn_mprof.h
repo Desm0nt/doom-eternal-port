@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-enum { VKN_MP_CTX = 24, VKN_MP_COLORS = 8, VKN_MP_TAGS = 8 };   // [fps 29.11] 24: the 13 contexts + the P3 chunk recorders (ETR 21)
+enum { VKN_MP_CTX = 28, VKN_MP_COLORS = 8, VKN_MP_TAGS = 8 };   // [fps 29.11] 24: the 13 contexts + the P3 chunk recorders (ETR 21); [jobs2 3.12] 28 (ETR 25: 6 a pass)
 #define VKN_MP_KEY_NOFS 0xffffffffffffffffull   // [хвосты 26.11] pass_key: the pass's first draw has no fragment stage (depth only)
 typedef struct vkn_mprof_cfg {
     int level;                          // 0..3

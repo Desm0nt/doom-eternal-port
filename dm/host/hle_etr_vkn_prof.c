@@ -26,6 +26,7 @@
 #include "hle_etr_vkn_prof.h"
 #include "hle_etr_vkn_rec_ops.h"
 #include "hle_etr_vkn_ctx.h"   // [fps 29.11] the chunk recorders
+_Static_assert((int)ETR_CTX_REC <= (int)VKN_MP_CTX, "[jobs2] the profiler holds every recorder (the chunk recorders too)");
 
 #define RED "\xe3\x80\x90\xe7\xba\xa2\xe3\x80\x91"
 enum { CTX_N = 13, FS_STAGE = 4 };

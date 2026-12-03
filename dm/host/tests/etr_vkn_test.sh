@@ -818,5 +818,9 @@ else echo "etr_gfast_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $
 # TSan. The trampolines against the game's own block in unicorn: Windows python dm/host/tests/etr_dup_tc_ref.py work/exefs-update/main.raw <B>/dup/tc_page.bin
 if B=$B/dup WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_dup_test.sh") > $B/out_etr_dup.txt 2>&1; then grep -E "^etr_dup_test" $B/out_etr_dup.txt
 else echo "etr_dup_test: FAILED"; grep -E "FAIL|BUILD|ThreadSanitizer|ERROR" $B/out_etr_dup.txt | head -20; rc=1; fi
+# [jobs2 3.12] etr_jobs2_test.sh: the job-system trampolines (words, list, A/B, the chain census); plain, ASan (the unicorn run of them on
+# main.raw: dm/host/tests/jobs2_loop_check.py <B>/jobs2/tramps.bin, Windows python)
+if B=$B/jobs2 WT="$WT" bash <(tr -d '\r' < "$WT/dm/host/tests/etr_jobs2_test.sh") > $B/out_etr_jobs2.txt 2>&1; then grep -E "^etr_jobs2_test" $B/out_etr_jobs2.txt
+else echo "etr_jobs2_test: FAILED"; grep -E "FAIL|BUILD|ERROR" $B/out_etr_jobs2.txt | head -20; rc=1; fi
 echo "etr_vkn_test rc $rc"
 exit $rc
