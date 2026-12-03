@@ -168,8 +168,8 @@ attach the text setup printed.
 **Can I make it run faster by lowering the resolution?** — barely: the game is limited by the amount of geometry, not by the pixels
 (it issues 9 000–13 000 draw calls per frame). A frame rate limit (30 / 45) gives a steadier picture and a cooler phone.
 
-**Black bars at the sides** — the picture is 16:9 by default (fewer pixels, more FPS). For the full width: gear ⚙ →
-*Aspect ratio* → *Auto*, then restart the game (wider view, more to draw, lower FPS).
+**Black bars at the sides** — the picture is 16:9 by default. For the full width: gear ⚙ → *Aspect ratio* → *Auto*,
+then restart the game (wider view).
 
 **Small things pop in and out, a fine ripple of squares on some surfaces** — known side effects of the port's optimisations
 (see *What to expect* in the README), not a problem with your files.
