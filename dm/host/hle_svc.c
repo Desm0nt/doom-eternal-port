@@ -958,6 +958,8 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
+const void *dm_jobtrace_ring(uint64_t *entries);   // [dup 3.12] read-only for the job profiler (hle_etr_jobprof.c, DM_ETR_JOBPROF)
+const void *dm_jobtrace_ring(uint64_t *entries) { if (entries) *entries = JT_N; return &g_jt; }
 static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "Hold", "?", "?", "?"};
 static uint64_t g_jt_main_base;
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
