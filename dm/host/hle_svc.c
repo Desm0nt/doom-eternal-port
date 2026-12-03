@@ -502,6 +502,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     atomic_fetch_add_explicit(&sh->svc_ns[i], now_ns() - t0, memory_order_relaxed);
     return r;
 }
+// [6.2 3.12] DM_NATIVE_SVC (hle_nsvc.c dm_svc_direct, which counts it itself): the same handler, entered from an SDK wrapper without the gate
+uint64_t svc_dispatch_direct(int num, uint64_t *regs);
+uint64_t svc_dispatch_direct(int num, uint64_t *regs) { return svc_dispatch_body(num, regs, 0); }
 static uint64_t svc_dispatch_body(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT：svc 按号计数 | DM_HLECOUNT: svc counts by number
     mem_init();

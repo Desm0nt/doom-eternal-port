@@ -23,7 +23,7 @@ enum {
     SC_OPS_RING,                                                    // op ring entries (DM_NATIVE_OS_LOG)
     SC_N
 };
-typedef struct { _Alignas(64) _Atomic uint64_t svc_n[256], svc_ns[256], k[SC_N]; } dm_sc_shard;
+typedef struct { _Alignas(64) _Atomic uint64_t svc_n[256], svc_ns[256], k[SC_N], svcd_n[128], svcd_ns[128]; } dm_sc_shard;   // [6.2] svcd: the SVCs that went direct (DM_NATIVE_SVC)
 __attribute__((weak)) _Atomic int dm_sc_on = -1;   // -1 not read yet, 0 off, 1 on (DM_SVC_CENSUS)
 __attribute__((weak)) dm_sc_shard dm_sc[16];
 static inline int dm_sc_enabled(void) {
@@ -40,6 +40,14 @@ static inline void dm_sc_svc(int num, uint64_t ns) {
     dm_sc_shard *s = dm_sc_me();
     atomic_fetch_add_explicit(&s->svc_n[num], 1, memory_order_relaxed); atomic_fetch_add_explicit(&s->svc_ns[num], ns, memory_order_relaxed);
 }
+// [6.2 3.12] DM_NATIVE_SVC: an SVC that went to its host function without the gate (hle_nsvc.c dm_svc_direct), by number and by caller
+static inline void dm_sc_svcd(int num, uint64_t ns) {
+    if (num < 0 || num > 127) return;
+    dm_sc_shard *s = dm_sc_me();
+    atomic_fetch_add_explicit(&s->svcd_n[num], 1, memory_order_relaxed); atomic_fetch_add_explicit(&s->svcd_ns[num], ns, memory_order_relaxed);
+}
+void dm_sc_svcd_caller(int num, uint64_t lr);   // hle_svc_census.c: a small table (SVC number, the wrapper's return address) -> count
+const char *dm_sc_svc_name(int num);            // hle_svc_census.c
 // hle_svc_census.c: the 10 s lines (hle_etr_vkn_frame.c calls it with the frames of the window)
 void dm_svc_census(uint64_t frames);
 // hle_thread.c: the scheduler lock's window (acquisitions, contended ones and their wait, hold time, by source line) and the
