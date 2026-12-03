@@ -958,8 +958,13 @@ void dm_hostwrite_dump(uint64_t a, uint64_t n, uint64_t tick0) {
 #define JT_N 262144
 typedef struct { uint64_t sem, tp, lr, arg, tick, fn, x19, x24; } jt_ev_t;   // 64 bytes
 static struct { uint64_t idx; uint64_t pad[7]; jt_ev_t ev[JT_N]; } g_jt;   // entries start at +64
-static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "Hold", "?", "?", "?"};
+static const char *const jt_names[] = {"Acquire", "TryAcquire", "TimedAcquire", "Release", "Push", "Pop", "Run", "RunPar", "Throw", "RunEnd", "Done", "WaitHold", "WaitDrop", "Hold", "Inner", "?", "?"};
 static uint64_t g_jt_main_base;
+// [jobs2 3.12] the ring for the job census (hle_etr_jobs2.c, DM_JOB_PROF): its entries, the mask, the count written so far; the mode in force
+// (0 = DM_JOBTRACE=0 nothing traced, 1 = everything, 2 = the semaphores only: the hang reports keep who woke whom, no per-job hooks)
+static int g_jt_mode;
+int dm_jobtrace_mode(void) { return g_jt_mode; }
+uint64_t dm_jobtrace_ring(const void **ev, uint64_t *mask) { *ev = g_jt.ev; *mask = JT_N - 1; return __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); }
 void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphore address, thread handle}
     uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE); if (!n) return;
     uint64_t lo = n > JT_N ? n - JT_N : 0, last = g_jt.ev[(n - 1) & (JT_N - 1)].tick, frq = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq)); if (!frq) frq = 19200000;
@@ -1006,13 +1011,15 @@ void dm_jobtrace_dump(uint64_t (*want)[2], int nwant) {   // want[i] = {semaphor
 static void eternal_queuetrace_patch(module_t *m) {
     uint8_t *b = (uint8_t *)m->base; const uint64_t tramp0 = 0x356eb60, tsz = 24 * 4;
     enum { NH = 12 };
-    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn, br; } h[NH] = {
+    // [jobs2 3.12] pre: the displaced word runs FIRST (Run: ldp x8, x0, [x28, #0x10] -> the function at run in the +56 field, read by the job
+    // census DM_JOB_PROF); ldfn: the +56 field = [x28 + 0x10] (RunPar: the record's function)
+    static const struct { uint64_t site; uint32_t word; int job, slot, mgr, prio, fn, br, pre, ldfn; } h[NH] = {
         {0x2d139d8, 0x52803008u, 22, 24, 19, 20, 4},   // submit: x22 value, x24 slot, x19 manager, x20 priority
         {0x2d151f0, 0x52803008u, 21, 24, 20, 19, 4},   // push:   x21 value, x24 slot, x20 manager, x19 priority
         {0x2d1bfe4, 0xD378FC48u,  2, 20, 19, 22, 5},   // pop:    x2 value,  x20 slot, x19 manager, x22 priority
         // the executor (main+0x2d1ad28, entry 0 of the manager's executor table): its record (x28 = [ctx + 8] + index * 128 - 0x80)
-        {0x2d1ad74, 0xA9410388u, 27, 28, 23, 22, 6},   // simple job, before fn(arg): x27 value, x28 record, x23 context
-        {0x2d1adc4, 0x394012D4u,  2, 28, 23, 22, 7},   // header & 3 != 0 (parallel job): x2 value, x28 record, x23 context
+        {0x2d1ad74, 0xA9410388u, 27, 28, 23,  8, 6, 0, 1},      // simple job, before fn(arg): x27 value, x28 record, x23 context, x8 fn (after the ldp)
+        {0x2d1adc4, 0x394012D4u,  2, 28, 23, 22, 7, 0, 0, 1},   // header & 3 != 0 (parallel job): x2 value, x28 record, x23 context, [x28 + 0x10] fn
         // after fn returned (ldaxr x9, [x28] of the completion): x28 must still be the record Run logged; if not, a callee-saved
         // register was clobbered and the executor completes some other memory (main's record never completes)
         {0x2d1ad7c, 0xC85FFF89u, 27, 28, 23, 22, 9},
@@ -1035,28 +1042,30 @@ static void eternal_queuetrace_patch(module_t *m) {
     for (uintptr_t a = (uintptr_t)(b + tramp0) & ~(pg - 1); a < (uintptr_t)(b + tramp0 + NH * tsz); a += pg) mprotect((void *)a, pg, PROT_READ | PROT_WRITE);
 #define STR16(t, off) (0xF9000000u | ((uint32_t)((off) / 8) << 10) | (16u << 5) | (uint32_t)(t))
     for (int i = 0; i < NH; i++) {
-        const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t);
-        c[0]  = 0x58000000u | (22u << 5) | 16;   // ldr x16, ring    (c[22])
-        c[1]  = 0xD2800031u;                     // movz x17, #1
-        c[2]  = 0xF8310211u;                     // ldadd x17, x17, [x16]
-        c[3]  = 0x92404631u;                     // and x17, x17, #0x3ffff
-        c[4]  = 0x91010210u;                     // add x16, x16, #64
-        c[5]  = 0x8B111A10u;                     // add x16, x16, x17, lsl #6
-        c[6]  = STR16(h[i].job, 0);              // value
-        c[7]  = 0xD53BD051u;                     // mrs x17, tpidr_el0
-        c[8]  = STR16(17, 8);
-        c[9]  = STR16(30, 16);                   // lr = site + 4
-        c[10] = STR16(h[i].slot, 24);
-        c[11] = 0xD53BE051u;                     // mrs x17, cntvct_el0
-        c[12] = STR16(17, 32);
-        c[13] = 0xD2800011u | ((uint32_t)h[i].fn << 5);   // movz x17, #fn
-        c[14] = STR16(17, 40);
-        c[15] = STR16(h[i].mgr, 48);
-        c[16] = STR16(h[i].prio, 56);
-        c[17] = h[i].word;                       // the displaced instruction
-        c[18] = h[i].br ? 0x14000000u | (uint32_t)(((h[i].site + 4 - (t + 18 * 4)) >> 2) & 0x3FFFFFF)   // b back (x30 untouched)
-                        : 0xD65F03C0u;                     // ret
-        c[19] = c[20] = c[21] = 0xD503201Fu;
+        const uint64_t t = tramp0 + (uint64_t)i * tsz; uint32_t *c = (uint32_t *)(b + t); int k = 0;
+        if (h[i].pre) c[k++] = h[i].word;        // [jobs2] the displaced instruction first (its result is stored below)
+        c[k] = 0x58000000u | ((uint32_t)(22 - k) << 5) | 16; k++;   // ldr x16, ring    (c[22])
+        c[k++] = 0xD2800031u;                    // movz x17, #1
+        c[k++] = 0xF8310211u;                    // ldadd x17, x17, [x16]
+        c[k++] = 0x92404631u;                    // and x17, x17, #0x3ffff
+        c[k++] = 0x91010210u;                    // add x16, x16, #64
+        c[k++] = 0x8B111A10u;                    // add x16, x16, x17, lsl #6
+        c[k++] = STR16(h[i].job, 0);             // value
+        c[k++] = 0xD53BD051u;                    // mrs x17, tpidr_el0
+        c[k++] = STR16(17, 8);
+        c[k++] = STR16(30, 16);                  // lr = site + 4
+        c[k++] = STR16(h[i].slot, 24);
+        c[k++] = 0xD53BE051u;                    // mrs x17, cntvct_el0
+        c[k++] = STR16(17, 32);
+        c[k++] = 0xD2800011u | ((uint32_t)h[i].fn << 5);   // movz x17, #fn
+        c[k++] = STR16(17, 40);
+        c[k++] = STR16(h[i].mgr, 48);
+        if (h[i].ldfn) { c[k++] = 0xF9400B91u; c[k++] = STR16(17, 56); }   // [jobs2] ldr x17, [x28, #0x10] (the record's function)
+        else c[k++] = STR16(h[i].prio, 56);
+        if (!h[i].pre) c[k++] = h[i].word;       // the displaced instruction
+        c[k] = h[i].br ? 0x14000000u | (uint32_t)(((h[i].site + 4 - (t + (uint64_t)k * 4)) >> 2) & 0x3FFFFFF)   // b back (x30 untouched)
+                       : 0xD65F03C0u;                     // ret
+        for (k++; k < 22; k++) c[k] = 0xD503201Fu;
         c[22] = (uint32_t)ring; c[23] = (uint32_t)(ring >> 32);
         *(uint32_t *)(b + h[i].site) = (h[i].br ? 0x14000000u : 0x94000000u) | (uint32_t)(((t - h[i].site) >> 2) & 0x3FFFFFF);   // b / bl tramp (bl: x30 is saved by these functions)
     }
@@ -1072,6 +1081,7 @@ static void eternal_queuetrace_patch(module_t *m) {
 static void eternal_jobtrace_patch(module_t *m) {
     const char *e = getenv("DM_JOBTRACE"); if (e && *e == '0') { LOG("[patch] job trace: DM_JOBTRACE=0, not patched"); return; }
     uint8_t *b = (uint8_t *)m->base; g_jt_main_base = (uint64_t)(uintptr_t)b;
+    g_jt_mode = e && *e == '2' ? 2 : 1;   // [jobs2 3.12] =2: the semaphores only (no per-job push / pop / run hooks below)
     // Acquire, TryAcquire, TimedAcquire, Release, and __cxa_throw (fn 8: x0 = exception, arg = x1 = its type_info): a job that throws
     // is left by the unwinder without its completion (30.10: the frame job main+0xd408a8 ran, never completed, and was on no stack)
     static const uint64_t stubs[5] = {0x356cf50, 0x356dd50, 0x356dd40, 0x356cf60, 0x356c610};
@@ -1118,7 +1128,7 @@ static void eternal_jobtrace_patch(module_t *m) {
     sys_icache_invalidate(code, 4096);
     for (int f = 0; f < 5; f++) { uint32_t *c = code + f * 32; uint64_t *slot = (uint64_t *)(uintptr_t)((uint64_t)c[28] | (uint64_t)c[29] << 32);
         if (slot) __atomic_store_n(slot, (uint64_t)(uintptr_t)c, __ATOMIC_RELEASE); }
-    LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)", done, JT_N);
+    LOG("[patch] job trace: %d nn::os semaphore imports of main hooked through their GOT slots (ring %d)%s", done, JT_N, g_jt_mode == 2 ? "; DM_JOBTRACE=2: the semaphores only, no per-job hooks" : "");
 }
 uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_jobslot_skips, __ATOMIC_RELAXED) : 0; }
 // [ETERNAL] Job-queue watchdog (DM_JOB_WATCH: 2 = report and wake (default), 1 = report only, 0 = off). The job manager (found from
@@ -1129,6 +1139,7 @@ uint64_t dm_jobslot_skips(void) { return g_jobslot_skips ? __atomic_load_n(g_job
 // slept and kept taking other jobs; the dark world / lobby may be the same loss without a waiter. Every 50 ms: a queue whose head
 // has not moved for 150 ms with jobs in it while a worker allowed for it sleeps is reported, and (2) woken as main+0x2d17408 does.
 static _Atomic uint64_t g_jw_kicks, g_jw_stuck;
+static const uint8_t *g_jw_main;   // [jobs2 3.12] main's base: without a trace (DM_JOBTRACE=0) the manager is its global main+0x6b2f000
 // [ETERNAL] Job-wait report: a thread whose newest traced call is an Acquire in the job wait (main+0x2d16138) older than 1.5 s gets
 // one report in <runtime>/jobhang.txt (logcat drops lines in bursts, and the trace ring is overwritten ~17 s on): the job record
 // (+0 header, +8 waiter / dependency word, +0x10 function, +0x18 argument), the manager's queues, the worker pool and every traced call
@@ -1478,6 +1489,9 @@ static void *jobwatch_thread(void *arg) {
             uint64_t n = __atomic_load_n(&g_jt.idx, __ATOMIC_ACQUIRE), lo = n > 4096 ? n - 4096 : 0;
             for (uint64_t k = n; k > lo; k--) { const jt_ev_t *e = &g_jt.ev[(k - 1) & (JT_N - 1)];
                 if (e->lr - g_jt_main_base == 0x2d1c16c && e->x24 == e->x19 + 0xc0180) { mg = (uint8_t *)(uintptr_t)e->x19; pool = (uint64_t *)(uintptr_t)e->x24; break; } }
+            if (!mg && !g_jt_mode && g_jw_main) {   // [jobs2 3.12] no trace: the global, once its Init ran (5 workers at +0x88, worker records at +0x98)
+                uint8_t *c = (uint8_t *)(uintptr_t)(g_jw_main + 0x6b2f000);
+                if (__atomic_load_n((const uint32_t *)(c + 0x88), __ATOMIC_ACQUIRE) == 5 && __atomic_load_n((const uint64_t *)(c + 0x98), __ATOMIC_ACQUIRE)) { mg = c; pool = (uint64_t *)(c + 0xc0180); } }
             if (mg) LOG("[jobwatch] job manager %p, worker pool %p (mode %d: %s)", (void *)mg, (void *)pool, mode, mode >= 2 ? "report and wake" : "report only");
             continue;
         }
@@ -1622,7 +1636,9 @@ void eternal_runtime_patches(void) {
     LOG("[patch] job slot: main+%#llx blr x8 -> bl main+%#llx (the job is taken out of the slot before it runs; an empty slot is re-read, skipped after a while)", (unsigned long long)call, (unsigned long long)tramp);
     eternal_render_acquire_patch(m);
     eternal_jobtrace_patch(m);
-    { const char *e = getenv("DM_JOBTRACE"); if (!(e && *e == '0')) eternal_queuetrace_patch(m); }
+    if (g_jt_mode == 1) eternal_queuetrace_patch(m);   // [jobs2 3.12] (DM_JOBTRACE=2: not)
+    g_jw_main = m->base;                               // [jobs2 3.12] the job watch finds the manager without the trace too
+    { void dm_etr_jobs2_patch(module_t *m); dm_etr_jobs2_patch(m); }   // [jobs2 3.12] DM_JOB_PARK_US / _PRIO_LIST / _PROF (hle_etr_jobs2.c)
     eternal_jobwatch_start();
 }
 #endif
