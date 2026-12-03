@@ -22,6 +22,7 @@ static void add(const char *s) { if (g_argc < 127) g_argv[g_argc++] = strdup(s);
 #include "hle_etr_vkn_tick.h"   // [ETERNAL route B, owner 26.11] etr_vkn_tick_range: the adaptive tick range at DM_VK_NATIVE=1 uncapped
 #include "hle_etr_shstale.h"    // [shad 3.12] etr_shstale_args
 #include "hle_etr_wide.h"        // [wide 3.12] dm_etr_wide_args
+#include "hle_etr_defaults.h"    // [defaults 3.12] etr_def_bink
 // [ETERNAL ui2] Which 3D scale the game renders at. Inputs: the gear menu's scale (DM_DOOM_RES, 0.67..0.85; unset = 100%), its DRS checkbox
 // (DM_DOOM_DRS=1), and the developer overrides in dm/env: DM_ETERNAL_RES=<0.25..1> (a fixed scale) and DM_ETERNAL_DRS=0/1.
 //   DRS: DM_ETERNAL_DRS when set, else the checkbox.
@@ -134,7 +135,9 @@ static void build(void) {
     // Still open on the phone: the video job waits the "video ready" event that the render thread's no-work handoff (main+0x32930ec,
     // vtable 0x65b0088 slot 0x180) has just cleared, while the render thread waits that job list. Until it is fixed, Bink is off
     // (bink_disable 1: boot video and level-start cinematics skipped, the game goes on); DM_ETERNAL_BINK=1 plays videos again.
-    { const char *bk = getenv("DM_ETERNAL_BINK"); if (!(bk && *bk == '1')) { add("+set"); add("bink_disable"); add("1"); add("+set"); add("com_skipIntroVideo"); add("1"); } }
+    // [defaults 3.12] videos on by default (hle_etr_defaults.h etr_def_bink: =1 in every run and game of the owner since 2.11, the videos
+    // played); DM_ETERNAL_BINK=0 skips them as before.
+    { if (!etr_def_bink(getenv("DM_ETERNAL_BINK"))) { add("+set"); add("bink_disable"); add("1"); add("+set"); add("com_skipIntroVideo"); add("1"); } }
     { const char *iv = getenv("DM_ETERNAL_INTRO"); if (iv && *iv == '0') { add("+set"); add("com_skipIntroVideo"); add("1"); } }
     // [ETERNAL, as the DOOM 2016 port's adaptive tick] Game speed vs our frame rate: Eternal registers com_fixedTic 1 and
     // com_adaptiveTick 1 with com_adaptiveTickMinHz 15 / MaxHz 30 (main+0xcae190..0xcae238). One game frame runs per render frame,

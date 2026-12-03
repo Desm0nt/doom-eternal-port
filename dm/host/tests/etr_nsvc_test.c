@@ -43,6 +43,8 @@ void dm_backtrace(uint64_t fp) { (void)fp; }
 void dm_eternal_gprintf_patch(void *m) { (void)m; }
 void dm_etr_jobs_patch(module_t *m) { (void)m; }
 void dm_etr_jobs2_patch(module_t *m) { (void)m; }   // [relmods] hle_etr_jobs2.c (jobs2 3.12 added the call in hle_svc.c; this test does not link it)
+int dm_etr_wide_pool_add(void) { return 0; }   // [defaults 3.12] hle_etr_wide.c (wide 3.12 added the calls in hle_svc.c; this test does not link it)
+void dm_etr_wide_patch(uint8_t *base, size_t size) { (void)base; (void)size; }
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; }
 void dm_nvn_alias_remapped(const void *p, size_t n, int apply) { (void)p; (void)n; (void)apply; }
 int dm_nvn_phys_live(const void *p, size_t n) { (void)p; (void)n; return 0; }
