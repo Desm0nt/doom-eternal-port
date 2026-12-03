@@ -6,6 +6,7 @@
 #include "hle.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -23,10 +24,11 @@ int dm_thread_cpu_snap(uint32_t *handle, char (*name)[16], uint64_t *run_ns, uin
 
 enum { FR = 8, SUB = 6, NC = ETR_TL_CTX, TH = ETR_TL_TH, WN = ETR_TL_W_N, SAMPLE = 8 };
 static const uint64_t BUSY_GAP = 300000;   // sampled stamps closer than this = the thread was recording in between
-typedef struct { uint64_t cpu, last, n, cause, gb, ge; } tl_sub;   // gb / ge: raw GPU ns (0 = no stamp)
+typedef struct { uint64_t cpu, last, n, cause, gb, ge, gc; } tl_sub;   // gb / ge: raw GPU ns (0 = no stamp); [gidle 3.12] gc: the CP reached it (raw, 0 = none)
 typedef struct {
     uint64_t id, t0, beg[NC], end[NC], que[NC], last[NC], ser_lo, ser_hi;
     uint64_t qf, gate, sig, penq, pret, pcall, pdone, pser;
+    uint64_t sync_last;   // [gidle 3.12] the last SyncWait end (any thread) while this frame was the current one
     uint64_t thf[TH], thl[TH], thb[TH], thw[TH][WN];
     uint64_t mth1, gw[WN];   // [Р7] the frame thread (th + 1: it began MAIN) and its waits after the frame's QueueFlush
     uint64_t nsub; tl_sub sub[SUB];
@@ -46,11 +48,29 @@ static struct {
     acc period, rec_end, last_cmd, end_first, end_last, qflush, gate, signal, pres_enter, pres_ret, pres_block, pres_call, pres_done;
     acc s1_cpu, s1_gb, s1_ge, s2_cpu, s2_gb, s2_ge, gpu_busy, gpu_span, gpu_idle_before, gpu_lat, overlap_next, wait_total;
     acc tail_idle, sig_vs_gpu, tail_lat;   // [pres 27.11]
+    // [gidle 3.12] DM_VK_NATIVE_GPUIDLE: the GPU between the end of a frame and the begin of the next one, cut into its parts (ms), how often
+    acc gi_gap, gi_pwait, gi_pwait_cpu, gi_pdrain, gi_pwork, gi_hwait, gi_hwait_cpu, gi_hwait_kern, gi_hdrain, gi_other, gi_hlat, gi_plat;
+    uint64_t gi_frames, gi_late, gi_nopres, gi_multi, gi_nocp, gi_hist[ETR_TL_GI_HIST];
+    struct { double s, ss, mn; uint64_t n; } gi_trig[ETR_TL_GI_TRIG];   // [gidle 3.12] the next MAIN begin after: the present's return, the last SyncWait, the GPU start, QueueFlush
     acc gap, gapw[WN], gap_run; int mth;   // [Р7]
     acc thf[TH], thl[TH], thb[TH], thw[TH][WN];
     acc cb[NC], cl[NC], ce[NC];
 } W;
 static int64_t g_off_cur = INT64_MIN, g_off_prev = INT64_MIN;   // GPU ns -> CPU ns (under g_mu)
+// [gidle 3.12] DM_VK_NATIVE_GPUIDLE: on; the offset by the command processor's arrival (a tighter bound: the CP cannot reach a submit before its
+// vkQueueSubmit; route B's submits and the presenter's), the presents' GPU stamps (raw GPU ns, a ring), the last finalised frame's GPU end (raw)
+static int g_gi;
+static int64_t g_offc_cur = INT64_MIN, g_offc_prev = INT64_MIN;
+enum { PR = 32 };
+typedef struct { uint64_t n, cpu, cp, beg, end; } tl_pres;
+static tl_pres g_pr[PR]; static uint64_t g_npr;
+static uint64_t g_gi_prev_end, g_gi_prev_id;
+void dm_vk_present_gidle(int on) __attribute__((weak));                      // android/vulkan_present.cpp
+int dm_vk_present_gidle_take(uint64_t *out, int cap) __attribute__((weak));
+int dm_vk_gpu_clock_offset(int64_t *cpu_minus_gpu_ns, uint64_t *dev_ns) __attribute__((weak));   // (VK_KHR_calibrated_timestamps)
+int dm_vk_present_gidle_cpu(double ms[7]) __attribute__((weak));   // the presents' CPU phases since the last call
+static int64_t g_offk = INT64_MIN; static uint64_t g_offk_t, g_offk_dev;   // the calibrated offset (CPU = GPU + it), when, its deviation
+void etr_tl_set_clock_offset(int64_t cpu_minus_gpu_ns) { g_offk = cpu_minus_gpu_ns; g_offk_t = vkn_now_ns(); }   // (tests)
 static uint64_t g_prev_ge, g_prev_id;   // the last finalised frame's GPU end (CPU ns)
 
 static void ac(acc *a, double v) { a->s += v; if (!a->n || v > a->mx) a->mx = v; a->n++; }
@@ -65,6 +85,84 @@ static tl_fr *cur_fr(uint64_t *id) { const uint64_t c = atomic_load_explicit(&g_
 static tl_fr *fr_of(uint64_t id) { tl_fr *f = &g_fr[id % FR]; return id && LD(&f->id) == id ? f : NULL; }
 
 void etr_tl_install(int on) { etr_tl_on = on != 0; }
+
+// ---- [gidle 3.12] the GPU between two frames (under g_mu; raw GPU ns): [the previous frame's GPU end, this frame's head begin] cut in order:
+//   pwait  before the present (RCAS + blit / copy of the previous frame) reached the command processor - of it pwait_cpu: its vkQueueSubmit
+//          came after the GPU was free (the presenter late on the CPU); the rest: held by the kernel (the acquire semaphore's fence) / the driver
+//   pdrain the present's own wait for the work before it (its BOTTOM_OF_PIPE stamp after its CP arrival)
+//   pwork  the present's GPU work (this is work, not idle)
+//   hwait  before this frame's head reached the command processor - of it hwait_cpu: its vkQueueSubmit came after the GPU was free (the
+//          recording late), hwait_kern: submitted in time, the CP reached it later (the driver / kernel / another process on the GPU)
+//   hdrain the head's begin stamp after its CP arrival (the work before still running)
+// The CPU times go to the GPU clock by the CP offset (the window's tightest "the CP did not reach a submit before its vkQueueSubmit").
+// Frames whose head carries no CP stamp count the whole wait as hwait (gi_nocp). hlat / plat: the CP after the vkQueueSubmit of a head /
+// present submitted while the GPU was free (the submit latency to an idle GPU). ----
+static const double GI_EDGE[ETR_TL_GI_HIST - 1] = {0.1, 0.25, 0.5, 1.0, 2.0};
+static double nsd(uint64_t a, uint64_t b) { return a > b ? (double)(a - b) / 1e6 : 0.0; }   // max(a - b, 0) in ms
+static void gi_frame_locked(uint64_t id, const tl_sub *s, uint32_t ns, int64_t off_gb) {
+    uint64_t end = 0, head = 0; int hi = -1;
+    for (uint32_t i = 0; i < ns; i++) { if (s[i].ge > end) end = s[i].ge; if (s[i].ge && (hi < 0 || s[i].cpu < s[hi].cpu)) hi = (int)i; }
+    const uint64_t prev = g_gi_prev_end; const int have = g_gi_prev_id + 1 == id && prev && hi >= 0;
+    if (hi < 0) { g_gi_prev_id = 0; g_gi_prev_end = 0; return; }
+    g_gi_prev_end = end; g_gi_prev_id = id;
+    if (!have) return;
+    head = s[hi].gb;
+    if (head <= prev) {   // (no gap: every part 0, so the parts' averages stay over the same frames)
+        acc *z[] = {&W.gi_gap, &W.gi_pwait, &W.gi_pwait_cpu, &W.gi_pdrain, &W.gi_pwork, &W.gi_hwait, &W.gi_hwait_cpu, &W.gi_hwait_kern, &W.gi_hdrain, &W.gi_other};
+        for (size_t k = 0; k < sizeof z / sizeof z[0]; k++) ac(z[k], 0.0);
+        W.gi_frames++; W.gi_hist[0]++; return;
+    }
+    const int64_t offc = g_offk != INT64_MIN ? g_offk : g_offc_cur != INT64_MIN ? g_offc_cur : g_offc_prev != INT64_MIN ? g_offc_prev : off_gb;   // calibrated first
+    const int haveoff = offc != INT64_MIN;
+    uint64_t pcp = 0, pbeg = 0, pend = 0, pcpu = 0; int np = 0;
+    for (uint32_t k = 0; k < PR; k++) {   // the presents that finished between the two frames
+        const tl_pres *p = &g_pr[k];
+        if (!p->n || p->end <= prev || p->end > head) continue;
+        np++;
+        if (!pcp || p->cp < pcp) { pcp = p->cp; pcpu = p->cpu; }
+        if (!pbeg || p->beg < pbeg) pbeg = p->beg;
+        if (p->end > pend) pend = p->end;
+    }
+    const double gap = nsd(head, prev);
+    double pwait = 0, pwait_cpu = 0, pdrain = 0, pwork = 0;
+    uint64_t free1 = prev;
+    if (np) {
+        const uint64_t cpa = pcp > prev ? pcp : prev, b = pbeg > cpa ? pbeg : cpa;
+        pwait = nsd(cpa, prev); pdrain = nsd(b, cpa); pwork = nsd(pend, b); free1 = pend > prev ? pend : prev;
+        if (haveoff && pcpu) {
+            const uint64_t pg = (uint64_t)((int64_t)pcpu - offc);
+            const double late = nsd(pg, prev); pwait_cpu = late < pwait ? late : pwait;
+            if (pg >= prev && pcp >= pg) ac(&W.gi_plat, (double)(pcp - pg) / 1e6);
+        }
+        if (np > 1) W.gi_multi++;
+    } else W.gi_nopres++;
+    const uint64_t gc = s[hi].gc && s[hi].gc <= head ? s[hi].gc : head;
+    if (!s[hi].gc) W.gi_nocp++;
+    const uint64_t cha = gc > free1 ? gc : free1;
+    const double hwait = nsd(cha, free1), hdrain = nsd(head, cha);
+    double hwait_cpu = 0;
+    if (haveoff) {
+        const uint64_t hg = (uint64_t)((int64_t)s[hi].cpu - offc);
+        const double late = nsd(hg, free1); hwait_cpu = late < hwait ? late : hwait;
+        if (hg >= free1 && s[hi].gc && gc >= hg) ac(&W.gi_hlat, (double)(gc - hg) / 1e6);
+    }
+    W.gi_frames++;
+    ac(&W.gi_gap, gap); ac(&W.gi_pwait, pwait); ac(&W.gi_pwait_cpu, pwait_cpu); ac(&W.gi_pdrain, pdrain); ac(&W.gi_pwork, pwork);
+    ac(&W.gi_hwait, hwait); ac(&W.gi_hwait_cpu, hwait_cpu); ac(&W.gi_hwait_kern, hwait - hwait_cpu); ac(&W.gi_hdrain, hdrain);
+    const double other = gap - (pwait + pdrain + pwork + hwait + hdrain); ac(&W.gi_other, other > 0 ? other : 0.0);
+    if (hwait_cpu > 0.05) W.gi_late++;
+    int h = 0; while (h < ETR_TL_GI_HIST - 1 && gap >= GI_EDGE[h]) h++;
+    W.gi_hist[h]++;
+}
+void etr_tl_feed_present(uint64_t n, uint64_t cpu_ns, uint64_t cp_ns, uint64_t beg_ns, uint64_t end_ns) {   // (under g_mu from the pull; the tests call it alone)
+    if (!n || end_ns < beg_ns) return;
+    tl_pres *p = &g_pr[g_npr++ % PR]; p->n = n; p->cpu = cpu_ns; p->cp = cp_ns; p->beg = beg_ns; p->end = end_ns;
+    if (cp_ns && cpu_ns) { const int64_t d = (int64_t)cpu_ns - (int64_t)cp_ns; if (g_offc_cur == INT64_MIN || d > g_offc_cur) g_offc_cur = d; }
+}
+void etr_tl_gidle_install(int on) {
+    g_gi = on != 0;
+    if (dm_vk_present_gidle) dm_vk_present_gidle(g_gi);
+}
 
 // ---- finalise (under g_mu) ----
 static double ms(uint64_t t, uint64_t t0) { return ((double)(int64_t)(t - t0)) / 1e6; }
@@ -110,7 +208,7 @@ static void finalize_locked(tl_fr *f) {
     }
     // submits in CPU order; the GPU on the CPU clock by the window's bound
     uint32_t ns = (uint32_t)LD(&f->nsub); if (ns > SUB) ns = SUB;
-    tl_sub s[SUB]; for (uint32_t i = 0; i < ns; i++) { s[i].cpu = LD(&f->sub[i].cpu); s[i].last = LD(&f->sub[i].last); s[i].gb = LD(&f->sub[i].gb); s[i].ge = LD(&f->sub[i].ge); s[i].cause = LD(&f->sub[i].cause); }
+    tl_sub s[SUB]; for (uint32_t i = 0; i < ns; i++) { s[i].cpu = LD(&f->sub[i].cpu); s[i].last = LD(&f->sub[i].last); s[i].gb = LD(&f->sub[i].gb); s[i].ge = LD(&f->sub[i].ge); s[i].cause = LD(&f->sub[i].cause); s[i].gc = LD(&f->sub[i].gc); }
     for (uint32_t i = 1; i < ns; i++) for (uint32_t j = i; j > 0 && s[j].cpu < s[j - 1].cpu; j--) { const tl_sub x = s[j]; s[j] = s[j - 1]; s[j - 1] = x; }
     const int64_t off = g_off_cur != INT64_MIN ? g_off_cur : g_off_prev;
     uint64_t gmin = 0, gmax = 0, busy = 0, ov = 0; int ng = 0;
@@ -138,6 +236,18 @@ static void finalize_locked(tl_fr *f) {
         }
         if (sg) ac(&W.sig_vs_gpu, (double)(int64_t)(sg - ge0) / 1e6);
     }
+    if (g_gi) {   // [gidle 3.12]
+        gi_frame_locked(id, s, ns, off);
+        if (n1t0 > t0) {   // what the next frame's begin follows: its distance from each candidate (the trigger has the smallest spread)
+            const int64_t ok = g_offk != INT64_MIN ? g_offk : g_offc_cur != INT64_MIN ? g_offc_cur : g_offc_prev != INT64_MIN ? g_offc_prev : off;
+            uint64_t c[ETR_TL_GI_TRIG] = {LD(&f->pret), LD(&f->sync_last), 0, qf};
+            if (ns && s[0].gb && ok != INT64_MIN) c[2] = (uint64_t)((int64_t)s[0].gb + ok);
+            for (int k = 0; k < ETR_TL_GI_TRIG; k++) if (c[k] && c[k] <= n1t0) {
+                const double d = (double)(n1t0 - c[k]) / 1e6;
+                W.gi_trig[k].s += d; W.gi_trig[k].ss += d * d; if (!W.gi_trig[k].n || d < W.gi_trig[k].mn) W.gi_trig[k].mn = d; W.gi_trig[k].n++;
+            }
+        }
+    }
     if (ng) {
         ac(&W.gpu_busy, busy / 1e6); ac(&W.gpu_span, (double)(gmax - gmin) / 1e6);
         if (g_prev_id + 1 == id && g_prev_ge) ac(&W.gpu_idle_before, (double)(int64_t)(gmin - g_prev_ge) / 1e6);
@@ -146,6 +256,14 @@ static void finalize_locked(tl_fr *f) {
     }
 }
 static void pull_locked(void) {
+    if (g_gi && dm_vk_gpu_clock_offset) {   // [gidle 3.12] the calibrated clock, once a second
+        const uint64_t t = vkn_now_ns(); int64_t o; uint64_t dev = 0;
+        if (t - g_offk_t > 1000000000ull && dm_vk_gpu_clock_offset(&o, &dev)) { g_offk = o; g_offk_dev = dev; g_offk_t = t; }
+    }
+    if (g_gi && dm_vk_present_gidle_take) {   // [gidle 3.12] the presents' stamps first (a frame is finalised 3 frames later: its presents are in)
+        uint64_t pv[5 * 16]; int n;
+        while ((n = dm_vk_present_gidle_take(pv, 16)) > 0) for (int i = 0; i < n; i++) etr_tl_feed_present(pv[5 * i], pv[5 * i + 1], pv[5 * i + 2], pv[5 * i + 3], pv[5 * i + 4]);
+    }
     if (!vkn_mtf_stamps_take) return;
     vkn_mtf_stamp st[32]; int n;
     while ((n = vkn_mtf_stamps_take(st, 32)) > 0) for (int i = 0; i < n; i++) etr_tl_feed_stamp(&st[i]);
@@ -156,9 +274,10 @@ static void finalize_due_locked(uint64_t cur) {
 void etr_tl_feed_stamp(const vkn_mtf_stamp *s) {   // (under g_mu from the census / frame start; the tests call it alone)
     const int64_t d = (int64_t)s->cpu_ns - (int64_t)s->gpu_begin_ns;
     if (g_off_cur == INT64_MIN || d > g_off_cur) g_off_cur = d;
+    if (s->gpu_cp_ns) { const int64_t dc = (int64_t)s->cpu_ns - (int64_t)s->gpu_cp_ns; if (g_offc_cur == INT64_MIN || dc > g_offc_cur) g_offc_cur = dc; }   // [gidle 3.12]
     for (int i = 0; i < FR; i++) {
         tl_fr *f = &g_fr[i]; uint32_t ns = (uint32_t)LD(&f->nsub); if (ns > SUB) ns = SUB;
-        for (uint32_t j = 0; j < ns; j++) if (LD(&f->sub[j].last) == s->last && !LD(&f->sub[j].ge)) { STO(&f->sub[j].gb, s->gpu_begin_ns); STO(&f->sub[j].ge, s->gpu_end_ns); return; }
+        for (uint32_t j = 0; j < ns; j++) if (LD(&f->sub[j].last) == s->last && !LD(&f->sub[j].ge)) { STO(&f->sub[j].gb, s->gpu_begin_ns); STO(&f->sub[j].ge, s->gpu_end_ns); STO(&f->sub[j].gc, s->gpu_cp_ns); return; }
     }
 }
 
@@ -206,6 +325,7 @@ void etr_tl_wait_at(int kind, uint64_t t0, uint64_t t1) {
     if (!etr_tl_on || kind < 0 || kind >= WN) return;
     const int th = th_idx(); tl_fr *f = cur_fr(NULL); if (!f) return;
     if (t1 > t0) ADD(&f->thw[th][kind], t1 - t0);
+    if (kind == ETR_TL_W_SYNC && g_gi) { uint64_t o = LD(&f->sync_last); while (t1 > o && !__atomic_compare_exchange_n(&f->sync_last, &o, t1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} }   // [gidle]
     if (kind == ETR_TL_W_FLUSH && !LD(&f->qf)) { STO(&f->qf, t0); return; }
     gap_add(f, th, kind, t0, t1);   // [Р7]
 }
@@ -283,6 +403,18 @@ void etr_tl_window(etr_tl_sum *o, int reset) {
     V(period); V(rec_end); V(last_cmd); V(end_first); V(end_last); V(qflush); V(gate); V(signal); V(pres_enter); V(pres_ret); V(pres_block); V(pres_call); V(pres_done);
     V(s1_cpu); V(s1_gb); V(s1_ge); V(s2_cpu); V(s2_gb); V(s2_ge); V(gpu_busy); V(gpu_span); V(gpu_idle_before); V(gpu_lat); V(overlap_next); V(wait_total);
     V(tail_idle); V(sig_vs_gpu); V(tail_lat);   // [pres 27.11]
+    V(gi_gap); V(gi_pwait); V(gi_pwait_cpu); V(gi_pdrain); V(gi_pwork); V(gi_hwait); V(gi_hwait_cpu); V(gi_hwait_kern); V(gi_hdrain); V(gi_other); V(gi_hlat); V(gi_plat);   // [gidle]
+    o->gi_frames = W.gi_frames; o->gi_late = W.gi_late; o->gi_nopres = W.gi_nopres; o->gi_multi = W.gi_multi; o->gi_nocp = W.gi_nocp;
+    memcpy(o->gi_hist, W.gi_hist, sizeof o->gi_hist); o->gi_on = g_gi;
+    for (int k = 0; k < ETR_TL_GI_TRIG; k++) {
+        const double n = (double)W.gi_trig[k].n, m = n ? W.gi_trig[k].s / n : 0.0, v = n ? W.gi_trig[k].ss / n - m * m : 0.0;
+        o->gi_trig[k].avg = m; o->gi_trig[k].sd = v > 0 ? sqrt(v) : 0.0; o->gi_trig[k].min = W.gi_trig[k].mn; o->gi_trig[k].n = W.gi_trig[k].n;
+    }
+    {   // [gidle 3.12] the clock in use: calibrated (and how far the submit bound sits from it: the shortest submit -> CP of the window) or the bound
+        const int64_t ob = g_offc_cur != INT64_MIN ? g_offc_cur : g_offc_prev;
+        o->gi_calib = g_offk != INT64_MIN; o->gi_calib_dev_us = (double)g_offk_dev / 1000.0;
+        o->gi_bound_vs_calib_ms = o->gi_calib && ob != INT64_MIN ? (double)(g_offk - ob) / 1e6 : 0.0;
+    }
     V(gap); V(gap_run); for (int k = 0; k < WN; k++) o->gapw[k] = vo(&W.gapw[k]);   // [Р7]
     if (W.gap.n && W.mth >= 0 && W.mth < TH) memcpy(o->mth, g_thname[W.mth], 16);
 #undef V
@@ -295,7 +427,13 @@ void etr_tl_window(etr_tl_sum *o, int reset) {
     for (int c = 0; c < NC; c++) { o->ctx_begin[c] = vo(&W.cb[c]); o->ctx_last[c] = vo(&W.cl[c]); o->ctx_end[c] = vo(&W.ce[c]); }
     const int64_t off = g_off_cur != INT64_MIN ? g_off_cur : g_off_prev; o->cal_ms = off == INT64_MIN ? 0.0 : off / 1e6;
     o->verdict = !o->gpu_busy.n ? 0 : o->overlap_next.avg >= 0.3 * o->gpu_busy.avg ? 1 : 2;
-    if (reset) { memset(&W, 0, sizeof W); if (g_off_cur != INT64_MIN) g_off_prev = g_off_cur; g_off_cur = INT64_MIN; }
+    if (reset) {
+        memset(&W, 0, sizeof W);
+        if (g_off_cur != INT64_MIN) g_off_prev = g_off_cur;
+        g_off_cur = INT64_MIN;
+        if (g_offc_cur != INT64_MIN) g_offc_prev = g_offc_cur;   // [gidle 3.12]
+        g_offc_cur = INT64_MIN;
+    }
     pthread_mutex_unlock(&g_mu);
 }
 static const char *const k_ctx[NC] = {"MAIN", "VIEW_MAIN", "MVP_CULLING", "STREAMING", "CLUSTER_SETUP_SHADOWS", "DEPTH_OCCLUSION", "CLUSTER_SETUP_TILES",
@@ -356,6 +494,40 @@ static void etr_tl_sites_census(uint64_t frames) {
     pn = n > 0 ? n : 0; pt = now;
     for (int i = 0; i < pn; i++) { ph[i] = h[i]; prun[i] = run[i]; prq[i] = rq[i]; }
 }
+// [gidle 3.12] the whole GPU's busy share (every process: kgsl's gpubusy = busy / total us of its last ~1 s window; -1 = unreadable)
+static double kgsl_busy_pct(void) {
+    FILE *fp = fopen("/sys/class/kgsl/kgsl-3d0/gpubusy", "r"); if (!fp) return -1.0;
+    long long bu = 0, tot = 0; const int k = fscanf(fp, "%lld %lld", &bu, &tot); fclose(fp);
+    return k == 2 && tot > 0 ? 100.0 * (double)bu / (double)tot : -1.0;
+}
+void etr_tl_gidle_line(const etr_tl_sum *s) {
+    if (!s->gi_frames) { LOG("[vkn] timeline/10s gpu idle [gidle]: no frame with GPU stamps on both sides (DM_VK_NATIVE_GPUIDLE=1)"); return; }
+    const double fr = (double)s->gi_frames, ours = s->period.avg > 0 ? 100.0 * (s->gpu_busy.avg + s->gi_pwork.avg) / s->period.avg : -1.0, kb = kgsl_busy_pct();
+    char h[160], ck[160]; int o = 0;
+    if (s->gi_calib) snprintf(ck, sizeof ck, "calibrated (deviation %.1f us; the submits' bound is %.3f ms later: the shortest submit -> CP)", s->gi_calib_dev_us, s->gi_bound_vs_calib_ms);
+    else snprintf(ck, sizeof ck, "bound by the submits (no calibrated timestamps: the shortest submit -> CP of the window counts as 0)");
+    for (int i = 0; i < ETR_TL_GI_HIST; i++) o += snprintf(h + o, sizeof h - (size_t)o, "%s%.0f", i ? " / " : "", 100.0 * (double)s->gi_hist[i] / fr);
+    LOG("[vkn] timeline/10s gpu idle [gidle]: %llu frames: the GPU between a frame's end and the next frame's begin %.2f/%.2f ms (avg/worst) = "
+        "before the present reached the GPU %.2f/%.2f (its vkQueueSubmit after the GPU was free %.2f) + the present waiting for the work before it %.2f + "
+        "the present's own GPU work (RCAS / blit) %.2f/%.2f + before the next frame's head reached the GPU %.2f/%.2f (its vkQueueSubmit after the GPU was free %.2f, "
+        "submitted in time but the CP got there later %.2f/%.2f) + the head waiting for the work before it %.2f + unaccounted %.2f; NOTHING of ours on the GPU %.2f ms a frame; "
+        "submit to an idle GPU -> its CP: head %.3f/%.3f ms (%llu), present %.3f/%.3f ms (%llu); frames: head submitted after the GPU was free %.0f %%, no present in "
+        "between %.0f %%, two or more %.0f %%, head without a CP stamp %.0f %%; gap <0.1 / <0.25 / <0.5 / <1 / <2 / more: %s %%; GPU busy: ours (frames + presents) "
+        "%.1f %% of the period, the whole GPU (kgsl gpubusy, every process, last ~1 s) %.1f %%; clock: %s",
+        (unsigned long long)s->gi_frames, s->gi_gap.avg, s->gi_gap.max, s->gi_pwait.avg, s->gi_pwait.max, s->gi_pwait_cpu.avg, s->gi_pdrain.avg,
+        s->gi_pwork.avg, s->gi_pwork.max, s->gi_hwait.avg, s->gi_hwait.max, s->gi_hwait_cpu.avg, s->gi_hwait_kern.avg, s->gi_hwait_kern.max, s->gi_hdrain.avg, s->gi_other.avg,
+        s->gi_gap.avg - s->gi_pwork.avg, s->gi_hlat.avg, s->gi_hlat.max, (unsigned long long)s->gi_hlat.n, s->gi_plat.avg, s->gi_plat.max, (unsigned long long)s->gi_plat.n,
+        100.0 * (double)s->gi_late / fr, 100.0 * (double)s->gi_nopres / fr, 100.0 * (double)s->gi_multi / fr, 100.0 * (double)s->gi_nocp / fr, h, ours, kb, ck);
+    static const char *const tn[ETR_TL_GI_TRIG] = {"the present's return", "the last SyncWait's end (any thread)", "the GPU's start of the frame", "QueueFlush"};
+    char t[600]; o = 0;
+    for (int k = 0; k < ETR_TL_GI_TRIG; k++) o += snprintf(t + o, sizeof t - (size_t)o, "%s%s %.2f (sd %.2f, min %.2f, %llu)", k ? "; " : "", tn[k], s->gi_trig[k].avg, s->gi_trig[k].sd,
+                                                      s->gi_trig[k].min, (unsigned long long)s->gi_trig[k].n);
+    LOG("[vkn] timeline/10s gpu idle [gidle] next frame: MAIN's begin after (ms avg, sd, min, frames; the one that starts it: small sd, min ~ its own cost): %s", t);
+    double ph[7]; const int np = dm_vk_present_gidle_cpu ? dm_vk_present_gidle_cpu(ph) : 0;
+    if (np > 0) LOG("[vkn] timeline/10s gpu idle [gidle] present on the CPU (ms a present, %d presents): GPU floor + locks %.3f, window / swapchain checks + the flight's fence %.3f, "
+                    "acquire %.3f, RCAS + record + vkQueueSubmit %.3f, ADPF / pacing %.3f, vkQueuePresentKHR %.3f, after it %.3f; total %.3f",
+                    np, ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[0] + ph[1] + ph[2] + ph[3] + ph[4] + ph[5] + ph[6]);
+}
 void etr_tl_census(void) {
     if (!etr_tl_on) return;
     etr_tl_sum s; etr_tl_window(&s, 1);
@@ -369,6 +541,7 @@ void etr_tl_census(void) {
         s.s2_cpu.avg, s.s2_gb.avg, s.s2_ge.avg, AM(s.gpu_busy), s.gpu_span.avg, AM(s.gpu_idle_before), s.gpu_lat.avg, AM(s.overlap_next), s.gate.avg, s.signal.avg,
         s.pres_enter.avg, s.pres_ret.avg, AM(s.pres_block), s.pres_call.avg, s.pres_done.avg, AM(s.wait_total),
         s.verdict == 0 ? "no GPU stamps" : s.verdict == 1 ? "CPU and GPU overlap (frame ~ max)" : "serial (frame ~ recording + GPU)", s.cal_ms);
+    if (s.gi_on) etr_tl_gidle_line(&s);   // [gidle 3.12]
     char b[1400]; int o = 0;
     static const char *const wk[WN] = {"SyncWait", "begin", "present", "acquire", "QueueFlush", "nn::os", "kernel", "sleep"};
     // [Р7 2.12] the frame thread's gap: from the frame's QueueFlush to the next frame's MAIN begin - what it waited in there, the rest it ran

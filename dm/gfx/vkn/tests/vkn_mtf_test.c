@@ -551,7 +551,8 @@ static void test_stamps(void) {
     CHECK_EQ(atomic_load(&g_tl_sub) - h0, mk_submits - sub0);
     vkn_mtf_stamp st[64]; const int n = vkn_mtf_stamps_take(st, 64);
     CHECK(n >= 4);
-    int found = 0; for (int i = 0; i < n; i++) { CHECK(st[i].gpu_end_ns >= st[i].gpu_begin_ns); CHECK(st[i].cpu_ns > 0); for (int f = 0; f < 4; f++) found += st[i].last == fs[f]; }
+    int found = 0; for (int i = 0; i < n; i++) { CHECK(st[i].gpu_end_ns >= st[i].gpu_begin_ns); CHECK(st[i].cpu_ns > 0); for (int f = 0; f < 4; f++) found += st[i].last == fs[f];
+                                                 CHECK(st[i].gpu_cp_ns && st[i].gpu_cp_ns <= st[i].gpu_begin_ns); }   // [gidle 3.12] the CP's stamp before the begin
     CHECK_EQ(found, 4);
     CHECK_EQ(vkn_mtf_stamps_take(st, 64), 0);   // each once
     vkn_mtf_test_set_stamps(0); vkn_mtf_set_tl(NULL);
