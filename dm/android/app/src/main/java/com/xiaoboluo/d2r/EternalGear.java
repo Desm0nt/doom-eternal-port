@@ -36,8 +36,10 @@ final class EternalGear {
     static final String[] RES_LABELS = {"100% (720p)", "85% (612p)", "75% (540p)", "67% (480p)"};
     static final float[] AA_STRENGTHS = {0f, 0.5f, 1.0f, 1.5f, 2.0f};
     static final String[] AA_LABELS = {null /* gear_aa_switch */, "0.5", "1", "1.5", "2"};
-    static final String[] LANG_CODES = {"", "ru", "en-US"};
-    static final String[] LANG_LABELS = {null /* gear_lang_system */, "Русский", "English"};   // game languages keep their own names
+    // [lang 4.12] all ten languages of the game's RomFS (host/hle_args.c maps DM_LANG onto the game's sys_lang; Polish has no Switch code)
+    static final String[] LANG_CODES = {"", "en-US", "ru", "fr", "de", "it", "es-ES", "es-419", "pt-BR", "pl", "ja"};
+    static final String[] LANG_LABELS = {null /* gear_lang_system */, "English", "Русский", "Français", "Deutsch", "Italiano", "Español (España)",
+                                         "Español (Latinoamérica)", "Português (Brasil)", "Polski", "日本語"};   // game languages keep their own names
     static final int[] DRS_FPS = {30, 45, 60};   // [ETERNAL ui2] DRS target (DM_DOOM_DRS_FPS)
     static final int DRS_FPS_DEFAULT = 45;       // hle_eternal_ui.c default too
     static final int[] FPS_LIMITS = {0, 30, 45, 60, 90};   // [fps-limit 3.12] 0 = no limit (GearPages.fpsLimit, DM_PRESENT_MAX_HZ)
@@ -55,7 +57,7 @@ final class EternalGear {
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));
         l.add(turnipOptions());
         l.add(GearPages.safeMode(a));   // [ETERNAL 7.4] route B's safe-mode ladder: off / auto / on (hle_etr_safe.c; shown when the native side answers)
-        l.add(GearPages.gameLanguage(LANG_CODES, LANG_LABELS, true));
+        l.add(GearPages.gameLanguage(LANG_CODES, LANG_LABELS, false));   // [lang 4.12] eleven entries: a column
         l.add(aimAssist());
         l.add(GearPages.rumble());
         l.add(GearPages.opmode(a, null, null));

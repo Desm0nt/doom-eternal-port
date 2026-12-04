@@ -180,6 +180,27 @@ static void build(void) {
     if (dm_etr_forward()) { add("+set"); add("r_deferred"); add("0"); }   // [5.3 30.11] DM_ETR_FORWARD=1 (above)
     etr_shstale_args(add);   // [shad 3.12] the shadow update throttle, always set (archive cvar); DM_ETR_SHSTALE in hle_etr_shstale.c
     dm_etr_wide_args(add);   // [wide 3.12] r_lodModeWidth 1.5 W at a Hor+ output W x 720 (hle_etr_wide.c; DM_ETERNAL_WIDE_LOD=0: not set)
+    // [lang 4.12] The game's language by its own cvar sys_lang (main.raw holds the names english / french / german / italian / japanese /
+    // polish / portuguese / russian / spanish / latin_spanish; the RomFS carries these ten). nn::oe::GetDesiredLanguage (hle_oe.c) only knows
+    // the Switch's codes, and the Switch has no Polish, so the cvar is set from DM_LANG (the gear's pick, else the system's language) for
+    // every language. A language the game lacks keeps the game's own choice (no cvar). DM_ETERNAL_SYS_LANG=<name> sets the cvar directly.
+    { const char *forced = getenv("DM_ETERNAL_SYS_LANG"), *tag = getenv("DM_LANG"), *name = NULL;
+      if (forced && *forced) name = forced;
+      else if (tag && *tag) {
+          char l[4] = {0}; size_t k = strcspn(tag, "-_"); if (k > 3) k = 3; memcpy(l, tag, k);
+          for (int i = 0; l[i]; i++) l[i] = (char)(l[i] | 0x20);
+          const char *rest = tag + strcspn(tag, "-_");
+          if (!strcmp(l, "en")) name = "english";
+          else if (!strcmp(l, "fr")) name = "french";
+          else if (!strcmp(l, "de")) name = "german";
+          else if (!strcmp(l, "it")) name = "italian";
+          else if (!strcmp(l, "ja")) name = "japanese";
+          else if (!strcmp(l, "pl")) name = "polish";
+          else if (!strcmp(l, "pt")) name = "portuguese";   // the RomFS has Brazilian Portuguese only
+          else if (!strcmp(l, "ru")) name = "russian";
+          else if (!strcmp(l, "es")) name = rest[0] && !strstr(rest, "ES") ? "latin_spanish" : "spanish";   // es-419 / es-MX / es-US ...
+      }
+      if (name) { static char nv[24]; snprintf(nv, sizeof nv, "%s", name); add("+set"); add("sys_lang"); add(nv); LOG("[lang] sys_lang %s (DM_LANG %s)", nv, tag ? tag : "unset"); } }
 #endif
     const char *extra = getenv("DM_DOOM_ARGS");
     if (extra && *extra) {

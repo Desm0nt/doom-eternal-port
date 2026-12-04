@@ -120,7 +120,8 @@ The first start of each level builds the graphics pipelines and takes longer; la
 ## Settings (gear button ⚙)
 
 Dynamic resolution and its target, frame rate limit (none by default; 30 / 45 / 60 / 90), 3D resolution, aspect ratio
-(16:9 with bars by default; *Auto* for the full width of the screen, or 4:3), sharpening, Vulkan driver, safe graphics mode, game language, aim assist,
+(16:9 with bars by default; *Auto* for the full width of the screen, or 4:3), sharpening, Vulkan driver, safe graphics mode, game language (all ten of the game: English, Russian, French, German, Italian, Spanish, Latin American
+Spanish, Brazilian Portuguese, Polish, Japanese), menu language, aim assist,
 vibration, Switch mode (docked = full quality by default / handheld), look sensitivity, dead zone, FPS counter and the
 on-screen controls (opacity, size, the full layout editor). The pause menu opens the same settings, the gamepad settings
 and the layout editor.
@@ -293,7 +294,8 @@ Vulkan-рендер вырос из рендера DOS2, а оболочка, д
 ### Настройки (шестерёнка ⚙)
 
 Динамическое разрешение и его цель, ограничение кадров (по умолчанию без ограничения; 30 / 45 / 60 / 90), 3D-разрешение,
-соотношение сторон (по умолчанию 16:9 с полосами; *Авто* — на всю ширину экрана, или 4:3), резкость, драйвер Vulkan, безопасный режим графики, язык игры,
+соотношение сторон (по умолчанию 16:9 с полосами; *Авто* — на всю ширину экрана, или 4:3), резкость, драйвер Vulkan, безопасный режим графики, язык игры (все десять языков игры: английский, русский, французский, немецкий,
+итальянский, испанский, латиноамериканский испанский, бразильский португальский, польский, японский), язык меню,
 помощь в прицеливании, вибрация, режим Switch (док = полное качество по умолчанию / портативный), чувствительность обзора,
 мёртвая зона, счётчик кадров и экранное управление (прозрачность, размер, полный редактор раскладки). Из меню паузы
 открываются те же настройки, настройки геймпада и редактор раскладки.
