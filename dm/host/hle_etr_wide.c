@@ -141,6 +141,20 @@ void dm_etr_wide_patch(uint8_t *base, size_t size) {
         "r_lodModeWidth %d (DM_ETERNAL_WIDE_LOD), application pool +%d MB", ETR_WIDE_SITE_INIT, ETR_WIDE_SITE_MODE, w, w > 1280 ? "wider" : "narrower",
         etr_wide_lod_mode_width(w), dm_etr_wide_pool_add());
 }
+// [lang 4.12] Polish: the game's language table (main+0x347f078: nn::settings code -> sys_lang name) has no Polish row; the Korean row's
+// name pointer (adrp x19 main+0x347f280 / add x19, x19, #0x8ea = "korean") is pointed at "polish" (main+0x4ea78e3, right before it), and
+// hle_oe.c answers "ko" for DM_LANG pl. Only when Polish is chosen; the words are checked first.
+void dm_etr_lang_patch(uint8_t *base, size_t size) {
+    const char *l = getenv("DM_LANG");
+    if (!l || (l[0] | 0x20) != 'p' || (l[1] | 0x20) != 'l' || (l[2] && l[2] != '-' && l[2] != '_')) return;
+    enum { SITE = 0x347f284, NAME = 0x4ea78e3 };
+    static const uint32_t k_old = 0x9123aa73u, k_new = 0x91238e73u;   // add x19, x19, #0x8ea -> #0x8e3
+    if (size < NAME + 8 || memcmp(base + NAME, "polish\0korean", 14) || memcmp(base + SITE - 4, "\x53\xd1\x00\x90", 4)) {
+        LOG(RED "[lang] main is not the expected update build: Polish not available, the game picks its language"); return; }
+    uint32_t w; memcpy(&w, base + SITE, 4);
+    if (w != k_old) { LOG(RED "[lang] main+%#x holds %#x, not the expected %#x: Polish not available", SITE, w, k_old); return; }
+    if (poke(base, SITE, k_new)) LOG("[lang] Polish: the language table's Korean row -> \"polish\" (main+%#x), the console code answered as ko", SITE);
+}
 void dm_etr_wide_args(void (*add)(const char *)) {
     const char *e = getenv("DM_ETERNAL_WIDE_LOD");
     if (!g_patched || (e && *e == '0')) return;

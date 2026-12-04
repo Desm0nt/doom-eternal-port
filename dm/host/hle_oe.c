@@ -496,7 +496,15 @@ static void lang_to_switch(const char *tag, char out[8]) {
         else if (!strcmp(lang, "zh")) c = HAS("Hant") || HAS("-TW") || HAS("-HK") || HAS("-MO") ? "zh-Hant" : "zh-Hans";
         else if (!strcmp(lang, "ko")) c = "ko";
         else if (!strcmp(lang, "nl")) c = "nl";
+#ifdef DM_GAME_ETERNAL
+        // [lang 4.12] Eternal's code -> sys_lang table (main+0x347f078) has no pt-BR (it falls to english) and no Polish at all (the Switch has
+        // no Polish code): Portuguese -> "pt" (portuguese); Polish -> "ko", whose row hle_etr_wide.c dm_etr_lang_patch points at "polish"
+        // (the game ships no Korean)
+        else if (!strcmp(lang, "pt")) c = "pt";
+        else if (!strcmp(lang, "pl")) c = "ko";
+#else
         else if (!strcmp(lang, "pt")) c = HAS("-BR") ? "pt-BR" : "pt";
+#endif
         else if (!strcmp(lang, "ru")) c = "ru";
         else c = "en-US";
 #undef HAS
